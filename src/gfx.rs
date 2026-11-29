@@ -344,6 +344,20 @@ pub fn blit(hdc: HDC, pm: &Pixmap) {
     }
 }
 
+/// Windows 11 look for a standalone app window: dark mode, rounded corners, custom caption color.
+pub fn style_app_window(hwnd: HWND, caption_rgb: [u8; 3]) {
+    use windows::Win32::Graphics::Dwm::*;
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
+        let [r, g, b] = caption_rgb;
+        let c: u32 = r as u32 | (g as u32) << 8 | (b as u32) << 16;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &c as *const _ as *const _, 4);
+    }
+}
+
 /// Windows 11 look for a popup: dark mode, rounded corners, subtle border.
 pub fn style_popup(hwnd: HWND, border: Option<[u8; 3]>) {
     use windows::Win32::Graphics::Dwm::*;
