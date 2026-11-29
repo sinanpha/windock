@@ -61,6 +61,10 @@ thread_local! {
 
 // ---------------------------------------------------------------- windows
 
+pub(crate) fn is_allowed_own_class(class: &str) -> bool {
+    class == "WinDock.Settings"
+}
+
 fn is_app_window(h: HWND, own_pid: u32) -> bool {
     unsafe {
         if !IsWindowVisible(h).as_bool() {
@@ -89,10 +93,10 @@ fn is_app_window(h: HWND, own_pid: u32) -> bool {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == own_pid {
+        let cls = class_name(h);
+        if pid == own_pid && !is_allowed_own_class(&cls) {
             return false;
         }
-        let cls = class_name(h);
         !matches!(
             cls.as_str(),
             "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow"
@@ -311,6 +315,9 @@ impl Launch {
 
 /// Best way to start (another window of) an unpinned app.
 pub fn launch_for(meta: &WinMeta) -> Option<Launch> {
+    if meta.pid == std::process::id() && !meta.exe.is_empty() {
+        return Some(Launch { path: meta.exe.clone(), args: Some("--settings".into()) });
+    }
     if let Some((_, p)) = browser_profile(meta) {
         return Some(Launch { path: meta.exe.clone(), args: Some(browsers::Kind::launch_args(&p.dir)) });
     }
@@ -464,5 +471,21 @@ mod tests {
     fn exe_still_matches_when_window_has_no_aumid() {
         let code = pin(r"C:\Code\Code.exe", Some("Microsoft.VisualStudioCode"));
         assert!(code.matches_exe(&meta(r"c:\code\code.exe", None)));
+    }
+
+    #[test]
+    fn only_settings_window_is_allowed_as_own_app_window() {
+        assert!(is_allowed_own_class("WinDock.Settings"));
+        for hidden in [
+            "WinDock.Dock",
+            "WinDock.MenuBar",
+            "WinDock.Host",
+            "WinDock.Preview",
+            "WinDock.Tooltip",
+            "WinDock.Taskband",
+            "Shell_TrayWnd",
+        ] {
+            assert!(!is_allowed_own_class(hidden), "{hidden} must not appear on Dock");
+        }
     }
 }

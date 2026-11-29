@@ -147,6 +147,8 @@ thread_local! {
     static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
     /// The dock whose window procedure is running (the target of `with`).
     static CURRENT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Active WinEvent hooks installed while the dock is running (unhooked on destroy).
+    static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
 }
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1765,12 +1767,23 @@ fn on_shell_hook(code: u32, h: HWND) {
 fn install_hooks() {
     unsafe {
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event), 0, 0, flags);
-        SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(win_event), 0, 0, flags);
-        SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(win_event), 0, 0, flags);
-        SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(win_event), 0, 0, flags);
-        // a window dragged to another monitor moves to that monitor's dock
-        SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, None, Some(win_event), 0, 0, flags);
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            // a window dragged to another monitor moves to that monitor's dock
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+        ];
+        HOOKS.with(|hooks| {
+            let mut hooks = hooks.borrow_mut();
+            for (lo, hi) in ranges {
+                let h = SetWinEventHook(lo, hi, None, Some(win_event), 0, 0, flags);
+                if !h.is_invalid() {
+                    hooks.push(h);
+                }
+            }
+        });
     }
 }
 
@@ -1900,6 +1913,14 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
 }
 
 pub fn destroy() {
+    preview::hide();
+    HOOKS.with(|hooks| {
+        for h in hooks.borrow_mut().drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    });
     let docks: Vec<(HWND, bool)> =
         DOCKS.with(|d| d.borrow().iter().map(|x| (x.hwnd, x.cfg.reserve_space)).collect());
     let hub = hwnd_of(&DOCK_HWND);
@@ -1916,6 +1937,8 @@ pub fn destroy() {
         }
     }
     DOCKS.with(|d| d.borrow_mut().clear());
+    DOCK_HWND.store(0, Ordering::SeqCst);
+    REFRESH_PENDING.store(false, Ordering::SeqCst);
 }
 
 /// Device names of the monitors that have a dock, to notice monitors being (dis)connected.

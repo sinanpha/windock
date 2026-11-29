@@ -654,4 +654,5 @@ pub fn destroy() {
         }
     }
     BARS.with(|b| b.borrow_mut().clear());
+    MENUBAR_HWND.store(0, Ordering::SeqCst);
 }
