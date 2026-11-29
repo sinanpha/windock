@@ -212,6 +212,14 @@ fn should_run_live_side_effects(active: bool) -> bool {
     active
 }
 
+fn finish_slider_drag(slider: &mut Option<Field>, pending_apply: &mut bool) -> bool {
+    let was_dragging = slider.take().is_some();
+    if was_dragging {
+        *pending_apply = false;
+    }
+    was_dragging
+}
+
 /// Geometry of the 2-column layout in physical px: `(sidebar_w, content_x, content_w)`.
 fn pane_geometry(win_w: f32, scale: f32) -> (f32, f32, f32) {
     let sidebar_w = (216.0 * scale).round();
@@ -325,7 +333,7 @@ pub fn open() {
         s.render();
         S.with(|c| *c.borrow_mut() = Some(s));
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        util::focus_window(hwnd);
         util::post(&DOCK_HWND, WM_APP_REFRESH);
     }
 }
@@ -1538,14 +1546,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let done = with(|s| s.slider.take()).flatten();
-            if done.is_some() {
+            let done = with(|s| finish_slider_drag(&mut s.slider, &mut s.pending_apply)).unwrap_or(false);
+            if done {
                 let _ = ReleaseCapture();
                 let _ = KillTimer(Some(hwnd), T_APPLY);
-                with(|s| {
-                    s.pending_apply = false;
-                    s.apply();
-                });
+                with(|s| s.apply());
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let done = with(|s| finish_slider_drag(&mut s.slider, &mut s.pending_apply)).unwrap_or(false);
+            if done {
+                let _ = KillTimer(Some(hwnd), T_APPLY);
+                with(|s| s.apply());
             }
             LRESULT(0)
         }
@@ -1652,5 +1665,15 @@ mod tests {
         assert!(sb_w >= 200.0 && sb_w <= 230.0);
         assert!(cx >= sb_w);
         assert!(cw >= 440.0);
+    }
+
+    #[test]
+    fn capture_loss_clears_active_slider_and_requests_apply() {
+        let mut slider = Some(Field::IconSize);
+        let mut pending = true;
+        assert!(finish_slider_drag(&mut slider, &mut pending));
+        assert_eq!(slider, None);
+        assert!(!pending);
+        assert!(!finish_slider_drag(&mut slider, &mut pending));
     }
 }

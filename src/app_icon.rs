@@ -68,6 +68,11 @@ pub fn render_pixmap(size: u32) -> Pixmap {
     pm
 }
 
+fn zero_mask_bytes(size: u32) -> Vec<u8> {
+    let stride = ((size + 15) / 16) * 2;
+    vec![0u8; (stride * size) as usize]
+}
+
 /// Create a Win32 HICON from WinDock's vector icon. Caller owns and should DestroyIcon when done.
 pub fn create_hicon(size: u32) -> Option<HICON> {
     let sz = size.clamp(16, 256) as i32;
@@ -109,7 +114,8 @@ pub fn create_hicon(size: u32) -> Option<HICON> {
                 d[3] = a as u8;
             }
         }
-        let hbm_mask = CreateBitmap(sz, sz, 1, 1, None);
+        let mask = zero_mask_bytes(sz as u32);
+        let hbm_mask = CreateBitmap(sz, sz, 1, 1, Some(mask.as_ptr() as *const _));
         if hbm_mask.is_invalid() {
             let _ = DeleteObject(hbm_color.into());
             return None;
@@ -187,5 +193,15 @@ mod tests {
         let p = start_menu_shortcut_path();
         assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("WinDock.lnk"));
         assert!(p.to_string_lossy().to_lowercase().contains("start menu\\programs"));
+    }
+
+    #[test]
+    fn monochrome_mask_is_word_aligned_and_zeroed() {
+        let m16 = zero_mask_bytes(16);
+        assert_eq!(m16.len(), 2 * 16);
+        assert!(m16.iter().all(|&b| b == 0));
+        let m24 = zero_mask_bytes(24);
+        assert_eq!(m24.len(), 4 * 24);
+        assert!(m24.iter().all(|&b| b == 0));
     }
 }

@@ -418,8 +418,17 @@ pub fn start(hidden_exes: &[String]) {
     }
 }
 
+fn clear_icons() {
+    ICONS.with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() {
+            v.clear();
+        }
+    });
+}
+
 pub fn stop() {
     let h = fake_tray();
+    clear_icons();
     if !h.is_invalid() {
         unsafe {
             let _ = RemovePropW(h, w!("TaskbandHWND"));
@@ -531,5 +540,29 @@ pub fn click(key: TrayKey, kind: Click, anchor: POINT) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_icons_drops_cached_entries() {
+        ICONS.with(|c| {
+            c.borrow_mut().push(TrayIcon {
+                hwnd: 1,
+                uid: 1,
+                guid: None,
+                callback: 0,
+                version: 0,
+                tip: "stale".into(),
+                hidden: false,
+                icon: None,
+                exe: "stale.exe".into(),
+            });
+        });
+        clear_icons();
+        assert_eq!(ICONS.with(|c| c.borrow().len()), 0);
     }
 }
