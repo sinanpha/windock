@@ -22,12 +22,10 @@ use crate::util;
 
 const BG: Rgba = [42, 42, 48, 255];
 const HOVER: Rgba = [255, 255, 255, 22];
-const DANGER_HOVER: Rgba = [196, 43, 28, 225];
 const DIVIDER: Rgba = [255, 255, 255, 22];
 const TEXT: Rgba = [255, 255, 255, 245];
 const ICON_DIM: Rgba = [255, 255, 255, 195];
 const DISABLED: Rgba = [255, 255, 255, 90];
-const DANGER_TEXT: Rgba = [255, 130, 120, 255];
 const ACCENT: Rgba = [76, 194, 255, 255];
 
 #[derive(Clone, Debug)]
@@ -266,22 +264,13 @@ impl MenuPanel {
                 Entry::Separator => {
                     gfx::fill_rect(pm, 10.0 * s, mid.round(), w as f32 - 20.0 * s, 1.0, DIVIDER);
                 }
-                Entry::Item { label, icon, checked, disabled, danger, .. } => {
+                Entry::Item { label, icon, checked, disabled, .. } => {
                     if hovered && !disabled {
-                        let bg = if *danger { DANGER_HOVER } else { HOVER };
-                        gfx::fill_rrect(pm, pad, ry + 1.0, w as f32 - 2.0 * pad, rh - 2.0, 5.0 * s, bg);
+                        gfx::fill_rrect(pm, pad, ry + 1.0, w as f32 - 2.0 * pad, rh - 2.0, 5.0 * s, HOVER);
                     }
-                    let txt_col = if *disabled {
-                        DISABLED
-                    } else if *danger {
-                        if hovered { TEXT } else { DANGER_TEXT }
-                    } else {
-                        TEXT
-                    };
+                    let txt_col = if *disabled { DISABLED } else { TEXT };
                     let ic_col = if *disabled {
                         DISABLED
-                    } else if *danger {
-                        if hovered { TEXT } else { DANGER_TEXT }
                     } else if *checked {
                         ACCENT
                     } else {
