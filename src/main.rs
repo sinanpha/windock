@@ -4,7 +4,7 @@
 //!   running indicators, bounce on launch, right-click menus, pin/unpin.
 //! * Menu bar: Windows logo, active app name + window title, the notification-area (tray)
 //!   icons, volume / network / battery, date & time.
-//! * The native taskbar is hidden while WinDock runs and restored on exit.
+//! * The native taskbar is hidden while WinDock is active and restored on standby or exit.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -13,10 +13,11 @@ mod apps;
 mod attention;
 mod browsers;
 mod config;
+mod dock;
 mod elevation;
 mod filedrop;
-mod dock;
 mod gfx;
+mod host;
 mod icons;
 mod menubar;
 mod preview;
@@ -43,6 +44,7 @@ static CLEANED: AtomicBool = AtomicBool::new(false);
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 static RESTART: AtomicBool = AtomicBool::new(false);
 static REOPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
+static RESTART_STANDBY: AtomicBool = AtomicBool::new(false);
 
 pub fn taskbar_created_msg() -> u32 {
     *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
@@ -53,10 +55,7 @@ pub fn cleanup() {
     if CLEANED.swap(true, Ordering::SeqCst) {
         return;
     }
-    tray::stop();
-    menubar::destroy();
-    dock::destroy();
-    taskbar::restore();
+    host::shutdown();
 }
 
 pub fn quit() {
@@ -66,6 +65,7 @@ pub fn quit() {
 pub fn restart() {
     RESTART.store(true, Ordering::SeqCst);
     REOPEN_SETTINGS.store(settings::is_open(), Ordering::SeqCst);
+    RESTART_STANDBY.store(!host::is_active(), Ordering::SeqCst);
     quit();
 }
 
@@ -78,13 +78,14 @@ pub fn append_app_menu(menu: HMENU) {
         };
         add(13, "Task Manager");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(14, "Cài đặt WinDock…");
+        add(14, "Mở WinDock…");
+        add(16, "Tạm tắt về Taskbar Windows");
         add(11, "Khởi động lại WinDock");
         if !elevation::is_elevated() {
             add(15, "Chạy lại với quyền quản trị");
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(12, "Thoát WinDock");
+        add(12, "Thoát hoàn toàn");
     }
 }
 
@@ -100,7 +101,17 @@ pub fn run_app_menu(cmd: usize) {
                 quit();
             }
         }
+        16 => host::set_active(false),
         _ => {}
+    }
+}
+
+fn find_running_host() -> Option<HWND> {
+    unsafe {
+        FindWindowW(w!("WinDock.Host"), None)
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .or_else(|| FindWindowW(w!("WinDock.Dock"), None).ok().filter(|h| !h.is_invalid()))
     }
 }
 
@@ -119,8 +130,8 @@ fn main() {
     }
     if args.iter().any(|a| a == "--quit") {
         // ask a running instance to exit cleanly (restores the taskbar)
-        unsafe {
-            if let Ok(h) = FindWindowW(w!("WinDock.Dock"), None) {
+        if let Some(h) = find_running_host() {
+            unsafe {
                 let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
@@ -128,6 +139,7 @@ fn main() {
     }
     let keep_taskbar = args.iter().any(|a| a == "--keep-taskbar");
     let restarting = args.iter().any(|a| a == "--restart");
+    let start_standby = args.iter().any(|a| a == "--standby");
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -145,18 +157,14 @@ fn main() {
                     r == WAIT_OBJECT_0 || r == WAIT_ABANDONED
                 }) == Some(true);
             if !acquired {
-                // Started again while running: show the settings window of the running copy.
-                if let Ok(h) = FindWindowW(w!("WinDock.Dock"), None) {
+                // Started again while running: show the WinDock window of the running copy.
+                if let Some(h) = find_running_host() {
                     let _ = PostMessageW(Some(h), util::WM_APP_SETTINGS, WPARAM(0), LPARAM(0));
                 }
                 return;
             }
         }
 
-        let mut cfg = config::load();
-        if keep_taskbar {
-            cfg.hide_taskbar = false;
-        }
         taskbar_created_msg();
 
         // Never leave the user without a taskbar, even if we panic.
@@ -168,16 +176,7 @@ fn main() {
         let _ = SetConsoleCtrlHandler(Some(console_handler), true);
 
         gfx::fonts();
-        if cfg.hide_taskbar {
-            taskbar::hide();
-        }
-        // App bars must be registered before our tray window starts intercepting
-        // Shell_TrayWnd messages (they are forwarded afterwards anyway).
-        menubar::create(&cfg);
-        dock::create(&cfg);
-        if cfg.tray_host {
-            tray::start(&cfg.tray_hidden);
-        }
+        host::init(keep_taskbar, start_standby);
         if args.iter().any(|a| a == "--settings") {
             settings::open();
         }
@@ -195,10 +194,12 @@ fn main() {
         if RESTART.load(Ordering::SeqCst) {
             if let Ok(exe) = std::env::current_exe() {
                 let mut cmd = std::process::Command::new(exe);
-                cmd.arg("--restart");
-                if REOPEN_SETTINGS.load(Ordering::SeqCst) {
-                    cmd.arg("--settings");
-                }
+                let flags = elevation::build_relaunch_args(
+                    RESTART_STANDBY.load(Ordering::SeqCst),
+                    REOPEN_SETTINGS.load(Ordering::SeqCst),
+                    host::keep_taskbar(),
+                );
+                cmd.args(&flags);
                 let _ = cmd.spawn();
             }
         }

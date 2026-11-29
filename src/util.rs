@@ -18,9 +18,11 @@ pub const WM_APP_FOREGROUND: u32 = WM_APP + 4; // foreground window / title chan
 pub const WM_APP_REDRAW: u32 = WM_APP + 5; // dock: repaint only
 pub const WM_APP_SETTINGS: u32 = WM_APP + 6; // dock: open the settings window (from `windock --settings`)
 pub const WM_APP_RELOAD: u32 = WM_APP + 7; // dock / menubar: config changed, re-read it
+pub const WM_APP_HOST_TRAY: u32 = WM_APP + 8; // host: standby Explorer tray icon callback
 
 pub static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static MENUBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+pub static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn hwnd_of(a: &AtomicIsize) -> HWND {
     HWND(a.load(Ordering::Relaxed) as *mut _)

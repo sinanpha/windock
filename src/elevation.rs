@@ -104,15 +104,35 @@ pub fn shell_execute_as_user(verb: &str, path: &str, args: Option<&str>) -> bool
     }
 }
 
-/// Restart WinDock as administrator (asks for UAC consent). Returns false if refused.
-pub fn relaunch_elevated() -> bool {
+/// CLI flags forwarded when WinDock restarts or relaunches elevated.
+pub fn build_relaunch_args(standby: bool, settings: bool, keep_taskbar: bool) -> Vec<String> {
+    let mut args = vec!["--restart".to_string()];
+    if standby {
+        args.push("--standby".to_string());
+    }
+    if settings {
+        args.push("--settings".to_string());
+    }
+    if keep_taskbar {
+        args.push("--keep-taskbar".to_string());
+    }
+    args
+}
+
+/// Restart WinDock as administrator (asks for UAC consent), preserving runtime flags.
+pub fn relaunch_elevated_with(standby: bool, settings: bool, keep_taskbar: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = wide(&exe.to_string_lossy());
-    let args = wide("--restart");
+    let args = wide(&build_relaunch_args(standby, settings, keep_taskbar).join(" "));
     let r = unsafe {
         ShellExecuteW(None, windows::core::w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
     };
     r.0 as isize > 32
+}
+
+/// Restart WinDock as administrator (asks for UAC consent). Returns false if refused.
+pub fn relaunch_elevated() -> bool {
+    relaunch_elevated_with(!crate::host::is_active(), crate::settings::is_open(), crate::host::keep_taskbar())
 }
 
 // ---------------------------------------------------------------- start with Windows
@@ -292,6 +312,17 @@ impl CommandExt for std::process::Command {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn relaunch_args_forward_standby_settings_and_keep_taskbar() {
+        assert_eq!(build_relaunch_args(false, false, false), vec!["--restart"]);
+        assert_eq!(
+            build_relaunch_args(true, true, true),
+            vec!["--restart", "--standby", "--settings", "--keep-taskbar"]
+        );
+    }
+
     /// Manual check (opens Notepad through Explorer): cargo test -- --ignored launches_through_explorer
     #[test]
     #[ignore]

@@ -1,0 +1,265 @@
+//! Persistent hidden controller window (`WinDock.Host`) owning Active/Standby
+//! lifecycle, IPC routing (`--settings`, `--quit`), session shutdown, and
+//! WinDock's standby tray icon on Explorer's native taskbar.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::app_icon;
+use crate::config;
+use crate::dock;
+use crate::elevation;
+use crate::menubar;
+use crate::preview;
+use crate::settings;
+use crate::taskbar;
+use crate::tooltip;
+use crate::tray;
+use crate::util::{self, HOST_HWND, WM_APP_HOST_TRAY, WM_APP_SETTINGS};
+
+const STANDBY_TRAY_UID: u32 = 1;
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEEP_TASKBAR: AtomicBool = AtomicBool::new(false);
+static TRAY_SHOWN: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static TRAY_HICON: Cell<isize> = const { Cell::new(0) };
+}
+
+fn next_transition(current: bool, enable: bool) -> Option<bool> {
+    (current != enable).then_some(enable)
+}
+
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn keep_taskbar() -> bool {
+    KEEP_TASKBAR.load(Ordering::SeqCst)
+}
+
+fn destroy_tray_hicon() {
+    let old = TRAY_HICON.with(|c| c.replace(0));
+    if old != 0 {
+        unsafe {
+            let _ = DestroyIcon(HICON(old as *mut _));
+        }
+    }
+}
+
+fn standby_nid(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: STANDBY_TRAY_UID,
+        ..Default::default()
+    };
+    let tip = "WinDock (Đang tạm tắt — bấm để mở)";
+    for (i, u) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
+        nid.szTip[i] = u;
+    }
+    nid
+}
+
+fn add_standby_tray() {
+    let hwnd = util::hwnd_of(&HOST_HWND);
+    if hwnd.is_invalid() {
+        return;
+    }
+    destroy_tray_hicon();
+    let hicon = app_icon::create_hicon(32).unwrap_or_default();
+    if !hicon.is_invalid() {
+        TRAY_HICON.with(|c| c.set(hicon.0 as isize));
+    }
+    let mut nid = standby_nid(hwnd);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_HOST_TRAY;
+    nid.hIcon = hicon;
+    unsafe {
+        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+    TRAY_SHOWN.store(true, Ordering::SeqCst);
+}
+
+fn remove_standby_tray() {
+    if TRAY_SHOWN.swap(false, Ordering::SeqCst) {
+        let hwnd = util::hwnd_of(&HOST_HWND);
+        if !hwnd.is_invalid() {
+            let nid = standby_nid(hwnd);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
+    }
+    destroy_tray_hicon();
+}
+
+fn start_bars() {
+    let mut cfg = config::load();
+    if keep_taskbar() {
+        cfg.hide_taskbar = false;
+    }
+    if cfg.hide_taskbar {
+        taskbar::hide();
+    }
+    // App bars must be registered before our tray window starts intercepting
+    // Shell_TrayWnd messages (they are forwarded afterwards anyway).
+    menubar::create(&cfg);
+    dock::create(&cfg);
+    if cfg.tray_host {
+        tray::start(&cfg.tray_hidden);
+    }
+    ACTIVE.store(true, Ordering::SeqCst);
+}
+
+fn stop_bars() {
+    ACTIVE.store(false, Ordering::SeqCst);
+    preview::hide();
+    tooltip::hide();
+    tray::stop();
+    menubar::destroy();
+    dock::destroy();
+    taskbar::restore();
+}
+
+/// Create the persistent hidden `WinDock.Host` controller window and start either
+/// Active (default) or Standby (when restarted from inside Standby).
+pub fn init(keep_tb: bool, start_standby: bool) {
+    KEEP_TASKBAR.store(keep_tb, Ordering::SeqCst);
+    util::register_class(w!("WinDock.Host"), Some(host_wndproc));
+    unsafe {
+        if let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("WinDock.Host"),
+            w!("WinDock Host"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(util::hinstance()),
+            None,
+        ) {
+            HOST_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            elevation::allow_messages(hwnd, &[WM_CLOSE, WM_APP_SETTINGS, crate::taskbar_created_msg()]);
+        }
+    }
+    if start_standby {
+        ACTIVE.store(false, Ordering::SeqCst);
+        add_standby_tray();
+    } else {
+        start_bars();
+    }
+}
+
+/// Switch live between Active (WinDock Dock + Menu Bar) and Standby (native Explorer taskbar).
+pub fn set_active(enable: bool) {
+    let Some(next) = next_transition(is_active(), enable) else {
+        return;
+    };
+    if next {
+        remove_standby_tray();
+        start_bars();
+    } else {
+        stop_bars();
+        add_standby_tray();
+    }
+    settings::refresh_lists();
+}
+
+/// Undo all WinDock system changes and destroy the host window on final process exit.
+pub fn shutdown() {
+    remove_standby_tray();
+    stop_bars();
+    let hwnd = HWND(HOST_HWND.swap(0, Ordering::SeqCst) as *mut _);
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn standby_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |id: usize, text: &str| {
+            let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text));
+        };
+        add(1, "Mở WinDock");
+        let _ = SetMenuDefaultItem(menu, 1, 0);
+        add(2, "Bật lại WinDock");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(3, "Thoát hoàn toàn");
+        let p = util::cursor_pos();
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd {
+            1 => settings::open(),
+            2 => set_active(true),
+            3 => crate::quit(),
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_SETTINGS => {
+            settings::open();
+            LRESULT(0)
+        }
+        WM_APP_HOST_TRAY => {
+            match (lp.0 & 0xFFFF) as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => settings::open(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => standby_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                crate::cleanup();
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            crate::quit();
+            LRESULT(0)
+        }
+        _ => {
+            if msg == crate::taskbar_created_msg() && msg != 0 {
+                if !util::SELF_BROADCAST.load(Ordering::SeqCst) && !is_active() {
+                    add_standby_tray();
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_is_noop_when_state_matches() {
+        assert_eq!(next_transition(true, true), None);
+        assert_eq!(next_transition(false, false), None);
+        assert_eq!(next_transition(true, false), Some(false));
+        assert_eq!(next_transition(false, true), Some(true));
+    }
+}
