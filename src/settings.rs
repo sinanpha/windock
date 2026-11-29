@@ -302,6 +302,12 @@ pub fn open() {
         if let Some(ic) = hicon_small {
             SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
         }
+        let mut cr = RECT::default();
+        let (actual_w, actual_h) = if GetClientRect(hwnd, &mut cr).is_ok() && cr.right > 0 && cr.bottom > 0 {
+            (cr.right, cr.bottom)
+        } else {
+            (cw, ch)
+        };
         let mut s = Settings {
             hwnd,
             cfg: config::load(),
@@ -309,8 +315,8 @@ pub fn open() {
             autostart: elevation::autostart(),
             start_menu_shortcut: app_icon::start_menu_shortcut_exists(),
             scale,
-            w: cw,
-            h: ch,
+            w: actual_w,
+            h: actual_h,
             scroll: 0.0,
             content_h: 0.0,
             rows: vec![],
@@ -1261,7 +1267,6 @@ fn run(act: Act, hwnd: HWND, x: f32) {
         }
         Act::MasterToggle => {
             host::set_active(!host::is_active());
-            refresh_lists();
         }
         Act::SetAutostart(want) => {
             let ok = elevation::set_autostart(want);
@@ -1376,6 +1381,7 @@ fn run(act: Act, hwnd: HWND, x: f32) {
                         util::post(&DOCK_HWND, WM_APP_RELOAD);
                     }
                 }
+                s.hover = None;
                 s.load_lists();
                 s.build();
                 s.render();
@@ -1623,9 +1629,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), T_APPLY);
             S.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(s) = g.take() {
+                    if let Some(mut s) = g.take() {
+                        if s.pending_apply {
+                            s.pending_apply = false;
+                            s.apply();
+                        }
                         if let Some(ic) = s.hicon_big {
                             let _ = DestroyIcon(ic);
                         }
