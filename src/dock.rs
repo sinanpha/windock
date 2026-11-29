@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use windows::core::{w, HSTRING};
+use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_LWIN};
@@ -19,6 +19,7 @@ use crate::browsers;
 use crate::filedrop::{self, Hint};
 use crate::config::{self, Config};
 use crate::gfx::{self, Canvas};
+use crate::menu::{self, Anchor, Entry as MenuEntry};
 use crate::preview;
 use crate::util::{self, *};
 
@@ -1114,26 +1115,23 @@ pub fn hovered_key() -> Option<String> {
 
 // ---------------------------------------------------------------- actions (run outside the borrow)
 
-fn trash_menu(hwnd: HWND) {
+fn trash_menu(hwnd: HWND, anchor: Anchor) {
     let full = crate::trash::cached_full().unwrap_or(true);
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from("Mở thùng rác"));
-        let flags = if full { MF_STRING } else { MF_STRING | MF_GRAYED };
-        let _ = AppendMenuW(menu, flags, 2, &HSTRING::from("Dọn sạch thùng rác…"));
-        let p = cursor_pos();
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN, p.x, p.y, None, hwnd, None).0;
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        match cmd {
-            1 => crate::trash::open(),
-            2 => {
-                crate::trash::empty(hwnd);
-                request_refresh();
-            }
-            _ => {}
+    let items = vec![
+        MenuEntry::item(1, "Mở thùng rác", Some('\u{E8DA}')),
+        if full {
+            MenuEntry::danger_item(2, "Dọn sạch thùng rác…", Some('\u{E74D}'))
+        } else {
+            MenuEntry::disabled_item(2, "Dọn sạch thùng rác…", Some('\u{E74D}'))
+        },
+    ];
+    match menu::show(hwnd, anchor, &items) {
+        1 => crate::trash::open(),
+        2 => {
+            crate::trash::empty(hwnd);
+            request_refresh();
         }
+        _ => {}
     }
 }
 
@@ -1272,7 +1270,7 @@ struct MenuInfo {
     browser: Option<(browsers::Kind, String, Vec<(browsers::Profile, bool)>)>,
 }
 
-fn context_menu(idx: Option<usize>, pt: POINT) {
+fn context_menu(idx: Option<usize>, anchor: Anchor) {
     let hwnd = with(|d| d.hwnd).unwrap_or_else(|| hwnd_of(&DOCK_HWND));
     let info = idx.and_then(|i| {
         with(|d| {
@@ -1292,109 +1290,107 @@ fn context_menu(idx: Option<usize>, pt: POINT) {
         })
         .flatten()
     });
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let add = |m: HMENU, id: usize, text: &str| {
-            let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(text));
-        };
-        let sep = || {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        };
-        match &info {
-            Some(mi) => {
-                for (j, h) in mi.windows.iter().take(20).enumerate() {
-                    let t = apps::title(*h);
-                    let t: String = t.chars().take(60).collect();
-                    add(menu, 100 + j, if t.is_empty() { "(cửa sổ)" } else { &t });
-                }
-                if !mi.windows.is_empty() {
-                    sep();
-                }
-                if let Some((kind, _, profiles)) = &mi.browser {
-                    if let Ok(sub) = CreatePopupMenu() {
-                        for (j, (p, _)) in profiles.iter().enumerate().take(50) {
-                            add(sub, 200 + j, &p.name);
-                        }
-                        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(format!("Mở {} với tài khoản", kind.label())));
-                    }
-                    let unpinned: Vec<usize> = profiles.iter().enumerate().filter(|(_, (_, pinned))| !pinned).map(|(j, _)| j).collect();
-                    if !unpinned.is_empty() {
-                        if let Ok(sub) = CreatePopupMenu() {
-                            for j in unpinned.into_iter().take(50) {
-                                add(sub, 300 + j, &profiles[j].0.name);
-                            }
-                            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from("Ghim tài khoản vào Dock"));
-                        }
-                    }
-                    sep();
-                }
-                if mi.launch.is_some() {
-                    add(menu, 1, "Mở cửa sổ mới");
-                    add(menu, 4, "Chạy với quyền quản trị");
-                }
-                if mi.location.is_some() {
-                    add(menu, 5, "Mở vị trí file");
-                }
-                if mi.launch.is_some() || mi.pinned {
-                    add(menu, 2, if mi.pinned { "Bỏ khỏi Dock" } else { "Giữ trong Dock" });
-                }
-                if !mi.windows.is_empty() {
-                    sep();
-                    add(menu, 3, if mi.windows.len() > 1 { "Đóng tất cả cửa sổ" } else { "Thoát" });
-                }
+    let mut items: Vec<MenuEntry> = vec![];
+    match &info {
+        Some(mi) => {
+            for (j, h) in mi.windows.iter().take(20).enumerate() {
+                let t = apps::title(*h);
+                let t: String = t.chars().take(60).collect();
+                items.push(MenuEntry::item(
+                    100 + j,
+                    if t.is_empty() { "(cửa sổ)" } else { &t },
+                    Some('\u{E737}'),
+                ));
             }
-            None => crate::append_app_menu(menu),
+            if !mi.windows.is_empty() {
+                items.push(MenuEntry::Separator);
+            }
+            if let Some((kind, _, profiles)) = &mi.browser {
+                let open_sub: Vec<MenuEntry> = profiles
+                    .iter()
+                    .enumerate()
+                    .take(50)
+                    .map(|(j, (p, _))| MenuEntry::item(200 + j, &p.name, None))
+                    .collect();
+                items.push(MenuEntry::submenu(
+                    format!("Mở {} với tài khoản", kind.label()),
+                    Some('\u{E77B}'),
+                    open_sub,
+                ));
+                let pin_sub: Vec<MenuEntry> = profiles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, pinned))| !pinned)
+                    .take(50)
+                    .map(|(j, (p, _))| MenuEntry::item(300 + j, &p.name, None))
+                    .collect();
+                if !pin_sub.is_empty() {
+                    items.push(MenuEntry::submenu("Ghim tài khoản vào Dock", Some('\u{E718}'), pin_sub));
+                }
+                items.push(MenuEntry::Separator);
+            }
+            if mi.launch.is_some() {
+                items.push(MenuEntry::item(1, "Mở cửa sổ mới", Some('\u{E8A7}')));
+                items.push(MenuEntry::item(4, "Chạy với quyền quản trị", Some('\u{EA18}')));
+            }
+            if mi.location.is_some() {
+                items.push(MenuEntry::item(5, "Mở vị trí file", Some('\u{E8DA}')));
+            }
+            if mi.launch.is_some() || mi.pinned {
+                items.push(if mi.pinned {
+                    MenuEntry::item(2, "Bỏ khỏi Dock", Some('\u{E77A}'))
+                } else {
+                    MenuEntry::item(2, "Giữ trong Dock", Some('\u{E718}'))
+                });
+            }
+            if !mi.windows.is_empty() {
+                items.push(MenuEntry::Separator);
+                items.push(MenuEntry::danger_item(
+                    3,
+                    if mi.windows.len() > 1 { "Đóng tất cả cửa sổ" } else { "Thoát" },
+                    Some('\u{E711}'),
+                ));
+            }
         }
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        )
-        .0 as usize;
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu); // also destroys the submenus
-        let i = idx.unwrap_or(0);
-        match cmd {
-            1 => launch_entry(i),
-            2 => toggle_pin(i),
-            3 => close_app(i),
-            4 => {
-                if let Some(l) = info.as_ref().and_then(|m| m.launch.clone()) {
-                    util::launch_verb("runas", &l.path, l.args.as_deref());
-                }
+        None => items = crate::app_menu_items(),
+    }
+    let cmd = menu::show(hwnd, anchor, &items);
+    let i = idx.unwrap_or(0);
+    match cmd {
+        1 => launch_entry(i),
+        2 => toggle_pin(i),
+        3 => close_app(i),
+        4 => {
+            if let Some(l) = info.as_ref().and_then(|m| m.launch.clone()) {
+                util::launch_verb("runas", &l.path, l.args.as_deref());
             }
-            5 => {
-                if let Some(p) = info.as_ref().and_then(|m| m.location.clone()) {
-                    util::open_file_location(&p);
-                }
-            }
-            c @ 10..20 => crate::run_app_menu(c),
-            c @ 100..200 => {
-                if let Some(h) = info.as_ref().and_then(|m| m.windows.get(c - 100)) {
-                    util::focus_window(*h);
-                }
-            }
-            c @ 200..300 => {
-                if let Some((_, exe, profiles)) = info.as_ref().and_then(|m| m.browser.as_ref()) {
-                    if let Some((p, _)) = profiles.get(c - 200) {
-                        util::launch(exe, Some(&browsers::Kind::launch_args(&p.dir)));
-                    }
-                }
-            }
-            c @ 300..400 => {
-                if let Some((kind, exe, profiles)) = info.as_ref().and_then(|m| m.browser.as_ref()) {
-                    if let Some((p, _)) = profiles.get(c - 300) {
-                        pin_profile(exe, *kind, p);
-                    }
-                }
-            }
-            _ => {}
         }
+        5 => {
+            if let Some(p) = info.as_ref().and_then(|m| m.location.clone()) {
+                util::open_file_location(&p);
+            }
+        }
+        c @ 10..20 => crate::run_app_menu(c),
+        c @ 100..200 => {
+            if let Some(h) = info.as_ref().and_then(|m| m.windows.get(c - 100)) {
+                util::focus_window(*h);
+            }
+        }
+        c @ 200..300 => {
+            if let Some((_, exe, profiles)) = info.as_ref().and_then(|m| m.browser.as_ref()) {
+                if let Some((p, _)) = profiles.get(c - 200) {
+                    util::launch(exe, Some(&browsers::Kind::launch_args(&p.dir)));
+                }
+            }
+        }
+        c @ 300..400 => {
+            if let Some((kind, exe, profiles)) = info.as_ref().and_then(|m| m.browser.as_ref()) {
+                if let Some((p, _)) = profiles.get(c - 300) {
+                    pin_profile(exe, *kind, p);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1536,12 +1532,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x58)]); // Win+X: the power-user menu
                 return LRESULT(0);
             }
-            if with(|d| d.hit_trash(x as f32)) == Some(true) {
-                trash_menu(hwnd);
+            if let Some(Some(anchor)) = with(|d| {
+                d.hit_trash(x as f32).then(|| {
+                    let (tx, _, tsz) = d.trash_rect.unwrap_or((x as f32, 0.0, 0.0));
+                    let top = d.win_y + d.panel.1.round() as i32 - (8.0 * d.scale).round() as i32;
+                    Anchor::AboveCenter { x: d.win_x + (tx + tsz / 2.0).round() as i32, bottom: top }
+                })
+            }) {
+                trash_menu(hwnd, anchor);
                 return LRESULT(0);
             }
-            let idx = with(|d| d.hit_x(x as f32)).flatten();
-            context_menu(idx, cursor_pos());
+            let p = cursor_pos();
+            let (idx, anchor) = with(|d| {
+                let idx = d.hit_x(x as f32);
+                let anchor_top = idx
+                    .and_then(|i| d.layout.get(i))
+                    .map(|&(_, iy, _)| iy.min(d.panel.1))
+                    .unwrap_or(d.panel.1);
+                let top = d.win_y + anchor_top.round() as i32 - (8.0 * d.scale).round() as i32;
+                let ax = idx
+                    .and_then(|i| d.layout.get(i))
+                    .map(|&(ix, _, sz)| d.win_x + (ix + sz / 2.0).round() as i32)
+                    .unwrap_or(p.x);
+                (idx, Anchor::AboveCenter { x: ax, bottom: top })
+            })
+            .unwrap_or((None, Anchor::AboveCenter { x: p.x, bottom: p.y }));
+            context_menu(idx, anchor);
             LRESULT(0)
         }
         WM_APP_REDRAW => {

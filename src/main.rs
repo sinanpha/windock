@@ -19,6 +19,7 @@ mod filedrop;
 mod gfx;
 mod host;
 mod icons;
+mod menu;
 mod menubar;
 mod preview;
 mod settings;
@@ -70,23 +71,20 @@ pub fn restart() {
 }
 
 /// WinDock's own menu items (ids 10..20), shared by the dock background and the menu bar.
-pub fn append_app_menu(menu: HMENU) {
-    use windows::core::HSTRING;
-    unsafe {
-        let add = |id: usize, text: &str| {
-            let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text));
-        };
-        add(13, "Task Manager");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(14, "Mở WinDock…");
-        add(16, "Tạm tắt về Taskbar Windows");
-        add(11, "Khởi động lại WinDock");
-        if !elevation::is_elevated() {
-            add(15, "Chạy lại với quyền quản trị");
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(12, "Thoát hoàn toàn");
+pub fn app_menu_items() -> Vec<menu::Entry> {
+    let mut items = vec![
+        menu::Entry::item(13, "Task Manager", Some('\u{E9D9}')),
+        menu::Entry::Separator,
+        menu::Entry::item(14, "Mở WinDock…", Some('\u{E713}')),
+        menu::Entry::item(16, "Tạm tắt về Taskbar Windows", Some('\u{E769}')),
+        menu::Entry::item(11, "Khởi động lại WinDock", Some('\u{E72C}')),
+    ];
+    if !elevation::is_elevated() {
+        items.push(menu::Entry::item(15, "Chạy lại với quyền quản trị", Some('\u{EA18}')));
     }
+    items.push(menu::Entry::Separator);
+    items.push(menu::Entry::danger_item(12, "Thoát hoàn toàn", Some('\u{E7E8}')));
+    items
 }
 
 pub fn run_app_menu(cmd: usize) {

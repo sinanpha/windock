@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::{w, HSTRING};
+use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -190,27 +190,20 @@ pub fn shutdown() {
 }
 
 fn standby_menu(hwnd: HWND) {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let add = |id: usize, text: &str| {
-            let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text));
-        };
-        add(1, "Mở WinDock");
-        let _ = SetMenuDefaultItem(menu, 1, 0);
-        add(2, "Bật lại WinDock");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(3, "Thoát hoàn toàn");
-        let p = util::cursor_pos();
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        match cmd {
-            1 => settings::open(),
-            2 => set_active(true),
-            3 => crate::quit(),
-            _ => {}
-        }
+    let p = util::cursor_pos();
+    let (_, scale) = util::monitor_at(p);
+    let items = vec![
+        crate::menu::Entry::item(1, "Mở WinDock", Some('\u{E713}')),
+        crate::menu::Entry::item(2, "Bật lại WinDock", Some('\u{E768}')),
+        crate::menu::Entry::Separator,
+        crate::menu::Entry::danger_item(3, "Thoát hoàn toàn", Some('\u{E7E8}')),
+    ];
+    let anchor = crate::menu::Anchor::AboveCursor { x: p.x, y: p.y - (8.0 * scale).round() as i32 };
+    match crate::menu::show(hwnd, anchor, &items) {
+        1 => settings::open(),
+        2 => set_active(true),
+        3 => crate::quit(),
+        _ => {}
     }
 }
 

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use tiny_skia::Pixmap;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -1397,23 +1397,40 @@ fn run(act: Act, hwnd: HWND, x: f32) {
 }
 
 fn choice_menu(f: Field, hwnd: HWND) {
-    let Some(cfg) = with(|s| s.cfg.clone()) else { return };
-    let items: Vec<(String, bool)> = match f {
-        Field::DateFormat => date_options().iter().map(|(v, l)| (option_label(v, l, false), *v == cfg.date_format)).collect(),
-        Field::TimeFormat => time_options().iter().map(|(v, l)| (option_label(v, l, true), *v == cfg.time_format)).collect(),
+    let Some((cfg, anchor)) = with(|s| {
+        let anchor = s
+            .content_hots
+            .iter()
+            .find(|h| matches!(h.act, Act::Choice(g) if g == f))
+            .map(|h| {
+                let mut pt = POINT { x: h.rect.0.round() as i32, y: (h.rect.1 + h.rect.3 - s.scroll).round() as i32 };
+                unsafe {
+                    let _ = ClientToScreen(hwnd, &mut pt);
+                }
+                crate::menu::Anchor::BelowLeft { x: pt.x, top: pt.y + (4.0 * s.scale).round() as i32 }
+            })
+            .unwrap_or_else(|| {
+                let p = util::cursor_pos();
+                crate::menu::Anchor::BelowLeft { x: p.x, top: p.y }
+            });
+        (s.cfg.clone(), anchor)
+    }) else {
+        return;
+    };
+    let entries: Vec<crate::menu::Entry> = match f {
+        Field::DateFormat => date_options()
+            .iter()
+            .enumerate()
+            .map(|(i, (v, l))| crate::menu::Entry::checked_item(i + 1, option_label(v, l, false), *v == cfg.date_format))
+            .collect(),
+        Field::TimeFormat => time_options()
+            .iter()
+            .enumerate()
+            .map(|(i, (v, l))| crate::menu::Entry::checked_item(i + 1, option_label(v, l, true), *v == cfg.time_format))
+            .collect(),
         _ => return,
     };
-    let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        for (i, (text, checked)) in items.iter().enumerate() {
-            let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(text.as_str()));
-        }
-        let p = util::cursor_pos();
-        let c = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
-        let _ = DestroyMenu(menu);
-        c
-    };
+    let cmd = crate::menu::show(hwnd, anchor, &entries);
     if cmd == 0 {
         return;
     }

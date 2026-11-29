@@ -365,17 +365,15 @@ fn do_click(hit: Hit, right: bool) {
 }
 
 fn bar_menu() {
-    let hwnd = with(|b| b.hwnd).unwrap_or_else(|| hwnd_of(&MENUBAR_HWND));
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        crate::append_app_menu(menu);
-        let p = util::cursor_pos();
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        crate::run_app_menu(cmd);
-    }
+    let p = util::cursor_pos();
+    let (hwnd, anchor) = with(|b| {
+        let top = b.mon.top + b.h + (6.0 * b.scale).round() as i32;
+        (b.hwnd, crate::menu::Anchor::BelowLeft { x: p.x, top })
+    })
+    .unwrap_or_else(|| (hwnd_of(&MENUBAR_HWND), crate::menu::Anchor::BelowLeft { x: p.x, top: p.y }));
+    let items = crate::app_menu_items();
+    let cmd = crate::menu::show(hwnd, anchor, &items);
+    crate::run_app_menu(cmd);
 }
 
 // ---------------------------------------------------------------- window procedure
