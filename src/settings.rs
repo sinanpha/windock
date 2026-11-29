@@ -262,7 +262,7 @@ pub fn open() {
             work = mon;
         }
         let cw = ((880.0 * scale) as i32).min(work.right - work.left - (48.0 * scale) as i32);
-        let ch = ((620.0 * scale) as i32).min(work.bottom - work.top - (60.0 * scale) as i32);
+        let ch = ((650.0 * scale) as i32).min(work.bottom - work.top - (60.0 * scale) as i32);
         let style = WS_OVERLAPPEDWINDOW;
         let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), (96.0 * scale) as u32);
@@ -534,15 +534,15 @@ impl Settings {
 
         match self.tab {
             Tab::Overview => {
-                lay.push(Kind::HeroMaster, "Chế độ WinDock", "", 84.0);
-                lay.gap(14.0);
+                lay.push(Kind::HeroMaster, "Chế độ WinDock", "", 76.0);
+                lay.gap(10.0);
 
-                lay.push(Kind::Section("Khởi động".into()), "", "", 32.0);
-                lay.push(Kind::AutostartSeg, "Khởi động cùng Windows", autostart_desc(self.autostart), 78.0);
-                lay.gap(12.0);
+                lay.push(Kind::Section("Khởi động".into()), "", "", 28.0);
+                lay.push(Kind::AutostartSeg, "Khởi động cùng Windows", autostart_desc(self.autostart), 68.0);
+                lay.gap(10.0);
 
-                lay.push(Kind::Section("Tích hợp Windows".into()), "", "", 32.0);
-                lay.push(Kind::Elevation, "Quyền quản trị", "", 66.0);
+                lay.push(Kind::Section("Tích hợp Windows".into()), "", "", 28.0);
+                lay.push(Kind::Elevation, "Quyền quản trị", "", 58.0);
                 let tb_sub = if active {
                     "Taskbar gốc trở lại ngay khi tạm tắt hoặc thoát WinDock"
                 } else {
@@ -553,16 +553,16 @@ impl Settings {
                 } else {
                     "Áp dụng khi bật WinDock"
                 };
-                lay.push(Kind::Toggle(Field::HideTaskbar), "Ẩn taskbar gốc của Windows", tb_sub, 62.0);
-                lay.push(Kind::Toggle(Field::ReserveSpace), "Giữ chỗ trên màn hình", sp_sub, 62.0);
+                lay.push(Kind::Toggle(Field::HideTaskbar), "Ẩn taskbar gốc của Windows", tb_sub, 56.0);
+                lay.push(Kind::Toggle(Field::ReserveSpace), "Giữ chỗ trên màn hình", sp_sub, 56.0);
                 lay.push(
                     Kind::StartMenuToggle,
                     "Lối tắt trong Start Menu",
                     "Tạo mục WinDock trong Start Menu để tìm và mở nhanh bất cứ lúc nào",
-                    62.0,
+                    56.0,
                 );
-                lay.gap(8.0);
-                lay.push(Kind::QuickActions, "", "", 54.0);
+                lay.gap(6.0);
+                lay.push(Kind::QuickActions, "", "", 48.0);
             }
             Tab::Dock => {
                 lay.push(Kind::Section("Kích thước & Giao diện".into()), "", "", 32.0);
