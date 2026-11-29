@@ -185,8 +185,8 @@ impl MenuBar {
         let (w, h) = (self.w, self.h);
         let hf = h as f32;
         let fonts = gfx::fonts();
-        let fs = (13.0 * s).round();
-        let base = (hf / 2.0 + fs * 0.36).round();
+        let fs = (15.0 * s).round();
+        let base = (hf / 2.0 + fs * 0.35).round();
         let white = [255, 255, 255, 255];
         let dim = [255, 255, 255, 165];
         let hover = self.hover;
@@ -227,12 +227,13 @@ impl MenuBar {
 
         if let Some((pct, ac)) = self.sys.battery {
             let txt = format!("{pct}%");
-            let pfs = (12.0 * s).round();
+            let pfs = (14.0 * s).round();
+            let pbase = (hf / 2.0 + pfs * 0.35).round();
             let ptw = gfx::text_width(&fonts.regular, pfs, &txt);
             let bw = 25.0 * s;
             let total = ptw + 6.0 * s + bw + 2.5 * s;
             region(pm, Hit::Battery, rx - total - 8.0 * s, rx + 8.0 * s);
-            gfx::draw_text(pm, &fonts.regular, pfs, rx - total, base, &txt, white);
+            gfx::draw_text(pm, &fonts.regular, pfs, rx - total, pbase, &txt, white);
             draw_battery(pm, rx - bw - 2.5 * s, hf / 2.0, s, pct, ac);
             rx -= total + 20.0 * s;
         }
@@ -262,8 +263,8 @@ impl MenuBar {
         }
 
         // tray icons, newest on the left
-        let slot = (28.0 * s).round();
-        let isz = (18.0 * s).round();
+        let slot = (24.0 * s).round();
+        let isz = (16.0 * s).min(hf - 6.0 * s).round();
         for (i, (_, icon, _)) in self.tray.iter().enumerate().rev() {
             if rx - slot < left_end + 120.0 * s {
                 break;
