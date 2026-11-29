@@ -447,7 +447,7 @@ impl Settings {
 
     fn range(f: Field) -> (f32, f32, f32) {
         match f {
-            Field::IconSize => (32.0, 96.0, 2.0),
+            Field::IconSize => (24.0, 96.0, 2.0),
             Field::IconGap => (0.0, 32.0, 1.0),
             Field::Magnification => (1.1, 2.5, 0.05),
             Field::DockOpacity | Field::MenubarOpacity => (0.0, 255.0, 1.0),
