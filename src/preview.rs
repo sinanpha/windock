@@ -1,0 +1,494 @@
+//! Live window previews above a dock icon, like the Windows taskbar's thumbnails.
+//!
+//! The popup is a normal (non-layered) window: we paint the cards with tiny-skia and DWM
+//! composites a live thumbnail of each window on top (`DwmRegisterThumbnail`), which also
+//! works for apps running as administrator.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use tiny_skia::Pixmap;
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::apps::{self, IconSet};
+use crate::gfx;
+use crate::util::{self, DOCK_HWND, WM_APP_REDRAW};
+
+const T_SHOW: usize = 1;
+const T_POLL: usize = 2;
+const SHOW_DELAY_MS: u32 = 400;
+const HIDE_GRACE_MS: u128 = 350;
+const MAX_CARDS: usize = 12;
+
+/// What the dock wants previewed.
+#[derive(Clone)]
+pub struct Target {
+    pub key: String,
+    pub windows: Vec<HWND>,
+    pub icon: Option<Rc<IconSet>>,
+    /// Screen x the popup is centred on, and the screen y its bottom edge sits at.
+    pub anchor_x: i32,
+    pub bottom: i32,
+    pub scale: f32,
+}
+
+struct Card {
+    hwnd: HWND,
+    title: String,
+    thumb: Option<isize>,
+    /// Card rectangle and its thumbnail box, in client px.
+    rect: (f32, f32, f32, f32),
+    tbox: (f32, f32, f32, f32),
+}
+
+struct Preview {
+    hwnd: HWND,
+    target: Option<Target>,
+    pending: Option<Target>,
+    visible: bool,
+    cards: Vec<Card>,
+    hover: Option<usize>,
+    hover_close: bool,
+    pm: Option<Pixmap>,
+    w: i32,
+    h: i32,
+    k: f32,
+    away_since: Option<Instant>,
+    tracking: bool,
+}
+
+thread_local! {
+    static PV: RefCell<Option<Preview>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Preview) -> R) -> Option<R> {
+    PV.with(|p| p.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+fn ensure() {
+    let exists = PV.with(|p| p.borrow().is_some());
+    if exists {
+        return;
+    }
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: util::hinstance(),
+            lpszClassName: w!("WinDock.Preview"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            w!("WinDock.Preview"),
+            w!("WinDock Preview"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(util::hinstance()),
+            None,
+        ) else {
+            return;
+        };
+        gfx::style_popup(hwnd, Some([70, 70, 76]));
+        PV.with(|p| {
+            *p.borrow_mut() = Some(Preview {
+                hwnd,
+                target: None,
+                pending: None,
+                visible: false,
+                cards: vec![],
+                hover: None,
+                hover_close: false,
+                pm: None,
+                w: 0,
+                h: 0,
+                k: 1.0,
+                away_since: None,
+                tracking: false,
+            })
+        });
+    }
+}
+
+// ---------------------------------------------------------------- public API (called by the dock)
+
+/// The mouse is over an app with windows.
+pub fn hover(t: Target) {
+    ensure();
+    with(|p| {
+        if p.visible {
+            p.away_since = None;
+            let same = p.target.as_ref().map(|c| c.key == t.key && c.windows == t.windows).unwrap_or(false);
+            if !same {
+                p.show(t);
+            }
+        } else {
+            p.pending = Some(t);
+            unsafe {
+                SetTimer(Some(p.hwnd), T_SHOW, SHOW_DELAY_MS, None);
+            }
+        }
+    });
+}
+
+/// The mouse left the app icons (the popup stays while the mouse is over it).
+pub fn unhover() {
+    with(|p| {
+        if !p.visible {
+            p.pending = None;
+            unsafe {
+                let _ = KillTimer(Some(p.hwnd), T_SHOW);
+            }
+        }
+    });
+}
+
+pub fn hide() {
+    with(|p| p.hide());
+}
+
+pub fn is_visible() -> bool {
+    with(|p| p.visible).unwrap_or(false)
+}
+
+// ---------------------------------------------------------------- implementation
+
+impl Preview {
+    fn unregister(&mut self) {
+        for c in &mut self.cards {
+            if let Some(id) = c.thumb.take() {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(id);
+                }
+            }
+        }
+    }
+
+    fn hide(&mut self) {
+        self.pending = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_SHOW);
+            let _ = KillTimer(Some(self.hwnd), T_POLL);
+        }
+        if !self.visible {
+            return;
+        }
+        self.unregister();
+        self.cards.clear();
+        self.visible = false;
+        self.target = None;
+        self.hover = None;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        util::post(&DOCK_HWND, WM_APP_REDRAW);
+    }
+
+    fn show(&mut self, t: Target) {
+        self.unregister();
+        let wins: Vec<HWND> = t.windows.iter().copied().filter(|&h| unsafe { IsWindow(Some(h)).as_bool() }).take(MAX_CARDS).collect();
+        if wins.is_empty() {
+            self.hide();
+            return;
+        }
+        let s = t.scale;
+        let (mon, _) = util::monitor_at(POINT { x: t.anchor_x, y: t.bottom - 1 });
+        let n = wins.len() as f32;
+        let (card_w, gap, pad) = (232.0 * s, 6.0 * s, 8.0 * s);
+        let total = n * card_w + (n - 1.0) * gap + 2.0 * pad;
+        let avail = (mon.right - mon.left) as f32 - 32.0 * s;
+        let k = if total > avail { (avail / total).max(0.4) } else { 1.0 };
+        self.k = k;
+        let (card_w, gap, pad) = (card_w * k, gap * k, pad * k);
+        let title_h = 30.0 * s * k.max(0.8);
+        let (tw, th) = (card_w - 16.0 * s * k, 132.0 * s * k);
+        let card_h = title_h + th + 8.0 * s * k;
+        self.w = (n * card_w + (n - 1.0) * gap + 2.0 * pad).ceil() as i32;
+        self.h = (card_h + 2.0 * pad).ceil() as i32;
+        let x = (t.anchor_x - self.w / 2).clamp(mon.left + 8, (mon.right - self.w - 8).max(mon.left));
+        let y = (t.bottom - self.h).max(mon.top);
+        self.cards = wins
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                let cx = pad + i as f32 * (card_w + gap);
+                Card {
+                    hwnd: h,
+                    title: apps::title(h),
+                    thumb: None,
+                    rect: (cx, pad, card_w, card_h),
+                    tbox: (cx + (card_w - tw) / 2.0, pad + title_h, tw, th),
+                }
+            })
+            .collect();
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, self.w, self.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        for c in &mut self.cards {
+            c.thumb = register_thumb(self.hwnd, c.hwnd, c.tbox);
+        }
+        self.visible = true;
+        self.target = Some(t);
+        self.away_since = None;
+        self.hover = None;
+        self.render();
+        unsafe {
+            SetTimer(Some(self.hwnd), T_POLL, 100, None);
+        }
+        util::post(&DOCK_HWND, WM_APP_REDRAW);
+    }
+
+    fn render(&mut self) {
+        let (w, h) = (self.w.max(1), self.h.max(1));
+        if self.pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
+            self.pm = Pixmap::new(w as u32, h as u32);
+        }
+        let Some(pm) = self.pm.as_mut() else { return };
+        let s = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
+        let k = self.k;
+        let fonts = gfx::fonts();
+        gfx::fill_rect(pm, 0.0, 0.0, w as f32, h as f32, [32, 32, 36, 255]);
+        let icon = self.target.as_ref().and_then(|t| t.icon.clone());
+        for (i, c) in self.cards.iter().enumerate() {
+            let (x, y, cw, _ch) = c.rect;
+            let hovered = self.hover == Some(i);
+            if hovered {
+                gfx::fill_rrect(pm, x, y, c.rect.2, c.rect.3, 8.0 * s, [255, 255, 255, 26]);
+            }
+            let title_h = c.tbox.1 - y;
+            let isz = (16.0 * s).round();
+            let ix = x + 8.0 * s * k;
+            let iy = y + (title_h - isz) / 2.0;
+            if let Some(set) = &icon {
+                gfx::draw_image(pm, set.best_for(isz), ix, iy, isz, 1.0);
+            }
+            let fs = (12.5 * s).round();
+            let close_w = 26.0 * s;
+            let tx = ix + isz + 8.0 * s;
+            let max_w = (x + cw - (if hovered { close_w + 6.0 * s } else { 8.0 * s })) - tx;
+            let t = gfx::fit_text(&fonts.regular, fs, &c.title, max_w);
+            gfx::draw_text(pm, &fonts.regular, fs, tx, y + title_h / 2.0 + fs * 0.36, &t, [255, 255, 255, 235]);
+            if hovered {
+                let (bx, by, bs) = close_rect(c, s);
+                if self.hover_close {
+                    gfx::fill_rrect(pm, bx, by, bs, bs, 5.0 * s, [196, 43, 28, 255]);
+                }
+                if let Some(icons) = &fonts.icons {
+                    gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), '\u{E8BB}', bx + bs / 2.0, by + bs / 2.0, [255, 255, 255, 255]);
+                } else {
+                    gfx::draw_text(pm, &fonts.regular, fs, bx + bs * 0.3, by + bs * 0.7, "×", [255, 255, 255, 255]);
+                }
+            }
+            // Placeholder under the live thumbnail (visible when a window has no thumbnail).
+            let (bx, by, bw, bh) = c.tbox;
+            if c.thumb.is_none() {
+                gfx::fill_rrect(pm, bx, by, bw, bh, 6.0 * s, [255, 255, 255, 14]);
+                if let Some(set) = &icon {
+                    let sz = (bh * 0.4).min(48.0 * s);
+                    gfx::draw_image(pm, set.best_for(sz), bx + (bw - sz) / 2.0, by + (bh - sz) / 2.0, sz, 1.0);
+                }
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn hit(&self, x: f32, y: f32) -> (Option<usize>, bool) {
+        let s = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
+        for (i, c) in self.cards.iter().enumerate() {
+            let (cx, cy, cw, ch) = c.rect;
+            if x >= cx && x < cx + cw && y >= cy && y < cy + ch {
+                let (bx, by, bs) = close_rect(c, s);
+                let on_close = x >= bx && x < bx + bs && y >= by && y < by + bs;
+                return (Some(i), on_close);
+            }
+        }
+        (None, false)
+    }
+
+    /// Periodic check: drop closed windows, hide once the mouse is away from icon and popup.
+    fn poll(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let before = self.cards.len();
+        if self.cards.iter().any(|c| unsafe { !IsWindow(Some(c.hwnd)).as_bool() }) {
+            if let Some(mut t) = self.target.clone() {
+                t.windows.retain(|&h| unsafe { IsWindow(Some(h)).as_bool() });
+                if t.windows.is_empty() {
+                    self.hide();
+                    return;
+                }
+                self.show(t);
+            }
+        }
+        let p = util::cursor_pos();
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        let over_popup = p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+        let key = self.target.as_ref().map(|t| t.key.clone());
+        let over_icon = key.is_some() && crate::dock::hovered_key() == key;
+        if over_popup || over_icon || self.cards.len() != before {
+            self.away_since = None;
+        } else {
+            let since = *self.away_since.get_or_insert_with(Instant::now);
+            if since.elapsed().as_millis() > HIDE_GRACE_MS {
+                self.hide();
+            }
+        }
+    }
+}
+
+fn close_rect(c: &Card, s: f32) -> (f32, f32, f32) {
+    let bs = 24.0 * s;
+    let title_h = c.tbox.1 - c.rect.1;
+    (c.rect.0 + c.rect.2 - bs - 4.0 * s, c.rect.1 + (title_h - bs) / 2.0, bs)
+}
+
+fn register_thumb(dest: HWND, src: HWND, tbox: (f32, f32, f32, f32)) -> Option<isize> {
+    unsafe {
+        let id = DwmRegisterThumbnail(dest, src).ok()?;
+        let size = DwmQuerySizeOrDefault(id);
+        let (bx, by, bw, bh) = tbox;
+        let (sw, sh) = (size.cx.max(1) as f32, size.cy.max(1) as f32);
+        let f = (bw / sw).min(bh / sh).min(1.0);
+        let (dw, dh) = (sw * f, sh * f);
+        let dx = bx + (bw - dw) / 2.0;
+        let dy = by + (bh - dh) / 2.0;
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT {
+                left: dx.round() as i32,
+                top: dy.round() as i32,
+                right: (dx + dw).round() as i32,
+                bottom: (dy + dh).round() as i32,
+            },
+            rcSource: RECT::default(),
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: false.into(),
+        };
+        if DwmUpdateThumbnailProperties(id, &props).is_err() || size.cx <= 0 || size.cy <= 0 {
+            let _ = DwmUnregisterThumbnail(id);
+            return None;
+        }
+        Some(id)
+    }
+}
+
+#[allow(non_snake_case)]
+unsafe fn DwmQuerySizeOrDefault(id: isize) -> SIZE {
+    DwmQueryThumbnailSourceSize(id).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- window procedure
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            PV.with(|p| {
+                if let Ok(g) = p.try_borrow() {
+                    if let Some(pm) = g.as_ref().and_then(|p| p.pm.as_ref()) {
+                        gfx::blit(hdc, pm);
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEMOVE => {
+            let (x, y) = util::lparam_xy(lp);
+            with(|p| {
+                if !p.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    p.tracking = true;
+                }
+                p.away_since = None;
+                let (hit, close) = p.hit(x as f32, y as f32);
+                if (hit, close) != (p.hover, p.hover_close) {
+                    p.hover = hit;
+                    p.hover_close = close;
+                    p.render();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|p| {
+                p.tracking = false;
+                if p.hover.is_some() {
+                    p.hover = None;
+                    p.hover_close = false;
+                    p.render();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_MBUTTONUP => {
+            let (x, y) = util::lparam_xy(lp);
+            let act = with(|p| {
+                let (hit, close) = p.hit(x as f32, y as f32);
+                hit.map(|i| (p.cards[i].hwnd, close || msg == WM_MBUTTONUP))
+            })
+            .flatten();
+            match act {
+                Some((h, true)) => {
+                    util::close_window(h);
+                    // the poll timer drops the card once the window is really gone
+                }
+                Some((h, false)) => {
+                    hide();
+                    util::focus_window(h);
+                }
+                None => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wp.0 {
+                T_SHOW => {
+                    let _ = KillTimer(Some(hwnd), T_SHOW);
+                    with(|p| {
+                        if let Some(t) = p.pending.take() {
+                            p.show(t);
+                        }
+                    });
+                }
+                T_POLL => {
+                    with(|p| p.poll());
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

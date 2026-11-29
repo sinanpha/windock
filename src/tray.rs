@@ -1,0 +1,535 @@
+//! System-tray host.
+//!
+//! `Shell_NotifyIcon` finds the tray with `FindWindow("Shell_TrayWnd")` and sends it a
+//! WM_COPYDATA. We create our own (hidden, top-most) `Shell_TrayWnd` so that we are found
+//! first, record every icon, and forward each message to Explorer's real tray so nothing
+//! breaks. A `TaskbarCreated` broadcast makes running apps re-register their icons.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use tiny_skia::Pixmap;
+use windows::core::{w, GUID};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::icons;
+use crate::util::{self, MENUBAR_HWND, WM_APP_TRAY};
+
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIM_SETVERSION: u32 = 4;
+const NIF_MESSAGE: u32 = 0x1;
+const NIF_ICON: u32 = 0x2;
+const NIF_TIP: u32 = 0x4;
+const NIF_STATE: u32 = 0x8;
+const NIF_GUID: u32 = 0x20;
+const NIS_HIDDEN: u32 = 0x1;
+const NIN_SELECT: u32 = WM_USER;
+const TRAY_SIGNATURE: i32 = 0x34753423;
+const T_PRUNE: usize = 1;
+const T_FIRST: usize = 2;
+const T_REBROADCAST: usize = 3;
+
+/// Ask every app to (re-)add its notification icons. Our own bars get the message too
+/// (synchronously, same thread) and must not treat it as an Explorer restart.
+fn broadcast_taskbar_created(msg: u32) {
+    util::SELF_BROADCAST.store(true, Ordering::SeqCst);
+    unsafe {
+        let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+    }
+    util::SELF_BROADCAST.store(false, Ordering::SeqCst);
+}
+
+/// NOTIFYICONDATAW as marshalled by shell32 (handles are always 32-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NotifyIconData32 {
+    cb_size: u32,
+    hwnd: u32,
+    uid: u32,
+    flags: u32,
+    callback: u32,
+    hicon: u32,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    version: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: GUID,
+    balloon_icon: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShellTrayData {
+    signature: i32,
+    message: u32,
+    nid: NotifyIconData32,
+}
+
+pub struct TrayIcon {
+    pub hwnd: u32,
+    pub uid: u32,
+    pub guid: Option<GUID>,
+    pub callback: u32,
+    pub version: u32,
+    pub tip: String,
+    pub hidden: bool,
+    pub icon: Option<Rc<Pixmap>>,
+    pub exe: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TrayKey {
+    pub hwnd: u32,
+    pub uid: u32,
+    pub guid: Option<GUID>,
+}
+
+thread_local! {
+    static ICONS: RefCell<Vec<TrayIcon>> = const { RefCell::new(Vec::new()) };
+    static HIDDEN_EXES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+static FAKE_TRAY: AtomicIsize = AtomicIsize::new(0);
+
+fn fake_tray() -> HWND {
+    HWND(FAKE_TRAY.load(Ordering::Relaxed) as *mut _)
+}
+
+/// Explorer's real taskbar (the first Shell_TrayWnd that is not ours).
+pub fn explorer_tray() -> Option<HWND> {
+    let own = std::process::id();
+    let mut after: Option<HWND> = None;
+    unsafe {
+        loop {
+            let h = FindWindowExW(None, after, w!("Shell_TrayWnd"), None).ok()?;
+            if h.is_invalid() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != own {
+                return Some(h);
+            }
+            after = Some(h);
+        }
+    }
+}
+
+fn find_index(v: &[TrayIcon], nid: &NotifyIconData32) -> Option<usize> {
+    if nid.flags & NIF_GUID != 0 && nid.guid != GUID::zeroed() {
+        if let Some(i) = v.iter().position(|t| t.guid == Some(nid.guid)) {
+            return Some(i);
+        }
+    }
+    v.iter().position(|t| t.hwnd == nid.hwnd && t.uid == nid.uid)
+}
+
+fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
+    ICONS.with(|cell| {
+        let Ok(mut v) = cell.try_borrow_mut() else { return false };
+        match msg {
+            NIM_ADD | NIM_MODIFY => {
+                let idx = match find_index(&v, nid) {
+                    Some(i) => i,
+                    None if msg == NIM_ADD => {
+                        let mut pid = 0u32;
+                        unsafe {
+                            GetWindowThreadProcessId(HWND(nid.hwnd as usize as *mut _), Some(&mut pid));
+                        }
+                        let exe = util_exe_name(pid);
+                        v.push(TrayIcon {
+                            hwnd: nid.hwnd,
+                            uid: nid.uid,
+                            guid: None,
+                            callback: 0,
+                            version: 0,
+                            tip: String::new(),
+                            hidden: false,
+                            icon: None,
+                            exe,
+                        });
+                        v.len() - 1
+                    }
+                    None => return false,
+                };
+                let t = &mut v[idx];
+                if nid.flags & NIF_GUID != 0 && nid.guid != GUID::zeroed() {
+                    t.guid = Some(nid.guid);
+                }
+                if nid.hwnd != 0 {
+                    t.hwnd = nid.hwnd;
+                }
+                if nid.flags & NIF_MESSAGE != 0 {
+                    t.callback = nid.callback;
+                }
+                if nid.flags & NIF_ICON != 0 {
+                    t.icon = if nid.hicon != 0 {
+                        icons::hicon_to_pixmap(HICON(nid.hicon as usize as *mut _)).map(Rc::new)
+                    } else {
+                        None
+                    };
+                }
+                if nid.flags & NIF_TIP != 0 {
+                    t.tip = util::from_wide(&nid.tip);
+                }
+                if nid.flags & NIF_STATE != 0 && nid.state_mask & NIS_HIDDEN != 0 {
+                    t.hidden = nid.state & NIS_HIDDEN != 0;
+                }
+                true
+            }
+            NIM_DELETE => {
+                if let Some(i) = find_index(&v, nid) {
+                    v.remove(i);
+                    true
+                } else {
+                    false
+                }
+            }
+            NIM_SETVERSION => {
+                if let Some(i) = find_index(&v, nid) {
+                    v[i].version = nid.version;
+                }
+                false
+            }
+            _ => false,
+        }
+    })
+}
+
+fn util_exe_name(pid: u32) -> String {
+    let p = crate::apps::exe_for_pid(pid);
+    std::path::Path::new(&p)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn debug_log(d: &ShellTrayData) {
+    use std::io::Write;
+    let dir = std::env::var("WINDOCK_DUMP").unwrap_or_default();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/tray.log")) {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(HWND(d.nid.hwnd as usize as *mut _), Some(&mut pid)) };
+        let _ = writeln!(
+            f,
+            "sig={:x} msg={} hwnd={:x} uid={} flags={:x} hicon={:x} ver={} pid={} exe={} tip={:?}",
+            d.signature, d.message, d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.hicon, d.nid.version, pid,
+            util_exe_name(pid), util::from_wide(&d.nid.tip)
+        );
+    }
+}
+
+unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COPYDATA => {
+            let cds = &*(lp.0 as *const COPYDATASTRUCT);
+            if cds.dwData == 1 && !cds.lpData.is_null() && cds.cbData as usize >= 8 {
+                // copy what we got into a zeroed full-size struct
+                let mut data: ShellTrayData = std::mem::zeroed();
+                let n = (cds.cbData as usize).min(std::mem::size_of::<ShellTrayData>());
+                std::ptr::copy_nonoverlapping(cds.lpData as *const u8, &mut data as *mut _ as *mut u8, n);
+                if std::env::var_os("WINDOCK_DUMP").is_some() {
+                    debug_log(&data);
+                }
+                if data.signature == TRAY_SIGNATURE && handle(data.message, &data.nid) {
+                    util::post(&MENUBAR_HWND, WM_APP_TRAY);
+                }
+            }
+            // Always let Explorer see the message too.
+            if let Some(real) = explorer_tray() {
+                let mut res: usize = 0;
+                let ok = SendMessageTimeoutW(real, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 3000, Some(&mut res));
+                if ok.0 != 0 {
+                    return LRESULT(res as isize);
+                }
+            }
+            LRESULT(if cds.dwData == 1 { 1 } else { 0 })
+        }
+        WM_TIMER if wp.0 == T_REBROADCAST => {
+            let _ = KillTimer(Some(hwnd), T_REBROADCAST);
+            broadcast_taskbar_created(crate::taskbar_created_msg());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_FIRST => {
+            // Apps find "the taskbar" with FindWindow(Shell_TrayWnd): stay the first one, above
+            // Explorer's, or their tray icons, badges and progress go to Explorer instead.
+            if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(hwnd) {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // drop icons of dead windows
+            let removed = ICONS.with(|c| {
+                let Ok(mut v) = c.try_borrow_mut() else { return false };
+                let before = v.len();
+                v.retain(|t| IsWindow(Some(HWND(t.hwnd as usize as *mut _))).as_bool());
+                before != v.len()
+            });
+            if removed {
+                util::post(&MENUBAR_HWND, WM_APP_TRAY);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ---------------------------------------------------------------- taskband (ITaskbarList)
+
+/// Messages ITaskbarList sends to the "taskband" window (offsets from WM_USER).
+const TB_PROGRESS_VALUE: u32 = WM_USER + 64; // lParam: 0..=65534
+const TB_PROGRESS_STATE: u32 = WM_USER + 65; // lParam: TBPF_*
+const TB_OVERLAY_ICON: u32 = WM_USER + 79;
+const TB_FIRST: u32 = WM_USER;
+const TB_LAST: u32 = WM_USER + 127;
+
+static TASKBAND: AtomicIsize = AtomicIsize::new(0);
+
+/// Explorer's own taskband window (the target before we took over), if any.
+fn explorer_taskband() -> Option<HWND> {
+    let real = explorer_tray()?;
+    let h = unsafe { GetPropW(real, w!("TaskbandHWND")) };
+    let h = HWND(h.0);
+    let ours = TASKBAND.load(Ordering::Relaxed);
+    (!h.is_invalid() && h.0 as isize != ours).then_some(h)
+}
+
+unsafe extern "system" fn taskband_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if (TB_FIRST..=TB_LAST).contains(&msg) {
+        if std::env::var_os("WINDOCK_DUMP").is_some() {
+            use std::io::Write;
+            let dir = std::env::var("WINDOCK_DUMP").unwrap_or_default();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/tray.log")) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(HWND(wp.0 as *mut _), Some(&mut pid));
+                let _ = writeln!(f, "taskband WM_USER+{} hwnd={:x} lparam={:x} exe={}", msg - WM_USER, wp.0, lp.0, util_exe_name(pid));
+            }
+        }
+        let target = HWND(wp.0 as *mut _);
+        match msg {
+            TB_OVERLAY_ICON => {
+                // Copy the icon now: the app may destroy it as soon as the call returns.
+                let icon = if lp.0 != 0 { icons::hicon_to_pixmap(HICON(lp.0 as *mut _)) } else { None };
+                crate::attention::set_overlay(target, icon);
+                util::post(&util::DOCK_HWND, util::WM_APP_REDRAW);
+            }
+            TB_PROGRESS_VALUE => {
+                crate::attention::set_progress_value(target, lp.0 as u32);
+                util::post(&util::DOCK_HWND, util::WM_APP_REDRAW);
+            }
+            TB_PROGRESS_STATE => {
+                crate::attention::set_progress_state(target, lp.0 as u32);
+                util::post(&util::DOCK_HWND, util::WM_APP_REDRAW);
+            }
+            _ => {}
+        }
+        // Keep Explorer's hidden taskbar in sync, so it is right again when WinDock exits.
+        if let Some(real) = explorer_taskband() {
+            let mut res: usize = 0;
+            if SendMessageTimeoutW(real, msg, wp, lp, SMTO_ABORTIFHUNG, 200, Some(&mut res)).0 != 0 {
+                return LRESULT(res as isize);
+            }
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn start_taskband(tray: HWND) {
+    unsafe {
+        util::register_class(w!("WinDock.Taskband"), Some(taskband_proc));
+        let Ok(h) = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("WinDock.Taskband"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(util::hinstance()),
+            None,
+        ) else {
+            return;
+        };
+        TASKBAND.store(h.0 as isize, Ordering::Relaxed);
+        let msgs: Vec<u32> = (TB_FIRST..=TB_LAST).collect();
+        crate::elevation::allow_messages(h, &msgs);
+        let _ = SetPropW(tray, w!("TaskbandHWND"), Some(HANDLE(h.0)));
+    }
+}
+
+/// Ask a window to re-send its taskbar state (overlay badge…) as it does when its
+/// taskbar button is created, so that WinDock learns badges set before it started.
+pub fn request_button_state(h: HWND) {
+    if TASKBAND.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let m = *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) });
+    unsafe {
+        let _ = SendNotifyMessageW(h, m, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn start(hidden_exes: &[String]) {
+    HIDDEN_EXES.with(|h| *h.borrow_mut() = hidden_exes.iter().map(|s| s.to_lowercase()).collect());
+    unsafe {
+        util::register_class(w!("Shell_TrayWnd"), Some(tray_proc));
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("Shell_TrayWnd"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(util::hinstance()),
+            None,
+        ) else {
+            return;
+        };
+        FAKE_TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
+        // When WinDock runs as administrator, normal apps must still be able to reach us.
+        crate::elevation::allow_messages(hwnd, &[WM_COPYDATA]);
+        start_taskband(hwnd);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetTimer(Some(hwnd), T_PRUNE, 3000, None);
+        SetTimer(Some(hwnd), T_FIRST, 500, None);
+        // Ask every running app to (re-)add its notification icons.
+        let msg = crate::taskbar_created_msg();
+        broadcast_taskbar_created(msg);
+        // once more a bit later, for apps that were busy the first time
+        SetTimer(Some(hwnd), T_REBROADCAST, 3000, None);
+    }
+}
+
+pub fn stop() {
+    let h = fake_tray();
+    if !h.is_invalid() {
+        unsafe {
+            let _ = RemovePropW(h, w!("TaskbandHWND"));
+            let tb = TASKBAND.swap(0, Ordering::Relaxed);
+            if tb != 0 {
+                let _ = DestroyWindow(HWND(tb as *mut _));
+            }
+            let _ = DestroyWindow(h);
+        }
+        FAKE_TRAY.store(0, Ordering::Relaxed);
+        // Make apps re-register with Explorer in case it missed anything.
+        broadcast_taskbar_created(crate::taskbar_created_msg());
+    }
+}
+
+/// Change which programs' icons are hidden (exe file names) and repaint the menu bar.
+pub fn set_hidden(hidden_exes: &[String]) {
+    HIDDEN_EXES.with(|h| *h.borrow_mut() = hidden_exes.iter().map(|s| s.to_lowercase()).collect());
+    util::post(&MENUBAR_HWND, WM_APP_TRAY);
+}
+
+pub fn is_running() -> bool {
+    !fake_tray().is_invalid()
+}
+
+/// One entry per program that has a tray icon (for the settings window): (exe, tooltip, icon).
+pub fn programs() -> Vec<(String, String, Option<Rc<Pixmap>>)> {
+    ICONS.with(|c| {
+        let Ok(v) = c.try_borrow() else { return vec![] };
+        let mut out: Vec<(String, String, Option<Rc<Pixmap>>)> = vec![];
+        for t in v.iter().filter(|t| !t.exe.is_empty() && t.icon.is_some()) {
+            if !out.iter().any(|(e, _, _)| *e == t.exe) {
+                let tip = t.tip.lines().next().unwrap_or("").to_string();
+                out.push((t.exe.clone(), tip, t.icon.clone()));
+            }
+        }
+        out
+    })
+}
+
+/// Snapshot of the icons that should be shown: (key, icon, tooltip).
+pub fn visible() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
+    if !is_running() {
+        return vec![];
+    }
+    let hidden = HIDDEN_EXES.with(|h| h.borrow().clone());
+    ICONS.with(|c| {
+        c.try_borrow()
+            .map(|v| {
+                v.iter()
+                    .filter(|t| !t.hidden && t.icon.is_some() && !hidden.iter().any(|h| *h == t.exe))
+                    .map(|t| (TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid }, t.icon.clone(), t.tip.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub enum Click {
+    Left,
+    Right,
+    Double,
+}
+
+fn makelong(lo: u32, hi: u32) -> usize {
+    ((lo & 0xFFFF) | ((hi & 0xFFFF) << 16)) as usize
+}
+
+/// Deliver a mouse click to the app that owns the icon, the same way Explorer does.
+pub fn click(key: TrayKey, kind: Click, anchor: POINT) {
+    let found = ICONS.with(|c| {
+        c.borrow().iter().find(|t| TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid } == key).map(|t| (t.hwnd, t.uid, t.callback, t.version))
+    });
+    let Some((hwnd, uid, callback, version)) = found else { return };
+    let h = HWND(hwnd as usize as *mut _);
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid);
+        let send = |m: u32| {
+            let (wp, lp) = if version >= 4 {
+                (makelong(anchor.x as u32, anchor.y as u32), makelong(m, uid) as isize)
+            } else {
+                (uid as usize, m as isize)
+            };
+            let _ = SendNotifyMessageW(h, callback, WPARAM(wp), LPARAM(lp));
+        };
+        match kind {
+            Click::Left => {
+                send(WM_LBUTTONDOWN);
+                send(WM_LBUTTONUP);
+                if version >= 3 {
+                    send(NIN_SELECT);
+                }
+            }
+            Click::Double => {
+                send(WM_LBUTTONDBLCLK);
+                if version >= 3 {
+                    send(NIN_SELECT);
+                }
+            }
+            Click::Right => {
+                send(WM_RBUTTONDOWN);
+                send(WM_RBUTTONUP);
+                if version >= 3 {
+                    send(WM_CONTEXTMENU);
+                }
+            }
+        }
+    }
+}

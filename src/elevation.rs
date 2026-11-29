@@ -1,0 +1,304 @@
+//! Running WinDock as administrator, and starting WinDock with Windows.
+//!
+//! Apps that run as administrator (PowerToys, …) only re-register their tray icons with a
+//! tray that is elevated too: Windows (UIPI) drops the `TaskbarCreated` broadcast a normal
+//! process sends them. So WinDock can optionally run elevated. In that mode it must:
+//! * let normal apps reach its windows (`ChangeWindowMessageFilterEx`), and
+//! * start apps through Explorer so they do not inherit the administrator token.
+
+use std::sync::OnceLock;
+
+use windows::core::{Interface, BSTR, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::util::wide;
+
+pub fn is_elevated() -> bool {
+    static E: OnceLock<bool> = OnceLock::new();
+    *E.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut el = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut el as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && el.TokenIsElevated != 0
+    })
+}
+
+/// Let processes with a lower integrity level send these messages to `hwnd`.
+pub fn allow_messages(hwnd: HWND, msgs: &[u32]) {
+    if !is_elevated() {
+        return;
+    }
+    for &m in msgs {
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- unelevated launch
+
+fn variant_bstr(s: &str) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        (*v.Anonymous.Anonymous).vt = VT_BSTR;
+        (*v.Anonymous.Anonymous).Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(s));
+    }
+    v
+}
+
+fn variant_i4(i: i32) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        (*v.Anonymous.Anonymous).vt = VT_I4;
+        (*v.Anonymous.Anonymous).Anonymous.lVal = i;
+    }
+    v
+}
+
+/// ShellExecute performed by Explorer (Raymond Chen's "desktop automation" technique):
+/// the new process gets Explorer's normal token instead of ours. Call on an STA thread.
+pub fn shell_execute_as_user(verb: &str, path: &str, args: Option<&str>) -> bool {
+    unsafe {
+        let run = || -> windows::core::Result<()> {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let loc = variant_i4(0); // CSIDL_DESKTOP
+            let root = VARIANT::default();
+            let mut hwnd = 0i32;
+            let disp = windows.FindWindowSW(&loc, &root, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+            let sp: IServiceProvider = disp.cast()?;
+            let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
+            let view = browser.QueryActiveShellView()?;
+            let bg: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+            let folder: IShellFolderViewDual = bg.cast()?;
+            let shell: IShellDispatch2 = folder.Application()?.cast()?;
+            let mut vargs = variant_bstr(args.unwrap_or(""));
+            let mut vdir = variant_bstr("");
+            let mut vverb = variant_bstr(verb);
+            let vshow = variant_i4(SW_SHOWNORMAL.0);
+            let r = shell.ShellExecute(&BSTR::from(path), &vargs, &vdir, &vverb, &vshow);
+            let _ = VariantClear(&mut vargs);
+            let _ = VariantClear(&mut vdir);
+            let _ = VariantClear(&mut vverb);
+            r
+        };
+        run().is_ok()
+    }
+}
+
+/// Restart WinDock as administrator (asks for UAC consent). Returns false if refused.
+pub fn relaunch_elevated() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = wide(&exe.to_string_lossy());
+    let args = wide("--restart");
+    let r = unsafe {
+        ShellExecuteW(None, windows::core::w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    r.0 as isize > 32
+}
+
+// ---------------------------------------------------------------- start with Windows
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Autostart {
+    Off,
+    /// HKCU\…\Run entry: starts as a normal user.
+    Normal,
+    /// Scheduled task at logon with highest privileges: starts elevated without a UAC prompt.
+    Admin,
+}
+
+const RUN_KEY: PCWSTR = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const VALUE: PCWSTR = windows::core::w!("WinDock");
+const TASK: &str = "WinDock";
+
+fn exe_path() -> String {
+    std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn run_key_set() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE, RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+fn task_exists() -> bool {
+    std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK])
+        .creation_flags_no_window()
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn autostart() -> Autostart {
+    if task_exists() {
+        Autostart::Admin
+    } else if run_key_set() {
+        Autostart::Normal
+    } else {
+        Autostart::Off
+    }
+}
+
+fn set_run_key(on: bool) {
+    unsafe {
+        if on {
+            let v = wide(&format!("\"{}\"", exe_path()));
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                VALUE,
+                REG_SZ.0,
+                Some(v.as_ptr() as *const _),
+                (v.len() * 2) as u32,
+            );
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE);
+        }
+    }
+}
+
+fn task_xml() -> String {
+    let user = std::env::var("USERDOMAIN").map(|d| format!("{d}\\")).unwrap_or_default()
+        + &std::env::var("USERNAME").unwrap_or_default();
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>WinDock (Dock + Menu Bar)</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command></Exec></Actions>
+</Task>"#,
+        user = esc(&user),
+        exe = esc(&exe_path())
+    )
+}
+
+/// Run schtasks with the given arguments, elevated (UAC prompt) when we are not already.
+fn schtasks(args: &str) -> bool {
+    if is_elevated() {
+        return std::process::Command::new("schtasks.exe")
+            .raw_args(args)
+            .creation_flags_no_window()
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    unsafe {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: windows::core::w!("runas"),
+            lpFile: windows::core::w!("schtasks.exe"),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        let a = HSTRING::from(args);
+        info.lpParameters = PCWSTR(a.as_ptr());
+        if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
+            return false;
+        }
+        WaitForSingleObject(info.hProcess, 30_000);
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        code == 0
+    }
+}
+
+/// Change how WinDock starts with Windows. Returns false if the change failed or was refused.
+pub fn set_autostart(mode: Autostart) -> bool {
+    let current = autostart();
+    if current == mode {
+        return true;
+    }
+    match mode {
+        Autostart::Off | Autostart::Normal => {
+            if current == Autostart::Admin && !schtasks(&format!("/Delete /TN {TASK} /F")) {
+                return false;
+            }
+            set_run_key(mode == Autostart::Normal);
+            true
+        }
+        Autostart::Admin => {
+            let path = crate::config::dir().join("windock-task.xml");
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            // schtasks wants UTF-16 for an XML that declares encoding="UTF-16"
+            let mut bytes = vec![0xFF, 0xFE];
+            for u in task_xml().encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            if std::fs::write(&path, bytes).is_err() {
+                return false;
+            }
+            let ok = schtasks(&format!("/Create /TN {TASK} /XML \"{}\" /F", path.display()));
+            let _ = std::fs::remove_file(&path);
+            if ok {
+                set_run_key(false);
+            }
+            ok
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+trait CommandExt {
+    fn creation_flags_no_window(&mut self) -> &mut Self;
+    fn raw_args(&mut self, s: &str) -> &mut Self;
+}
+
+impl CommandExt for std::process::Command {
+    fn creation_flags_no_window(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt as _;
+        self.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+    }
+    fn raw_args(&mut self, s: &str) -> &mut Self {
+        use std::os::windows::process::CommandExt as _;
+        self.raw_arg(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Manual check (opens Notepad through Explorer): cargo test -- --ignored launches_through_explorer
+    #[test]
+    #[ignore]
+    fn launches_through_explorer() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        assert!(super::shell_execute_as_user("open", "notepad.exe", None));
+    }
+}

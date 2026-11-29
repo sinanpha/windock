@@ -1,0 +1,1924 @@
+//! The macOS-style dock at the bottom of the primary monitor.
+
+use std::cell::RefCell;
+use std::f32::consts::PI;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_LWIN};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::apps::{self, IconSet, Launch, Pin};
+use crate::attention;
+use crate::browsers;
+use crate::filedrop::{self, Hint};
+use crate::config::{self, Config};
+use crate::gfx::{self, Canvas};
+use crate::preview;
+use crate::util::{self, *};
+
+const T_ANIM: usize = 1;
+const T_REFRESH: usize = 2;
+const T_TASKBAR: usize = 3;
+const T_PROGRESS: usize = 4;
+const T_DISPLAY: usize = 5;
+const ATTN_SECS: f32 = 1.5;
+
+struct Entry {
+    key: String,
+    name: String,
+    /// The `pinned` config entry (.lnk / exe / shell: path) when this app is pinned.
+    pin: Option<String>,
+    launch: Option<Launch>,
+    /// Executable of the app (pin target or the window's process), may be empty.
+    exe: String,
+    aumid: Option<String>,
+    windows: Vec<HWND>,
+    icon: Option<Rc<IconSet>>,
+    /// A running app being dragged into the pinned area: laid out with the pinned apps.
+    ghost_pin: bool,
+}
+
+impl Entry {
+    fn pinned(&self) -> bool {
+        self.pin.is_some()
+    }
+    fn in_pinned_zone(&self) -> bool {
+        self.pin.is_some() || self.ghost_pin
+    }
+}
+
+/// Files dragged over the dock from another app.
+struct FileDrag {
+    /// Icon under the cursor, and since when (held long enough: bring its window up).
+    target: Option<usize>,
+    since: Instant,
+    sprung: bool,
+    /// Programs dropped between icons get pinned at this position among the pinned apps.
+    pin_at: Option<usize>,
+    /// Over the Recycle Bin: dropping moves the files there.
+    on_trash: bool,
+}
+
+/// An icon being dragged to a new place (or out of the dock).
+struct Drag {
+    key: String,
+    /// Client coordinates of the mouse-down and of the cursor now.
+    start: (f32, f32),
+    cursor: (f32, f32),
+    active: bool,
+    was_pinned: bool,
+    /// Position among the running (unpinned) apps when the drag started.
+    unpinned_rank: usize,
+    /// Pinned icon dragged well above the dock: dropping it unpins it.
+    remove: bool,
+}
+
+struct Dock {
+    hwnd: HWND,
+    /// The monitor this dock lives on, and whether it only shows that monitor's windows.
+    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    device: String,
+    own_windows_only: bool,
+    canvas: Canvas,
+    cfg: Config,
+    pins: Vec<Pin>,
+    entries: Vec<Entry>,
+    mon: RECT,
+    scale: f32,
+    // metrics (physical px)
+    base: f32,
+    maxs: f32,
+    gap: f32,
+    hpad: f32,
+    bot_pad: f32,
+    panel_h: f32,
+    bottom_margin: f32,
+    mag_room: f32,
+    sep_w: f32,
+    win_x: i32,
+    win_y: i32,
+    win_w: i32,
+    win_h: i32,
+    // interaction state
+    hover: f32,
+    hovering: bool,
+    mouse_x: f32,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    bounce: Vec<(String, Instant)>,
+    anim: bool,
+    fg: HWND,
+    hidden: bool,
+    drag: Option<Drag>,
+    /// Apps asking for attention (a window flashed): bounce a few times.
+    attn_bounce: Vec<(String, Instant)>,
+    /// Windows already asked to re-send their taskbar state (badges).
+    notified: std::collections::HashSet<isize>,
+    /// Files being dragged over the dock (from Explorer…).
+    file_drag: Option<FileDrag>,
+    /// Timer running for an "indeterminate" progress bar animation.
+    progress_anim: bool,
+    // last layout: (x, y, size) per entry, panel rect, separator x
+    layout: Vec<(f32, f32, f32)>,
+    panel: (f32, f32, f32, f32),
+    sep_x: Option<f32>,
+    /// Start button (x, y, size) in the last layout, and its hover / pressed state.
+    start_rect: Option<(f32, f32, f32)>,
+    start_hover: bool,
+    start_pressed: bool,
+    /// Recycle Bin (x, y, size), the separator before it, its state and icon.
+    trash_rect: Option<(f32, f32, f32)>,
+    trash_sep: Option<f32>,
+    trash_hover: bool,
+    trash_pressed: bool,
+    trash_full: Option<bool>,
+    trash_icon: Option<Rc<IconSet>>,
+}
+
+thread_local! {
+    /// One dock per monitor; the first one (primary monitor) is the hub that receives the
+    /// app-wide messages (refresh, redraw, reload…) and applies them to all docks.
+    static DOCKS: RefCell<Vec<Dock>> = const { RefCell::new(Vec::new()) };
+    /// The dock whose window procedure is running (the target of `with`).
+    static CURRENT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Run `f` on the current dock (the one handling a message, else the primary one).
+/// Returns None if the state is busy (re-entrant call).
+fn with<R>(f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
+    let cur = CURRENT.with(|c| c.get());
+    DOCKS.with(|d| {
+        let mut g = d.try_borrow_mut().ok()?;
+        let i = g.iter().position(|x| x.hwnd.0 as isize == cur).unwrap_or(0);
+        g.get_mut(i).map(f)
+    })
+}
+
+/// Run `f` on every dock.
+fn with_all(mut f: impl FnMut(&mut Dock)) {
+    DOCKS.with(|d| {
+        if let Ok(mut g) = d.try_borrow_mut() {
+            for x in g.iter_mut() {
+                f(x);
+            }
+        }
+    });
+}
+
+/// Run `f` on the dock owning window `h`.
+fn with_hwnd<R>(h: HWND, f: impl FnOnce(&mut Dock) -> R) -> Option<R> {
+    let prev = CURRENT.with(|c| c.replace(h.0 as isize));
+    let r = with(f);
+    CURRENT.with(|c| c.set(prev));
+    r
+}
+
+/// Makes `hwnd` the current dock while its window procedure runs.
+struct CurrentGuard(isize);
+impl CurrentGuard {
+    fn enter(hwnd: HWND) -> Self {
+        CurrentGuard(CURRENT.with(|c| c.replace(hwnd.0 as isize)))
+    }
+}
+impl Drop for CurrentGuard {
+    fn drop(&mut self) {
+        CURRENT.with(|c| c.set(self.0));
+    }
+}
+
+impl Dock {
+    fn sep_index(&self) -> Option<usize> {
+        let first_unpinned = self.entries.iter().position(|e| !e.in_pinned_zone())?;
+        (first_unpinned > 0).then_some(first_unpinned)
+    }
+
+    fn update_metrics(&mut self) {
+        let (mon, scale) = util::monitor_rect(self.hmon);
+        self.mon = mon;
+        self.scale = scale;
+        let s = scale;
+        self.base = (self.cfg.icon_size * s).round();
+        self.maxs = self.cfg.magnification.clamp(1.0, 3.0);
+        self.gap = (self.cfg.icon_gap.clamp(0.0, 40.0) * s).round();
+        self.hpad = (self.cfg.icon_gap.clamp(8.0, 16.0) * s).round();
+        self.bot_pad = (9.0 * s).round();
+        self.panel_h = self.base + (6.0 * s).round() + self.bot_pad;
+        self.bottom_margin = (6.0 * s).round();
+        self.mag_room = (self.base * (self.maxs - 1.0)).ceil();
+        self.sep_w = (12.0 * s).round();
+        let label_room = (44.0 * s).round();
+        let n = self.entries.len().max(1) as f32;
+        let sep = if self.sep_index().is_some() { self.sep_w } else { 0.0 };
+        let base_total = n * self.base + (n - 1.0) * self.gap + 2.0 * self.hpad + sep + self.start_slot() + self.trash_slot();
+        let mon_w = mon.right - mon.left;
+        let want = base_total + 3.2 * self.base * (self.maxs - 1.0) + 260.0 * s;
+        self.win_w = (want.ceil() as i32).min(mon_w);
+        self.win_h = (label_room + self.mag_room + self.panel_h + self.bottom_margin).ceil() as i32;
+        self.win_x = mon.left + (mon_w - self.win_w) / 2;
+        self.win_y = mon.bottom - self.win_h;
+    }
+
+    fn appbar_thickness(&self) -> i32 {
+        (self.panel_h + self.bottom_margin + 4.0 * self.scale).ceil() as i32
+    }
+
+    fn bounce_offset(&self, key: &str) -> f32 {
+        let launch = self.bounce.iter().find(|(k, _)| k == key).map(|(_, t)| {
+            let t = t.elapsed().as_secs_f32();
+            let amp = self.base * 0.42 * (1.0 - t / 2.0).max(0.3);
+            amp * (t * PI / 0.5).sin().abs()
+        });
+        // attention: three quick, high hops (like macOS when an app needs you)
+        let attn = self.attn_bounce.iter().find(|(k, _)| k == key).map(|(_, t)| {
+            let t = t.elapsed().as_secs_f32().min(ATTN_SECS);
+            self.base * 0.5 * (t * PI / (ATTN_SECS / 3.0)).sin().abs()
+        });
+        launch.or(attn).unwrap_or(0.0)
+    }
+
+    fn compute_layout(&mut self) {
+        let n = self.entries.len();
+        let sep_i = self.sep_index();
+        let unit = self.base + self.gap;
+        let sep = if sep_i.is_some() { self.sep_w } else { 0.0 };
+        let nf = n.max(1) as f32;
+        let st = self.start_slot();
+        let base_total = nf * self.base + (nf - 1.0) * self.gap + 2.0 * self.hpad + sep + st;
+        let mut centers = Vec::with_capacity(n);
+        let mut x = (self.win_w as f32 - base_total) / 2.0 + self.hpad + st;
+        for i in 0..n {
+            if Some(i) == sep_i {
+                x += self.sep_w;
+            }
+            centers.push(x + self.base / 2.0);
+            x += unit;
+        }
+        let range = 3.0;
+        let sizes: Vec<f32> = centers
+            .iter()
+            .map(|c| {
+                let d = ((self.mouse_x - c) / unit).abs();
+                let f = if d < range { (1.0 + (PI * d / range).cos()) / 2.0 } else { 0.0 };
+                self.base * (1.0 + (self.maxs - 1.0) * self.hover * f)
+            })
+            .collect();
+        let total = st + self.trash_slot() + if n == 0 {
+            self.base + 2.0 * self.hpad
+        } else {
+            sizes.iter().sum::<f32>() + (nf - 1.0) * self.gap + 2.0 * self.hpad + sep
+        };
+        let left = (self.win_w as f32 - total) / 2.0;
+        let panel_y = self.win_h as f32 - self.bottom_margin - self.panel_h;
+        let icon_bottom = panel_y + self.panel_h - self.bot_pad;
+        self.layout.clear();
+        self.sep_x = None;
+        self.start_rect = (st > 0.0).then(|| (left + self.hpad, icon_bottom - self.base, self.base));
+        let mut x = left + self.hpad + st;
+        for i in 0..n {
+            if Some(i) == sep_i {
+                let prev_end = x - self.gap;
+                self.sep_x = Some(((prev_end + x + self.sep_w) / 2.0).round());
+                x += self.sep_w;
+            }
+            let size = sizes[i];
+            let y = icon_bottom - size - self.bounce_offset(&self.entries[i].key);
+            self.layout.push((x, y, size));
+            x += size + self.gap;
+        }
+        self.trash_rect = None;
+        self.trash_sep = None;
+        if self.cfg.trash_button {
+            let prev_end = x - self.gap;
+            self.trash_sep = Some(((prev_end + x + self.sep_w) / 2.0).round());
+            x += self.sep_w;
+            self.trash_rect = Some((x, icon_bottom - self.base, self.base));
+        }
+        self.panel = (left, panel_y, total, self.panel_h);
+    }
+
+    /// Width taken by the Start button (with its gap), 0 when it is off.
+    fn start_slot(&self) -> f32 {
+        if self.cfg.start_button { self.base + self.gap } else { 0.0 }
+    }
+
+    /// Width taken by the Recycle Bin (gap, separator, icon), 0 when it is off.
+    fn trash_slot(&self) -> f32 {
+        if self.cfg.trash_button { self.gap + self.sep_w + self.base } else { 0.0 }
+    }
+
+    fn hit_trash(&self, x: f32) -> bool {
+        let half = self.gap / 2.0;
+        self.trash_rect.map(|(tx, _, sz)| x >= tx - half && x < tx + sz + half).unwrap_or(false)
+    }
+
+    /// Re-read whether the bin is empty and fetch the matching icon when that changed.
+    fn refresh_trash(&mut self) -> bool {
+        if !self.cfg.trash_button {
+            return false;
+        }
+        crate::trash::start_watch();
+        let full = crate::trash::cached_full().unwrap_or(false);
+        if self.trash_full == Some(full) && self.trash_icon.is_some() {
+            return false;
+        }
+        self.trash_full = Some(full);
+        let small = self.base.round() as i32;
+        let large = (self.base * self.maxs).round() as i32;
+        self.trash_icon = crate::trash::icon(small, large);
+        true
+    }
+
+    fn hit_start(&self, x: f32) -> bool {
+        let half = self.gap / 2.0;
+        self.start_rect.map(|(sx, _, sz)| x >= sx - half && x < sx + sz + half).unwrap_or(false)
+    }
+
+    fn hit_x(&self, x: f32) -> Option<usize> {
+        let half = self.gap / 2.0;
+        self.layout.iter().position(|&(ix, _, sz)| x >= ix - half && x < ix + sz + half)
+    }
+
+    fn render(&mut self) {
+        if self.hidden {
+            return;
+        }
+        self.compute_layout();
+        let s = self.scale;
+        let (w, h) = (self.win_w, self.win_h);
+        let (px, py, pw, ph) = self.panel;
+        let pin_mark = self.file_drag.as_ref().and_then(|f| f.pin_at).map(|_| self.pin_slot(self.mouse_x).1);
+        let pm = self.canvas.begin(w, h);
+
+        // Nearly invisible hit areas: keep the mouse "inside" while icons are magnified
+        // and make the strip under the dock (screen edge) clickable.
+        if self.hover > 0.01 || self.hovering {
+            gfx::fill_rect(pm, px, py - self.mag_room, pw, self.mag_room, [0, 0, 0, 1]);
+        }
+        gfx::fill_rect(pm, px, py + ph, pw, h as f32 - (py + ph), [0, 0, 0, 1]);
+
+        // Panel
+        let radius = (16.0 * s).round();
+        if let Some(path) = gfx::rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, radius) {
+            gfx::fill_path(pm, &path, [28, 28, 32, self.cfg.dock_opacity]);
+            gfx::stroke_path(pm, &path, [255, 255, 255, 48], 1.0 * s.max(1.0));
+        }
+        if let Some(sx) = self.sep_x {
+            let pad = 10.0 * s;
+            gfx::fill_rect(pm, sx, py + pad, (1.0 * s).max(1.0), ph - 2.0 * pad, [255, 255, 255, 70]);
+        }
+        if let Some((sx, sy, sz)) = self.start_rect {
+            if self.start_hover || self.start_pressed {
+                let pad = 4.0 * s;
+                let a = if self.start_pressed { 26 } else { 40 };
+                gfx::fill_rrect(pm, sx - pad, sy - pad, sz + 2.0 * pad, sz + 2.0 * pad, 8.0 * s, [255, 255, 255, a]);
+            }
+            draw_start_logo(pm, sx, sy, sz);
+        }
+        if let (Some(tsx), Some((tx, ty, tsz))) = (self.trash_sep, self.trash_rect) {
+            let pad = 10.0 * s;
+            gfx::fill_rect(pm, tsx, py + pad, (1.0 * s).max(1.0), ph - 2.0 * pad, [255, 255, 255, 70]);
+            let target = self.file_drag.as_ref().map(|f| f.on_trash).unwrap_or(false);
+            if self.trash_hover || self.trash_pressed || target {
+                let pad = 4.0 * s;
+                let a = if self.trash_pressed { 26 } else { 40 };
+                gfx::fill_rrect(pm, tx - pad, ty - pad, tsz + 2.0 * pad, tsz + 2.0 * pad, 8.0 * s, [255, 255, 255, a]);
+            }
+            if let Some(set) = &self.trash_icon {
+                gfx::draw_image(pm, set.best_for(tsz), tx, ty, tsz, 1.0);
+            }
+        }
+
+        // Files dragged over the dock: light up the target icon, or mark where a program would be pinned
+        if let Some(fd) = &self.file_drag {
+            if let Some(&(ix, iy, sz)) = fd.target.and_then(|i| self.layout.get(i)) {
+                let pad = 5.0 * s;
+                gfx::fill_rrect(pm, ix - pad, iy - pad, sz + 2.0 * pad, sz + 2.0 * pad, sz * 0.26, [255, 255, 255, 60]);
+            }
+            if let Some(x) = pin_mark {
+                gfx::fill_rrect(pm, x - 1.5 * s, py + 8.0 * s, 3.0 * s, ph - 16.0 * s, 1.5 * s, [76, 194, 255, 255]);
+            }
+        }
+
+        // Icons (the one being dragged is drawn last, under the cursor)
+        let dragging = self.drag.as_ref().filter(|d| d.active).map(|d| (d.key.clone(), d.cursor, d.remove));
+        let mut dragged: Option<(usize, f32, f32, f32)> = None;
+        let mut any_indeterminate = false;
+        for (i, e) in self.entries.iter().enumerate() {
+            let (ix, iy, sz) = self.layout[i];
+            if let Some((key, (cx, cy), _)) = &dragging {
+                if *key == e.key {
+                    let dx = (cx - sz / 2.0).clamp(0.0, w as f32 - sz);
+                    let dy = (cy - sz / 2.0).min(iy).max(0.0);
+                    dragged = Some((i, dx, dy, sz));
+                    continue;
+                }
+            }
+            if self.maxs <= 1.001 && dragging.is_none() && (self.hovered == Some(i) || self.pressed == Some(i)) {
+                // no magnification: light up the icon's slot, like the Windows 11 taskbar
+                let pad = 4.0 * s;
+                let a = if self.pressed == Some(i) { 26 } else { 40 };
+                gfx::fill_rrect(pm, ix - pad, iy - pad, sz + 2.0 * pad, sz + 2.0 * pad, 8.0 * s, [255, 255, 255, a]);
+            }
+            let opacity = if self.pressed == Some(i) { 0.6 } else { 1.0 };
+            draw_icon(pm, e, ix, iy, sz, opacity);
+            if !e.windows.is_empty() {
+                let active = e.windows.contains(&self.fg);
+                let cx = ix + sz / 2.0;
+                let cy = py + ph - self.bot_pad / 2.0;
+                let (r, c) = if attention::is_flashing(&e.windows) {
+                    // the app wants you (new message…): orange, like a flashing taskbar button
+                    (2.8 * s, [255, 159, 10, 255])
+                } else if active {
+                    (2.4 * s, [255, 255, 255, 240])
+                } else {
+                    (2.0 * s, [255, 255, 255, 150])
+                };
+                gfx::fill_circle(pm, cx, cy, r, c);
+                if let Some(p) = attention::progress_for(&e.windows) {
+                    any_indeterminate |= p.state == attention::TBPF_INDETERMINATE;
+                    draw_progress(pm, p, ix, iy, sz, s);
+                }
+                if let Some(badge) = attention::overlay_for(&e.windows) {
+                    draw_badge(pm, &badge, ix, iy, sz, s);
+                }
+            }
+        }
+        if let (Some((i, dx, dy, sz)), Some((_, _, remove))) = (dragged, &dragging) {
+            draw_icon(pm, &self.entries[i], dx, dy, sz, if *remove { 0.45 } else { 0.9 });
+            if *remove {
+                draw_label(pm, s, w, dx + sz / 2.0, dy, "Bỏ khỏi Dock");
+            }
+        }
+
+        // Label above the hovered icon (the live preview shows names itself)
+        let show_label = self.hovering && (self.hover > 0.5 || self.maxs <= 1.001) && dragging.is_none() && !preview::is_visible();
+        if show_label && self.trash_hover {
+            if let Some((tx, ty, tsz)) = self.trash_rect {
+                draw_label(pm, s, w, tx + tsz / 2.0, ty, "Thùng rác");
+            }
+        }
+        if show_label && self.start_hover {
+            if let Some((sx, sy, sz)) = self.start_rect {
+                draw_label(pm, s, w, sx + sz / 2.0, sy, "Start");
+            }
+        }
+        if let (true, Some(i)) = (show_label, self.hovered) {
+            if let (Some(e), Some(&(ix, iy, sz))) = (self.entries.get(i), self.layout.get(i)) {
+                draw_label(pm, s, w, ix + sz / 2.0, iy, &e.name);
+            }
+        }
+
+        if any_indeterminate != self.progress_anim {
+            self.progress_anim = any_indeterminate;
+            unsafe {
+                if any_indeterminate {
+                    SetTimer(Some(self.hwnd), T_PROGRESS, 40, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), T_PROGRESS);
+                }
+            }
+        }
+        self.canvas.present(self.hwnd, self.win_x, self.win_y);
+    }
+
+    /// Tell the preview popup which app (if any) the mouse is over.
+    fn update_preview(&self) {
+        let target = self.hovered.and_then(|i| self.entries.get(i).map(|e| (i, e)));
+        match target {
+            Some((i, e)) if !e.windows.is_empty() && self.drag.is_none() && self.file_drag.is_none() && self.cfg.window_previews => {
+                let (ix, _, sz) = self.layout[i];
+                let top = self.panel.1 - self.mag_room;
+                preview::hover(preview::Target {
+                    key: e.key.clone(),
+                    windows: e.windows.clone(),
+                    icon: e.icon.clone(),
+                    anchor_x: self.win_x + (ix + sz / 2.0).round() as i32,
+                    bottom: self.win_y + (top - 6.0 * self.scale).round() as i32,
+                    scale: self.scale,
+                });
+            }
+            _ => preview::unhover(),
+        }
+    }
+
+    // ------------------------------------------------------------ files dropped from other apps
+
+    /// Where (among the pinned apps) a program dropped at client x would be pinned,
+    /// and the x of the insertion mark.
+    fn pin_slot(&self, x: f32) -> (usize, f32) {
+        let pinned: Vec<usize> = (0..self.entries.len()).filter(|&j| self.entries[j].pinned()).collect();
+        let k = pinned.iter().filter(|&&j| self.layout[j].0 + self.layout[j].2 / 2.0 < x).count();
+        let mark = match (k, pinned.first()) {
+            (0, Some(&j)) => self.layout[j].0 - self.gap / 2.0,
+            (0, None) => self.panel.0 + self.hpad / 2.0,
+            (k, _) => {
+                let j = pinned[k - 1];
+                self.layout[j].0 + self.layout[j].2 + self.gap / 2.0
+            }
+        };
+        (k, mark)
+    }
+
+    fn file_drag_over(&mut self, sx: i32, files: &[String]) -> Hint {
+        self.ensure_anim();
+        preview::hide();
+        let x = (sx - self.win_x) as f32;
+        let hit = if files.is_empty() { None } else { self.hit_x(x) };
+        let on_trash = !files.is_empty() && self.hit_trash(x);
+        let pin_at = (hit.is_none() && filedrop::pinnable(files)).then(|| self.pin_slot(x).0);
+        let hint = if on_trash {
+            Hint::Trash
+        } else {
+            match hit.and_then(|i| self.entries.get(i)) {
+            Some(e) if is_explorer(e) => Hint::OpenLocation,
+            Some(e) if e.launch.is_some() => Hint::OpenWith(e.name.clone()),
+            Some(_) => Hint::None,
+            None if pin_at.is_some() => Hint::Pin,
+            None => Hint::None,
+            }
+        };
+        let fd = self.file_drag.get_or_insert(FileDrag { target: None, since: Instant::now(), sprung: false, pin_at: None, on_trash: false });
+        if fd.target != hit {
+            fd.target = hit;
+            fd.since = Instant::now();
+            fd.sprung = false;
+        }
+        let changed = fd.pin_at != pin_at || fd.on_trash != on_trash;
+        fd.pin_at = pin_at;
+        fd.on_trash = on_trash;
+        if changed {
+            self.render();
+        }
+        hint
+    }
+
+    /// Held over a running app for a moment: bring its window up so the files can be
+    /// dropped into it. Called from the animation tick.
+    fn file_drag_spring(&mut self) {
+        let Some(fd) = self.file_drag.as_mut() else { return };
+        if fd.sprung || fd.since.elapsed().as_millis() < 900 {
+            return;
+        }
+        let win = fd.target.and_then(|i| self.entries.get(i)).and_then(|e| e.windows.first().copied());
+        if let Some(h) = win {
+            fd.sprung = true;
+            util::focus_window(h);
+        }
+    }
+
+    // ------------------------------------------------------------ drag & drop
+
+    fn start_drag(&mut self, i: usize, x: f32, y: f32) {
+        let Some(e) = self.entries.get(i) else { return };
+        let npinned = self.entries.iter().filter(|e| e.pinned()).count();
+        self.drag = Some(Drag {
+            key: e.key.clone(),
+            start: (x, y),
+            cursor: (x, y),
+            active: false,
+            was_pinned: e.pinned(),
+            unpinned_rank: i.saturating_sub(npinned),
+            remove: false,
+        });
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
+
+    /// Follow the cursor: activate after a small move, then move the icon to its new slot.
+    fn drag_update(&mut self, x: f32, y: f32) -> bool {
+        let threshold = 6.0 * self.scale;
+        let Some(dr) = self.drag.as_mut() else { return false };
+        dr.cursor = (x, y);
+        if !dr.active {
+            if (x - dr.start.0).abs() < threshold && (y - dr.start.1).abs() < threshold {
+                return false;
+            }
+            let draggable = self.entries.iter().any(|e| e.key == dr.key && (e.pinned() || e.launch.is_some()));
+            if !draggable {
+                return false;
+            }
+            dr.active = true;
+            self.pressed = None;
+            preview::hide();
+        }
+        let (key, was_pinned, rank) = (dr.key.clone(), dr.was_pinned, dr.unpinned_rank);
+        let Some(cur) = self.entries.iter().position(|e| e.key == key) else { return true };
+        let remove = was_pinned && y < self.panel.1 - self.mag_room - self.base * 0.3;
+        // Other icons of the pinned area, with their centres as if the dragged icon's slot
+        // were closed up. Comparing against these (not the live ones) avoids flip-flopping:
+        // the icon moves one slot when the cursor passes half a slot past a neighbour.
+        let slot_w = self.layout.get(cur).map(|l| l.2).unwrap_or(self.base) + self.gap;
+        let pinned_centers: Vec<f32> = (0..self.entries.len())
+            .filter(|&j| j != cur && self.entries[j].pinned())
+            .map(|j| {
+                let c = self.layout[j].0 + self.layout[j].2 / 2.0;
+                (if j > cur { c - slot_w } else { c }) + slot_w / 2.0
+            })
+            .collect();
+        let zone_edge = (0..self.entries.len())
+            .filter(|&j| j != cur && self.entries[j].pinned())
+            .last()
+            .map(|j| self.layout[j].0 + self.layout[j].2 + self.gap / 2.0 + self.sep_w / 2.0)
+            .unwrap_or(self.panel.0 + self.hpad + self.base / 2.0);
+        let sep_before = self.sep_index().is_some();
+        let mut e = self.entries.remove(cur);
+        if was_pinned || x < zone_edge {
+            e.ghost_pin = !was_pinned;
+            let k = pinned_centers.iter().filter(|&&c| c < x).count();
+            self.entries.insert(k, e);
+        } else {
+            e.ghost_pin = false;
+            let npinned = self.entries.iter().filter(|e| e.pinned()).count();
+            let idx = (npinned + rank).min(self.entries.len());
+            self.entries.insert(idx, e);
+        }
+        if let Some(dr) = self.drag.as_mut() {
+            dr.remove = remove;
+        }
+        if self.sep_index().is_some() != sep_before {
+            self.update_metrics();
+        }
+        true
+    }
+
+    /// Mouse released. Returns Some(true) when a drag was completed (not a click).
+    fn end_drag(&mut self) -> Option<bool> {
+        let dr = self.drag.take()?;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if !dr.active {
+            return Some(false);
+        }
+        if dr.remove {
+            if let Some(pin) = self.entries.iter().find(|e| e.key == dr.key).and_then(|e| e.pin.clone()) {
+                self.cfg.pinned.retain(|p| !p.eq_ignore_ascii_case(&pin));
+                self.pins.retain(|p| !p.path.eq_ignore_ascii_case(&pin));
+                browsers::delete_own_shortcut(&pin);
+            }
+        } else {
+            let mut cfg_pins = vec![];
+            let mut pins = vec![];
+            for e in &self.entries {
+                let path = if let Some(p) = &e.pin {
+                    p.clone()
+                } else if e.ghost_pin {
+                    match pin_path_for(e) {
+                        Some(p) => p,
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                };
+                if cfg_pins.iter().any(|p: &String| p.eq_ignore_ascii_case(&path)) {
+                    continue;
+                }
+                let pin = self.pins.iter().find(|p| p.path.eq_ignore_ascii_case(&path)).cloned();
+                pins.push(pin.unwrap_or_else(|| apps::resolve_pin(&path)));
+                cfg_pins.push(path);
+            }
+            self.cfg.pinned = cfg_pins;
+            self.pins = pins;
+        }
+        for e in &mut self.entries {
+            e.ghost_pin = false;
+        }
+        self.pins_changed();
+        Some(true)
+    }
+
+    /// Capture lost mid-drag (e.g. Alt+Tab): put everything back.
+    fn cancel_drag(&mut self) {
+        if let Some(dr) = self.drag.take() {
+            if dr.active {
+                for e in &mut self.entries {
+                    e.ghost_pin = false;
+                }
+                // rebuild from the unchanged pins
+                self.entries.sort_by_key(|e| !e.pinned());
+                self.refresh();
+                self.update_metrics();
+                self.render();
+            }
+        }
+    }
+
+    fn ensure_anim(&mut self) {
+        if !self.anim {
+            self.anim = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
+            }
+        }
+    }
+
+    /// One animation frame. Returns whether the animation timer should keep running.
+    fn tick(&mut self) -> bool {
+        let mut p = cursor_pos();
+        if let Ok(fake) = std::env::var("WINDOCK_FAKE_CURSOR") {
+            if let Some((a, b)) = fake.split_once(',') {
+                p = POINT { x: a.trim().parse().unwrap_or(p.x), y: b.trim().parse().unwrap_or(p.y) };
+            }
+        }
+        let x = (p.x - self.win_x) as f32;
+        let y = (p.y - self.win_y) as f32;
+        let (px, py, pw, _) = self.panel;
+        let top = if self.hovering { py - self.mag_room } else { py };
+        let dragging = self.drag.as_ref().map(|d| d.active).unwrap_or(false);
+        let inside = dragging
+            || (!self.hidden && x >= px && x <= px + pw && y >= top && y <= self.win_h as f32 && p.x >= self.mon.left);
+        let target = if inside && self.maxs > 1.0 { 1.0 } else { 0.0 };
+        let prev = (self.hover, self.mouse_x, self.hovered, self.hovering);
+        let moved = if self.drag.is_some() { self.drag_update(x, y) } else { false };
+        self.hovering = inside;
+        self.hover += (target - self.hover) * 0.28;
+        if (target - self.hover).abs() < 0.01 {
+            self.hover = target;
+        }
+        if inside {
+            self.mouse_x = x;
+        }
+        self.hovered = if inside { self.hit_x(x) } else { None };
+        let start_was = self.start_hover;
+        self.start_hover = inside && self.hit_start(x);
+        let trash_was = self.trash_hover;
+        self.trash_hover = inside && self.hit_trash(x);
+        // stop bouncing once the app has a window (after at least one hop) or after 2 s
+        let entries = &self.entries;
+        self.bounce.retain(|(k, t)| {
+            let el = t.elapsed().as_secs_f32();
+            let running = entries.iter().any(|e| &e.key == k && !e.windows.is_empty());
+            el < 2.0 && !(running && el > 0.5 && (el % 0.5) < 0.06)
+        });
+        self.attn_bounce.retain(|(_, t)| t.elapsed().as_secs_f32() < ATTN_SECS);
+        if self.hovered != prev.2 {
+            self.update_preview();
+        }
+        let changed = moved || start_was != self.start_hover || trash_was != self.trash_hover || prev != (self.hover, self.mouse_x, self.hovered, self.hovering) || !self.bounce.is_empty() || !self.attn_bounce.is_empty();
+        if changed {
+            self.render();
+        }
+        self.file_drag_spring();
+        inside || self.hover > 0.0 || !self.bounce.is_empty() || self.drag.is_some() || !self.attn_bounce.is_empty() || self.file_drag.is_some()
+    }
+
+    /// Re-enumerate windows and rebuild the entry list. Returns true when something changed.
+    fn refresh(&mut self) -> bool {
+        if self.drag.as_ref().map(|d| d.active).unwrap_or(false) {
+            return false; // entries are being reordered by hand
+        }
+        let mut wins = apps::list_windows();
+        if self.own_windows_only {
+            // one dock per monitor: only the windows on this one
+            wins.retain(|&h| util::monitor_of_window(h) == self.hmon);
+        }
+        let small = self.base.round() as i32;
+        let large = (self.base * self.maxs).round() as i32;
+        let mut entries: Vec<Entry> = self
+            .pins
+            .iter()
+            .map(|p| Entry {
+                key: format!("pin:{}", p.path.to_lowercase()),
+                name: p.name.clone(),
+                pin: Some(p.path.clone()),
+                launch: Some(Launch::path(&p.path)),
+                exe: p.target.clone().unwrap_or_default(),
+                aumid: p.aumid.clone(),
+                windows: vec![],
+                icon: None,
+                ghost_pin: false,
+            })
+            .collect();
+        let npins = entries.len();
+        for h in wins {
+            let m = apps::window_meta(h);
+            let pi = self
+                .pins
+                .iter()
+                .position(|p| p.matches_aumid(&m))
+                .or_else(|| self.pins.iter().position(|p| p.matches_exe(&m)))
+                .or_else(|| self.pins.iter().position(|p| p.matches_exe_name(&m)));
+            if let Some(i) = pi {
+                entries[i].windows.push(h);
+                continue;
+            }
+            if !self.cfg.show_running {
+                continue;
+            }
+            let key = apps::app_key(&m);
+            if let Some(e) = entries[npins..].iter_mut().find(|e| e.key == key) {
+                e.windows.push(h);
+                continue;
+            }
+            // reuse what we already know about this app
+            let old = self.entries.iter().find(|e| e.key == key);
+            let (name, launch, icon) = match old {
+                Some(o) => (o.name.clone(), o.launch.clone(), o.icon.clone()),
+                None => {
+                    let launch = apps::launch_for(&m);
+                    let icon = apps::icon_source(&m, launch.as_ref())
+                        .and_then(|src| apps::icon_for(&src, small, large))
+                        .or_else(|| (!m.exe.is_empty()).then(|| apps::icon_for(&m.exe, small, large)).flatten())
+                        .or_else(|| apps::icon_for_window(h));
+                    (apps::app_name(&m), launch, icon)
+                }
+            };
+            entries.push(Entry {
+                key,
+                name,
+                pin: None,
+                launch,
+                exe: m.exe.clone(),
+                aumid: m.aumid.clone(),
+                windows: vec![h],
+                icon,
+                ghost_pin: false,
+            });
+        }
+        // Keep unpinned apps in a stable order (order of first appearance).
+        let old_order: Vec<String> = self.entries.iter().filter(|e| !e.pinned()).map(|e| e.key.clone()).collect();
+        let (pinned, mut unpinned): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|e| e.pinned());
+        unpinned.sort_by_key(|e| old_order.iter().position(|k| k == &e.key).unwrap_or(usize::MAX));
+        let mut entries = pinned;
+        entries.extend(unpinned);
+        for (i, e) in entries.iter_mut().enumerate() {
+            if e.pinned() {
+                if e.exe.is_empty() {
+                    if let Some(&h) = e.windows.first() {
+                        e.exe = apps::window_meta(h).exe;
+                    }
+                }
+                e.icon = self
+                    .entries
+                    .iter()
+                    .find(|o| o.key == e.key)
+                    .and_then(|o| o.icon.clone())
+                    .or_else(|| apps::icon_for(&self.pins[i].path, small, large))
+                    .or_else(|| e.windows.first().and_then(|&h| apps::icon_for_window(h)));
+            }
+        }
+        let structure_changed = entries.len() != self.entries.len()
+            || entries.iter().zip(&self.entries).any(|(a, b)| a.key != b.key);
+        let changed = structure_changed || entries.iter().zip(&self.entries).any(|(a, b)| a.windows != b.windows);
+        self.entries = entries;
+        // New windows: ask them for their badge (apps answer TaskbarButtonCreated with it).
+        let hub = self.hwnd == hwnd_of(&DOCK_HWND);
+        if crate::tray::is_running() && (hub || self.own_windows_only) {
+            let all: Vec<HWND> = self.entries.iter().flat_map(|e| e.windows.iter().copied()).collect();
+            self.notified.retain(|k| all.iter().any(|h| h.0 as isize == *k));
+            for h in all {
+                if self.notified.insert(h.0 as isize) {
+                    crate::tray::request_button_state(h);
+                }
+            }
+        }
+        attention::prune();
+        if structure_changed {
+            self.update_metrics();
+        }
+        let trash_changed = self.refresh_trash();
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_changed = fg != self.fg;
+        self.fg = fg;
+        changed || fg_changed || trash_changed
+    }
+
+    /// Apply a new configuration (from the settings window).
+    fn reload(&mut self, cfg: Config) {
+        if cfg.pinned != self.cfg.pinned {
+            self.pins = cfg.pinned.iter().map(|p| apps::resolve_pin(p)).collect();
+        }
+        let resize = cfg.icon_size != self.cfg.icon_size || cfg.magnification != self.cfg.magnification;
+        self.cfg = cfg;
+        if !self.cfg.window_previews {
+            preview::hide();
+        }
+        self.update_metrics();
+        if resize {
+            // icons are rendered for the old sizes: fetch them again
+            for e in &mut self.entries {
+                e.icon = None;
+            }
+            self.trash_icon = None;
+            self.entries.retain(|e| e.pinned());
+        }
+        self.refresh();
+        self.update_metrics();
+        self.render();
+    }
+
+    /// Persist `cfg.pinned` and rebuild the dock after pins were added, removed or moved.
+    fn pins_changed(&mut self) {
+        config::save(&self.cfg);
+        // the other docks (other monitors) pick the new pins up from config.toml
+        if DOCKS.with(|d| d.try_borrow().map(|g| g.len() > 1).unwrap_or(true)) {
+            util::post(&DOCK_HWND, WM_APP_RELOAD);
+        }
+        self.refresh();
+        self.update_metrics();
+        self.render();
+    }
+
+    fn check_fullscreen(&mut self) {
+        let fs = util::foreground_is_fullscreen(&self.mon);
+        if fs != self.hidden {
+            self.hidden = fs;
+            if fs {
+                preview::hide();
+            }
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+            if !fs {
+                self.render();
+            }
+        }
+    }
+}
+
+fn draw_icon(pm: &mut tiny_skia::Pixmap, e: &Entry, ix: f32, iy: f32, sz: f32, opacity: f32) {
+    match &e.icon {
+        Some(set) => gfx::draw_image(pm, set.best_for(sz), ix, iy, sz, opacity),
+        None => {
+            let fonts = gfx::fonts();
+            gfx::fill_rrect(pm, ix, iy, sz, sz, sz * 0.22, [90, 90, 100, (230.0 * opacity) as u8]);
+            let letter: String = e.name.chars().next().unwrap_or('?').to_uppercase().collect();
+            let fs = sz * 0.5;
+            let tw = gfx::text_width(&fonts.bold, fs, &letter);
+            gfx::draw_text(pm, &fonts.bold, fs, ix + (sz - tw) / 2.0, iy + sz * 0.68, &letter, [255, 255, 255, 255]);
+        }
+    }
+}
+
+/// The Windows 11 logo: four blue squares, lighter towards the bottom right.
+fn draw_start_logo(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, sz: f32) {
+    let logo = (sz * 0.74).round();
+    let gap = (logo * 0.07).max(1.0);
+    let q = (logo - gap) / 2.0;
+    let ox = (x + (sz - logo) / 2.0).round();
+    let oy = (y + (sz - logo) / 2.0).round();
+    let colors: [[u8; 4]; 4] = [[0, 120, 212, 255], [22, 147, 228, 255], [22, 147, 228, 255], [48, 175, 245, 255]];
+    for (k, (dx, dy)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
+        gfx::fill_rrect(pm, ox + dx * (q + gap), oy + dy * (q + gap), q, q, q * 0.12, colors[k]);
+    }
+}
+
+/// Taskbar progress (downloads, copies, installs…) as a bar across the bottom of the icon.
+fn draw_progress(pm: &mut tiny_skia::Pixmap, p: attention::Progress, ix: f32, iy: f32, sz: f32, s: f32) {
+    let bw = (sz * 0.8).round();
+    let bh = (sz * 0.11).max(5.0 * s).round();
+    let bx = (ix + (sz - bw) / 2.0).round();
+    let by = (iy + sz - bh - sz * 0.05).round();
+    let r = bh / 2.0;
+    if let Some(path) = gfx::rounded_rect(bx, by, bw, bh, r) {
+        gfx::fill_path(pm, &path, [20, 20, 24, 210]);
+        gfx::stroke_path(pm, &path, [255, 255, 255, 90], 1.0);
+    }
+    let color = match p.state {
+        attention::TBPF_ERROR => [232, 17, 35, 255],
+        attention::TBPF_PAUSED => [255, 193, 7, 255],
+        _ => [76, 194, 255, 255],
+    };
+    let inner = 1.5 * s;
+    let (fx, fy, fh) = (bx + inner, by + inner, bh - 2.0 * inner);
+    let full = bw - 2.0 * inner;
+    if p.state == attention::TBPF_INDETERMINATE {
+        // a segment sliding back and forth
+        let t = progress_clock() % 1.6 / 1.6;
+        let seg = full * 0.35;
+        let pos = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
+        gfx::fill_rrect(pm, fx + (full - seg) * pos, fy, seg, fh, fh / 2.0, color);
+    } else {
+        let w = (full * p.value).max(fh);
+        gfx::fill_rrect(pm, fx, fy, w, fh, fh / 2.0, color);
+    }
+}
+
+fn progress_clock() -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f32()
+}
+
+/// The app's overlay icon (unread count…) on the top-right corner of its dock icon.
+fn draw_badge(pm: &mut tiny_skia::Pixmap, badge: &tiny_skia::Pixmap, ix: f32, iy: f32, sz: f32, s: f32) {
+    let b = (sz * 0.42).max(16.0 * s).round();
+    let bx = (ix + sz - b * 0.78).round();
+    let by = (iy - b * 0.18).round();
+    // soft dark halo so the badge stands out from the icon under it
+    gfx::fill_circle(pm, bx + b / 2.0, by + b / 2.0, b * 0.56, [0, 0, 0, 70]);
+    gfx::draw_image(pm, badge, bx, by, b, 1.0);
+}
+
+/// A name bubble centred on `cx`, just above `top`.
+fn draw_label(pm: &mut tiny_skia::Pixmap, s: f32, w: i32, cx: f32, top: f32, text: &str) {
+    let fonts = gfx::fonts();
+    let fs = 13.0 * s;
+    let tw = gfx::text_width(&fonts.regular, fs, text);
+    let bw = tw + 22.0 * s;
+    let bh = 26.0 * s;
+    let bx = (cx - bw / 2.0).clamp(2.0, w as f32 - bw - 2.0);
+    let by = (top - bh - 10.0 * s).max(1.0);
+    if let Some(p) = gfx::rounded_rect(bx, by, bw, bh, 7.0 * s) {
+        gfx::fill_path(pm, &p, [36, 36, 40, 235]);
+        gfx::stroke_path(pm, &p, [255, 255, 255, 40], 1.0);
+    }
+    gfx::draw_text(pm, &fonts.regular, fs, bx + 11.0 * s, by + bh / 2.0 + fs * 0.36, text, [255, 255, 255, 255]);
+}
+
+fn is_explorer(e: &Entry) -> bool {
+    e.aumid.as_deref().map(|a| a.eq_ignore_ascii_case(apps::EXPLORER_AUMID)).unwrap_or(false)
+        || e.exe.to_lowercase().ends_with("\\explorer.exe")
+}
+
+/// Files are being dragged over dock `hwnd` at screen point (x, y): what would a drop do?
+pub fn file_drag_over(hwnd: HWND, x: i32, _y: i32, files: &[String]) -> Hint {
+    with_hwnd(hwnd, |d| d.file_drag_over(x, files)).unwrap_or(Hint::None)
+}
+
+pub fn file_drag_leave(hwnd: HWND) {
+    with_hwnd(hwnd, |d| {
+        d.file_drag = None;
+        d.render();
+    });
+}
+
+enum DropAct {
+    Trash,
+    Open(Launch, String),
+    Location,
+    Pin(usize),
+}
+
+pub fn file_drop(hwnd: HWND, x: i32, _y: i32, files: Vec<String>, data: &windows::Win32::System::Com::IDataObject) {
+    let _g = CurrentGuard::enter(hwnd);
+    let act = with(|d| {
+        let pin_at = d.file_drag.as_ref().and_then(|f| f.pin_at);
+        let rel = (x - d.win_x) as f32;
+        let act = if d.hit_trash(rel) {
+            Some(DropAct::Trash)
+        } else {
+            match d.hit_x(rel).and_then(|i| d.entries.get(i)) {
+            Some(e) if is_explorer(e) => Some(DropAct::Location),
+            Some(e) => e.launch.clone().map(|l| DropAct::Open(l, e.key.clone())),
+            None => pin_at.filter(|_| filedrop::pinnable(&files)).map(DropAct::Pin),
+            }
+        };
+        d.file_drag = None;
+        d.render();
+        act
+    })
+    .flatten();
+    match act {
+        Some(DropAct::Open(launch, key)) => {
+            if filedrop::open_with(&launch, &files, data) {
+                bounce(key);
+            }
+        }
+        Some(DropAct::Location) => filedrop::open_location(&files),
+        Some(DropAct::Trash) => crate::trash::recycle(files),
+        Some(DropAct::Pin(k)) => {
+            with(|d| {
+                for (j, f) in files.iter().enumerate() {
+                    if d.cfg.pinned.iter().any(|p| p.eq_ignore_ascii_case(f)) {
+                        continue;
+                    }
+                    let at = (k + j).min(d.cfg.pinned.len()).min(d.pins.len());
+                    d.cfg.pinned.insert(at, f.clone());
+                    d.pins.insert(at, apps::resolve_pin(f));
+                }
+                d.pins_changed();
+            });
+            sync_appbar();
+        }
+        None => {}
+    }
+}
+
+pub fn hovered_key() -> Option<String> {
+    DOCKS.with(|d| {
+        let g = d.try_borrow().ok()?;
+        g.iter().find_map(|x| x.hovered.and_then(|i| x.entries.get(i)).map(|e| e.key.clone()))
+    })
+}
+
+// ---------------------------------------------------------------- actions (run outside the borrow)
+
+fn trash_menu(hwnd: HWND) {
+    let full = crate::trash::cached_full().unwrap_or(true);
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from("Mở thùng rác"));
+        let flags = if full { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(menu, flags, 2, &HSTRING::from("Dọn sạch thùng rác…"));
+        let p = cursor_pos();
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN, p.x, p.y, None, hwnd, None).0;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd {
+            1 => crate::trash::open(),
+            2 => {
+                crate::trash::empty(hwnd);
+                request_refresh();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn launch_entry(i: usize) {
+    let Some((key, launch)) = with(|d| d.entries.get(i).map(|e| (e.key.clone(), e.launch.clone()))).flatten() else {
+        return;
+    };
+    if let Some(l) = launch {
+        util::launch(&l.path, l.args.as_deref());
+        bounce(key);
+    }
+}
+
+fn bounce(key: String) {
+    with(|d| {
+        d.bounce.retain(|(k, _)| k != &key);
+        d.bounce.push((key, Instant::now()));
+        d.ensure_anim();
+    });
+}
+
+fn activate(i: usize) {
+    let Some(wins) = with(|d| d.entries.get(i).map(|e| e.windows.clone())).flatten() else {
+        return;
+    };
+    if wins.is_empty() {
+        launch_entry(i);
+        return;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_root = GetAncestor(fg, GA_ROOTOWNER);
+        if wins.contains(&fg) || wins.contains(&fg_root) {
+            if wins.len() > 1 {
+                util::focus_window(*wins.last().unwrap());
+            } else {
+                util::minimize_window(wins[0]);
+            }
+        } else {
+            util::focus_window(wins[0]);
+        }
+    }
+    request_refresh();
+}
+
+fn add_pin(d: &mut Dock, path: String) {
+    if d.cfg.pinned.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+        return;
+    }
+    d.cfg.pinned.push(path.clone());
+    d.pins.push(apps::resolve_pin(&path));
+}
+
+/// A shortcut that opens `profile` of the browser at `exe` (created in WinDock's Pins folder).
+fn profile_shortcut(kind: browsers::Kind, exe: &str, p: &browsers::Profile) -> Option<String> {
+    browsers::create_shortcut(
+        &kind.display_name(p),
+        exe,
+        &browsers::Kind::launch_args(&p.dir),
+        kind.profile_icon(&p.dir).as_deref(),
+        &kind.profile_aumid(&p.dir),
+    )
+}
+
+/// What to store in `pinned` for a running, unpinned app.
+fn pin_path_for(e: &Entry) -> Option<String> {
+    if let Some((kind, p)) = apps::browser_profile_of(&e.exe, e.aumid.as_deref()) {
+        return profile_shortcut(kind, &e.exe, &p);
+    }
+    e.launch.as_ref().map(|l| l.path.clone())
+}
+
+fn toggle_pin(i: usize) {
+    let changed = with(|d| {
+        let e = d.entries.get(i)?;
+        if let Some(pin) = e.pin.clone() {
+            d.cfg.pinned.retain(|p| !p.eq_ignore_ascii_case(&pin));
+            d.pins.retain(|p| !p.path.eq_ignore_ascii_case(&pin));
+            browsers::delete_own_shortcut(&pin);
+        } else {
+            let path = pin_path_for(e)?;
+            add_pin(d, path);
+        }
+        d.pins_changed();
+        Some(())
+    })
+    .flatten();
+    if changed.is_some() {
+        sync_appbar();
+    }
+}
+
+fn pin_profile(exe: &str, kind: browsers::Kind, p: &browsers::Profile) {
+    let Some(path) = profile_shortcut(kind, exe, p) else { return };
+    with(|d| {
+        add_pin(d, path);
+        d.pins_changed();
+    });
+    sync_appbar();
+}
+
+fn close_app(i: usize) {
+    if let Some(wins) = with(|d| d.entries.get(i).map(|e| e.windows.clone())).flatten() {
+        for h in wins {
+            util::close_window(h);
+        }
+    }
+}
+
+/// Browser profiles shown in an entry's menu: (kind, exe, [(profile, already pinned)]).
+fn browser_menu_info(d: &Dock, e: &Entry) -> Option<(browsers::Kind, String, Vec<(browsers::Profile, bool)>)> {
+    let kind = browsers::Kind::from_exe(&e.exe)?;
+    let profiles = kind.profiles();
+    if profiles.len() < 2 {
+        return None;
+    }
+    let list = profiles
+        .into_iter()
+        .map(|p| {
+            let id = kind.profile_aumid(&p.dir);
+            let pinned = d.pins.iter().any(|pin| {
+                pin.aumid.as_deref().map(|a| a.eq_ignore_ascii_case(&id)).unwrap_or(false)
+                    && pin.target.as_deref().and_then(browsers::Kind::from_exe) == Some(kind)
+            });
+            (p, pinned)
+        })
+        .collect();
+    Some((kind, e.exe.clone(), list))
+}
+
+struct MenuInfo {
+    launch: Option<Launch>,
+    pinned: bool,
+    windows: Vec<HWND>,
+    location: Option<String>,
+    browser: Option<(browsers::Kind, String, Vec<(browsers::Profile, bool)>)>,
+}
+
+fn context_menu(idx: Option<usize>, pt: POINT) {
+    let hwnd = with(|d| d.hwnd).unwrap_or_else(|| hwnd_of(&DOCK_HWND));
+    let info = idx.and_then(|i| {
+        with(|d| {
+            let e = d.entries.get(i)?;
+            let location = if !e.exe.is_empty() {
+                Some(e.exe.clone())
+            } else {
+                e.pin.clone().filter(|p| !p.to_lowercase().starts_with("shell:"))
+            };
+            Some(MenuInfo {
+                launch: e.launch.clone(),
+                pinned: e.pinned(),
+                windows: e.windows.clone(),
+                location,
+                browser: browser_menu_info(d, e),
+            })
+        })
+        .flatten()
+    });
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |m: HMENU, id: usize, text: &str| {
+            let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(text));
+        };
+        let sep = || {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        };
+        match &info {
+            Some(mi) => {
+                for (j, h) in mi.windows.iter().take(20).enumerate() {
+                    let t = apps::title(*h);
+                    let t: String = t.chars().take(60).collect();
+                    add(menu, 100 + j, if t.is_empty() { "(cửa sổ)" } else { &t });
+                }
+                if !mi.windows.is_empty() {
+                    sep();
+                }
+                if let Some((kind, _, profiles)) = &mi.browser {
+                    if let Ok(sub) = CreatePopupMenu() {
+                        for (j, (p, _)) in profiles.iter().enumerate().take(50) {
+                            add(sub, 200 + j, &p.name);
+                        }
+                        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(format!("Mở {} với tài khoản", kind.label())));
+                    }
+                    let unpinned: Vec<usize> = profiles.iter().enumerate().filter(|(_, (_, pinned))| !pinned).map(|(j, _)| j).collect();
+                    if !unpinned.is_empty() {
+                        if let Ok(sub) = CreatePopupMenu() {
+                            for j in unpinned.into_iter().take(50) {
+                                add(sub, 300 + j, &profiles[j].0.name);
+                            }
+                            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from("Ghim tài khoản vào Dock"));
+                        }
+                    }
+                    sep();
+                }
+                if mi.launch.is_some() {
+                    add(menu, 1, "Mở cửa sổ mới");
+                    add(menu, 4, "Chạy với quyền quản trị");
+                }
+                if mi.location.is_some() {
+                    add(menu, 5, "Mở vị trí file");
+                }
+                if mi.launch.is_some() || mi.pinned {
+                    add(menu, 2, if mi.pinned { "Bỏ khỏi Dock" } else { "Giữ trong Dock" });
+                }
+                if !mi.windows.is_empty() {
+                    sep();
+                    add(menu, 3, if mi.windows.len() > 1 { "Đóng tất cả cửa sổ" } else { "Thoát" });
+                }
+            }
+            None => crate::append_app_menu(menu),
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu); // also destroys the submenus
+        let i = idx.unwrap_or(0);
+        match cmd {
+            1 => launch_entry(i),
+            2 => toggle_pin(i),
+            3 => close_app(i),
+            4 => {
+                if let Some(l) = info.as_ref().and_then(|m| m.launch.clone()) {
+                    util::launch_verb("runas", &l.path, l.args.as_deref());
+                }
+            }
+            5 => {
+                if let Some(p) = info.as_ref().and_then(|m| m.location.clone()) {
+                    util::open_file_location(&p);
+                }
+            }
+            c @ 10..20 => crate::run_app_menu(c),
+            c @ 100..200 => {
+                if let Some(h) = info.as_ref().and_then(|m| m.windows.get(c - 100)) {
+                    util::focus_window(*h);
+                }
+            }
+            c @ 200..300 => {
+                if let Some((_, exe, profiles)) = info.as_ref().and_then(|m| m.browser.as_ref()) {
+                    if let Some((p, _)) = profiles.get(c - 200) {
+                        util::launch(exe, Some(&browsers::Kind::launch_args(&p.dir)));
+                    }
+                }
+            }
+            c @ 300..400 => {
+                if let Some((kind, exe, profiles)) = info.as_ref().and_then(|m| m.browser.as_ref()) {
+                    if let Some((p, _)) = profiles.get(c - 300) {
+                        pin_profile(exe, *kind, p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reserve the screen space of the current dock (outside the state borrow: the shell
+/// sends app-bar notifications back to our windows while it works).
+pub fn sync_appbar() {
+    if let Some((hwnd, mon, th, reserve)) = with(|d| (d.hwnd, d.mon, d.appbar_thickness(), d.cfg.reserve_space)) {
+        if reserve {
+            util::appbar_set_pos(hwnd, ABE_BOTTOM, mon, th);
+        }
+    }
+}
+
+fn sync_appbar_of(hwnd: HWND) {
+    let _g = CurrentGuard::enter(hwnd);
+    sync_appbar();
+}
+
+fn sync_appbar_all() {
+    let hwnds: Vec<HWND> = DOCKS.with(|d| d.borrow().iter().map(|x| x.hwnd).collect());
+    for h in hwnds {
+        sync_appbar_of(h);
+    }
+}
+
+/// After WM_DISPLAYCHANGE: rebuild the bars if monitors came or went, else just re-layout.
+fn on_display_change() {
+    let Some(cfg) = with(|d| d.cfg.clone()) else { return };
+    let want: Vec<String> = bar_monitors(&cfg).iter().map(|m| m.device.clone()).collect();
+    if want != monitor_devices() {
+        crate::restart();
+        return;
+    }
+    let mons = util::monitors();
+    with_all(|d| {
+        if let Some(m) = mons.iter().find(|m| m.device == d.device) {
+            d.hmon = m.handle;
+        }
+        d.update_metrics();
+        d.render();
+    });
+    sync_appbar_all();
+}
+
+fn request_refresh() {
+    if !REFRESH_PENDING.swap(true, Ordering::AcqRel) {
+        util::post(&DOCK_HWND, WM_APP_REFRESH);
+    }
+}
+
+// ---------------------------------------------------------------- window procedure
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // messages of this window act on its dock; app-wide ones arrive at the hub (primary dock)
+    let _g = CurrentGuard::enter(hwnd);
+    match msg {
+        WM_MOUSEMOVE => {
+            with(|d| d.ensure_anim());
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lp);
+            preview::hide();
+            with(|d| {
+                if d.hit_start(x as f32) {
+                    d.start_pressed = true;
+                    d.render();
+                    return;
+                }
+                if d.hit_trash(x as f32) {
+                    d.trash_pressed = true;
+                    d.render();
+                    return;
+                }
+                d.pressed = d.hit_x(x as f32);
+                if let Some(i) = d.pressed {
+                    d.start_drag(i, x as f32, y as f32);
+                }
+                d.ensure_anim();
+                d.render();
+            });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // our own ReleaseCapture happens inside end_drag (state busy -> ignored here)
+            with(|d| d.cancel_drag());
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, _) = lparam_xy(lp);
+            // Start button: open Start, like the Windows key
+            let start = with(|d| {
+                let hit = std::mem::take(&mut d.start_pressed) && d.hit_start(x as f32);
+                d.render();
+                hit
+            });
+            if start == Some(true) {
+                util::send_keys(&[VK_LWIN]);
+                return LRESULT(0);
+            }
+            let trash = with(|d| std::mem::take(&mut d.trash_pressed) && d.hit_trash(x as f32));
+            if trash == Some(true) {
+                crate::trash::open();
+                with(|d| d.render());
+                return LRESULT(0);
+            }
+            if with(|d| d.end_drag()).flatten() == Some(true) {
+                with(|d| d.pressed = None);
+                sync_appbar();
+                return LRESULT(0);
+            }
+            let act = with(|d| {
+                let hit = d.hit_x(x as f32);
+                let p = d.pressed.take();
+                d.render();
+                if hit.is_some() && hit == p {
+                    hit
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if let Some(i) = act {
+                activate(i);
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let (x, _) = lparam_xy(lp);
+            if let Some(i) = with(|d| d.hit_x(x as f32)).flatten() {
+                launch_entry(i);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, _) = lparam_xy(lp);
+            preview::hide();
+            if with(|d| d.hit_start(x as f32)) == Some(true) {
+                util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x58)]); // Win+X: the power-user menu
+                return LRESULT(0);
+            }
+            if with(|d| d.hit_trash(x as f32)) == Some(true) {
+                trash_menu(hwnd);
+                return LRESULT(0);
+            }
+            let idx = with(|d| d.hit_x(x as f32)).flatten();
+            context_menu(idx, cursor_pos());
+            LRESULT(0)
+        }
+        WM_APP_REDRAW => {
+            with_all(|d| d.render());
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS => {
+            crate::settings::open();
+            LRESULT(0)
+        }
+        WM_APP_RELOAD => {
+            // settings changed config.toml: apply it to every dock
+            let cfg = config::load();
+            let layout_changed = with(|d| d.cfg.all_monitors != cfg.all_monitors || d.cfg.dock_all_windows != cfg.dock_all_windows);
+            if layout_changed == Some(true) {
+                crate::restart(); // docks are added / removed: rebuild them all
+                return LRESULT(0);
+            }
+            let mut changes: Vec<(HWND, bool, bool)> = vec![];
+            with_all(|d| {
+                let old = d.cfg.reserve_space;
+                d.reload(cfg.clone());
+                changes.push((d.hwnd, old, d.cfg.reserve_space));
+            });
+            for (h, old, new) in changes {
+                match (old, new) {
+                    (false, true) => {
+                        util::appbar_register(h);
+                        sync_appbar_of(h);
+                    }
+                    (true, false) => util::appbar_remove(h),
+                    _ => sync_appbar_of(h),
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wp.0 {
+                T_ANIM => {
+                    if let Some(false) = with(|d| d.tick()) {
+                        let _ = KillTimer(Some(hwnd), T_ANIM);
+                        with(|d| d.anim = false);
+                    }
+                }
+                T_REFRESH => {
+                    with(|d| {
+                        if d.refresh() {
+                            d.render();
+                        }
+                        d.check_fullscreen();
+                    });
+                }
+                T_TASKBAR => crate::taskbar::enforce(),
+                T_PROGRESS => {
+                    with(|d| d.render());
+                }
+                T_DISPLAY => {
+                    let _ = KillTimer(Some(hwnd), T_DISPLAY);
+                    on_display_change();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_REFRESH => {
+            REFRESH_PENDING.store(false, Ordering::Release);
+            let mut resized: Vec<HWND> = vec![];
+            with_all(|d| {
+                let old = (d.win_w, d.win_h);
+                if d.refresh() {
+                    d.render();
+                    if preview::is_visible() {
+                        d.update_preview();
+                    }
+                }
+                d.check_fullscreen();
+                if old != (d.win_w, d.win_h) {
+                    resized.push(d.hwnd);
+                }
+            });
+            for h in resized {
+                sync_appbar_of(h);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FOREGROUND => {
+            let fg = GetForegroundWindow();
+            // the user looked at the window that was asking for attention
+            let seen = attention::clear_flash(fg) | attention::clear_flash(GetAncestor(fg, GA_ROOTOWNER));
+            with_all(|d| {
+                d.check_fullscreen();
+                if fg != d.fg || seen {
+                    d.fg = fg;
+                    d.render();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_APPBAR => {
+            if wp.0 as u32 == ABN_POSCHANGED {
+                sync_appbar();
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            // monitors connected / disconnected / resized: look again once things settle
+            if hwnd == hwnd_of(&DOCK_HWND) {
+                SetTimer(Some(hwnd), T_DISPLAY, 1000, None);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            with(|d| {
+                d.update_metrics();
+                d.render();
+            });
+            sync_appbar();
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                crate::cleanup();
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            crate::quit();
+            LRESULT(0)
+        }
+        WM_DESTROY => LRESULT(0),
+        _ => {
+            if msg == shellhook_msg() && msg != 0 {
+                on_shell_hook(wp.0 as u32, HWND(lp.0 as *mut _));
+                return LRESULT(0);
+            }
+            if msg == crate::taskbar_created_msg() && msg != 0 {
+                if util::SELF_BROADCAST.load(Ordering::SeqCst) {
+                    return LRESULT(0); // our own broadcast (tray start), not an Explorer restart
+                }
+                // Explorer restarted: re-register our app bar and hide the new taskbar.
+                crate::taskbar::enforce();
+                let reserve = with(|d| d.cfg.reserve_space).unwrap_or(false);
+                if reserve {
+                    util::appbar_register(hwnd);
+                    sync_appbar();
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- win event hooks
+
+unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        util::post(&DOCK_HWND, WM_APP_FOREGROUND);
+        util::post(&MENUBAR_HWND, WM_APP_FOREGROUND);
+        request_refresh();
+        return;
+    }
+    if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
+        return;
+    }
+    if event == EVENT_OBJECT_NAMECHANGE {
+        if hwnd == GetForegroundWindow() {
+            util::post(&MENUBAR_HWND, WM_APP_FOREGROUND);
+        }
+        return;
+    }
+    // show / hide / destroy / (un)cloak of top-level windows
+    if event == EVENT_OBJECT_DESTROY || GetAncestor(hwnd, GA_ROOT) == hwnd {
+        if event == EVENT_OBJECT_DESTROY && !is_top_level_known(hwnd) {
+            return;
+        }
+        request_refresh();
+    }
+}
+
+fn is_top_level_known(h: HWND) -> bool {
+    DOCKS.with(|d| d.try_borrow().map(|g| g.iter().any(|x| x.entries.iter().any(|e| e.windows.contains(&h)))).unwrap_or(true))
+}
+
+fn shellhook_msg() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) })
+}
+
+const HSHELL_WINDOWACTIVATED: u32 = 4;
+const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
+const HSHELL_FLASH: u32 = 0x8006;
+
+fn on_shell_hook(code: u32, h: HWND) {
+    match code {
+        HSHELL_FLASH => {
+            if h == unsafe { GetForegroundWindow() } {
+                return;
+            }
+            if attention::flash(h) {
+                // first flash: bounce the app's icon a few times
+                with_all(|d| {
+                    if let Some(e) = d.entries.iter().find(|e| e.windows.contains(&h)) {
+                        let key = e.key.clone();
+                        d.attn_bounce.retain(|(k, _)| k != &key);
+                        d.attn_bounce.push((key, Instant::now()));
+                        d.ensure_anim();
+                    }
+                    d.render();
+                });
+            }
+        }
+        HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => {
+            if attention::clear_flash(h) {
+                with_all(|d| d.render());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn install_hooks() {
+    unsafe {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event), 0, 0, flags);
+        SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(win_event), 0, 0, flags);
+        SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(win_event), 0, 0, flags);
+        SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(win_event), 0, 0, flags);
+        // a window dragged to another monitor moves to that monitor's dock
+        SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, None, Some(win_event), 0, 0, flags);
+    }
+}
+
+// ---------------------------------------------------------------- creation
+
+/// Monitors that get a dock (and a menu bar): all of them, or only the primary one.
+pub fn bar_monitors(cfg: &Config) -> Vec<util::Monitor> {
+    let mut v = util::monitors();
+    if !cfg.all_monitors {
+        v.truncate(1);
+    }
+    v
+}
+
+pub fn create(cfg: &Config) {
+    util::register_class(w!("WinDock.Dock"), Some(wndproc));
+    let mons = bar_monitors(cfg);
+    let multi = mons.len() > 1;
+    for (i, m) in mons.iter().enumerate() {
+        create_one(cfg, m, i == 0, multi && !cfg.dock_all_windows);
+    }
+    unsafe {
+        let hub = hwnd_of(&DOCK_HWND);
+        install_hooks();
+        // shell hook: HSHELL_FLASH when an app flashes its taskbar button (new message…)
+        let _ = RegisterShellHookWindow(hub);
+        crate::elevation::allow_messages(hub, &[shellhook_msg()]);
+    }
+}
+
+fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: bool) {
+    unsafe {
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            w!("WinDock.Dock"),
+            w!("WinDock Dock"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            Some(util::hinstance()),
+            None,
+        ) else {
+            return;
+        };
+        if primary {
+            DOCK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        }
+        crate::elevation::allow_messages(hwnd, &[crate::taskbar_created_msg(), WM_APP_APPBAR, WM_CLOSE, WM_APP_SETTINGS]);
+
+        let pins: Vec<Pin> = cfg.pinned.iter().map(|p| apps::resolve_pin(p)).collect();
+        let dock = Dock {
+            hwnd,
+            hmon: m.handle,
+            device: m.device.clone(),
+            own_windows_only,
+            canvas: Canvas::default(),
+            cfg: cfg.clone(),
+            pins,
+            entries: vec![],
+            mon: m.rect,
+            scale: m.scale,
+            base: 48.0,
+            maxs: 1.0,
+            gap: 6.0,
+            hpad: 8.0,
+            bot_pad: 8.0,
+            panel_h: 60.0,
+            bottom_margin: 6.0,
+            mag_room: 0.0,
+            sep_w: 12.0,
+            win_x: 0,
+            win_y: 0,
+            win_w: 10,
+            win_h: 10,
+            hover: 0.0,
+            hovering: false,
+            mouse_x: -10000.0,
+            hovered: None,
+            pressed: None,
+            bounce: vec![],
+            anim: false,
+            fg: HWND::default(),
+            hidden: false,
+            drag: None,
+            attn_bounce: vec![],
+            notified: Default::default(),
+            file_drag: None,
+            progress_anim: false,
+            layout: vec![],
+            panel: (0.0, 0.0, 0.0, 0.0),
+            sep_x: None,
+            start_rect: None,
+            start_hover: false,
+            start_pressed: false,
+            trash_rect: None,
+            trash_sep: None,
+            trash_hover: false,
+            trash_pressed: false,
+            trash_full: None,
+            trash_icon: None,
+        };
+        DOCKS.with(|d| d.borrow_mut().push(dock));
+        with_hwnd(hwnd, |d| {
+            d.update_metrics();
+            d.refresh();
+            d.update_metrics();
+            d.render();
+        });
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if cfg.reserve_space {
+            util::appbar_register(hwnd);
+            sync_appbar_of(hwnd);
+        }
+        SetTimer(Some(hwnd), T_REFRESH, 2000, None);
+        if std::env::var_os("WINDOCK_FAKE_CURSOR").is_some() && primary {
+            with_hwnd(hwnd, |d| d.ensure_anim());
+        }
+        if primary {
+            SetTimer(Some(hwnd), T_TASKBAR, 700, None);
+        }
+        filedrop::register(hwnd);
+    }
+}
+
+pub fn destroy() {
+    let docks: Vec<(HWND, bool)> =
+        DOCKS.with(|d| d.borrow().iter().map(|x| (x.hwnd, x.cfg.reserve_space)).collect());
+    let hub = hwnd_of(&DOCK_HWND);
+    for (hwnd, reserve) in docks {
+        if reserve {
+            util::appbar_remove(hwnd);
+        }
+        unsafe {
+            if hwnd == hub {
+                let _ = DeregisterShellHookWindow(hwnd);
+            }
+            filedrop::unregister(hwnd);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    DOCKS.with(|d| d.borrow_mut().clear());
+}
+
+/// Device names of the monitors that have a dock, to notice monitors being (dis)connected.
+pub fn monitor_devices() -> Vec<String> {
+    DOCKS.with(|d| d.borrow().iter().map(|x| x.device.clone()).collect())
+}

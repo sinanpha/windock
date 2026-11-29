@@ -1,0 +1,90 @@
+//! A small click-through tooltip window (used for tray icons in the menu bar).
+
+use std::cell::RefCell;
+
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::gfx::{self, Canvas};
+use crate::util;
+
+thread_local! {
+    static TIP: RefCell<Option<(HWND, Canvas, String)>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    DefWindowProcW(h, m, wp, lp)
+}
+
+fn ensure() -> Option<HWND> {
+    TIP.with(|t| {
+        let mut t = t.try_borrow_mut().ok()?;
+        if t.is_none() {
+            unsafe {
+                util::register_class(w!("WinDock.Tooltip"), Some(proc_));
+                let h = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    w!("WinDock.Tooltip"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(util::hinstance()),
+                    None,
+                )
+                .ok()?;
+                *t = Some((h, Canvas::default(), String::new()));
+            }
+        }
+        t.as_ref().map(|x| x.0)
+    })
+}
+
+/// Show `text` centred horizontally on `x`, with its top edge at `y`.
+pub fn show(text: &str, x: i32, y: i32, scale: f32) {
+    let Some(_) = ensure() else { return };
+    TIP.with(|t| {
+        let Ok(mut t) = t.try_borrow_mut() else { return };
+        let Some((h, canvas, cur)) = t.as_mut() else { return };
+        let fonts = gfx::fonts();
+        let fs = 12.5 * scale;
+        let lines: Vec<&str> = text.lines().take(4).collect();
+        let tw = lines.iter().map(|l| gfx::text_width(&fonts.regular, fs, l)).fold(0.0, f32::max);
+        let line_h = fs * 1.35;
+        let w = (tw + 20.0 * scale).ceil() as i32;
+        let hgt = (lines.len() as f32 * line_h + 12.0 * scale).ceil() as i32;
+        let (mon, _) = util::monitor_at(POINT { x, y });
+        let left = (x - w / 2).clamp(mon.left + 4, mon.right - w - 4);
+        let pm = canvas.begin(w, hgt);
+        if let Some(p) = gfx::rounded_rect(0.5, 0.5, w as f32 - 1.0, hgt as f32 - 1.0, 6.0 * scale) {
+            gfx::fill_path(pm, &p, [40, 40, 44, 240]);
+            gfx::stroke_path(pm, &p, [255, 255, 255, 45], 1.0);
+        }
+        for (i, l) in lines.iter().enumerate() {
+            let base = 6.0 * scale + line_h * i as f32 + line_h * 0.5 + fs * 0.36;
+            gfx::draw_text(pm, &fonts.regular, fs, 10.0 * scale, base, l, [255, 255, 255, 255]);
+        }
+        canvas.present(*h, left, y);
+        *cur = text.to_string();
+        unsafe {
+            let _ = ShowWindow(*h, SW_SHOWNOACTIVATE);
+        }
+    });
+}
+
+pub fn hide() {
+    TIP.with(|t| {
+        if let Ok(t) = t.try_borrow() {
+            if let Some((h, _, _)) = t.as_ref() {
+                unsafe {
+                    let _ = ShowWindow(*h, SW_HIDE);
+                }
+            }
+        }
+    });
+}

@@ -1,0 +1,139 @@
+# WinDock
+
+Dock + Menu Bar kiểu macOS cho Windows 11, viết hoàn toàn bằng Rust (Win32 API qua crate `windows`, vẽ bằng `tiny-skia` và `ab_glyph`). Không dùng WebView hay Electron, file exe khoảng 1.5 MB.
+
+| Vị trí | Nội dung |
+|---|---|
+| **Dưới (Dock)** | Các app ghim trên taskbar cũ, app đang chạy (ngăn cách bằng vạch dọc), phóng to khi rê chuột, nhãn tên app, chấm báo app đang chạy, icon nảy khi mở app, **badge tin nhắn mới**, **xem trước cửa sổ**, **kéo thả để sắp xếp**, **mỗi tài khoản Chrome / Edge một icon** |
+| **Trên (Menu Bar)** | Logo Windows (mở Start), tên app đang dùng + tiêu đề cửa sổ, **toàn bộ icon khay hệ thống** (Zalo, Teams, Unikey, Drive…), âm lượng, mạng, pin, ngày giờ |
+
+Khi WinDock chạy, taskbar gốc bị ẩn. Thoát WinDock thì taskbar trở lại như cũ.
+
+## Chạy
+
+```powershell
+cargo build --release
+.\target\release\windock.exe
+```
+
+Các tham số:
+
+| Lệnh | Tác dụng |
+|---|---|
+| `windock.exe` | Chạy bình thường (nếu đang chạy rồi thì mở cửa sổ Cài đặt) |
+| `windock.exe --settings` | Mở cửa sổ Cài đặt |
+| `windock.exe --keep-taskbar` | Chạy nhưng không ẩn taskbar gốc |
+| `windock.exe --quit` | Thoát bản đang chạy (khôi phục taskbar) |
+| `windock.exe --restore-taskbar` | Cứu hộ: hiện lại taskbar nếu WinDock bị tắt đột ngột |
+
+## Thao tác
+
+**Dock**
+- Click trái: mở app, hoặc chuyển sang cửa sổ của app. Click vào app đang ở trước thì thu nhỏ nó; nếu app có nhiều cửa sổ thì chuyển lần lượt giữa các cửa sổ.
+- Rê chuột lên icon của app đang chạy: hiện **ảnh xem trước trực tiếp** từng cửa sổ (như taskbar Windows). Click ảnh để chuyển tới cửa sổ đó, nút ✕ (hoặc click giữa) để đóng.
+- **Kéo icon** sang trái/phải để đổi chỗ. Kéo một app đang chạy vào nhóm đã ghim để ghim nó đúng vị trí đó. Kéo icon đã ghim lên cao khỏi dock rồi thả để bỏ ghim.
+- **Thả file lên icon** để mở bằng app đó (thả lên "Alpha - Chrome" thì mở trong tài khoản Alpha; app Store mở qua `IApplicationActivationManager`). Thả lên File Explorer thì mở thư mục chứa file. Giữ file trên icon app đang chạy khoảng 1 giây thì cửa sổ app nổi lên để thả thẳng vào. Thả file .exe / .lnk vào khe giữa các icon thì ghim nó đúng chỗ đó.
+- **Nút Start** (logo Windows) ở đầu dock: bấm mở Start, chuột phải mở menu Win+X.
+- **Thùng rác** ở cuối dock: bấm để mở, chuột phải để *Dọn sạch thùng rác* (Windows hỏi lại trước khi xoá), thả file lên để chuyển vào thùng rác (khôi phục được). Icon đổi theo trạng thái rỗng / có rác; trạng thái được kiểm tra ở luồng nền 3 giây một lần vì lệnh hỏi của Windows mất khoảng nửa giây.
+- Click giữa: mở cửa sổ mới.
+- Click phải lên icon: danh sách cửa sổ, *Mở cửa sổ mới*, *Chạy với quyền quản trị*, *Mở vị trí file*, *Giữ trong Dock / Bỏ khỏi Dock*, *Thoát*. Với Chrome / Edge / Brave có nhiều tài khoản: *Mở … với tài khoản* và *Ghim tài khoản vào Dock*.
+- Click phải vào nền dock: Task Manager, Cài đặt WinDock, khởi động lại, chạy lại với quyền quản trị, thoát.
+
+**Menu bar**
+- Logo ⊞: mở Start. Tên app: mở menu hệ thống của cửa sổ (Alt+Space).
+- Icon khay: click trái/phải giống như trên taskbar. Rê chuột lên icon để xem tooltip.
+- Âm lượng / mạng / pin: mở Quick Settings (Win+A). Lăn chuột trên icon loa để chỉnh âm lượng.
+- Đồng hồ: mở Notification Center / lịch (Win+N).
+- Click phải vào chỗ trống: cùng menu như nền dock.
+- Dock và menu bar tự ẩn khi có app toàn màn hình (video, game, trình chiếu) và khi máy bị khoá.
+
+## Báo tin nhắn mới và tiến trình
+
+- **Badge**: số tin chưa đọc mà Zalo, Telegram, Teams… gắn lên nút taskbar (`ITaskbarList3::SetOverlayIcon`) hiện ở góc trên bên phải icon dock. WinDock gắn thuộc tính `TaskbandHWND` vào cửa sổ `Shell_TrayWnd` của mình nên Windows gửi các lời gọi này cho WinDock (`WM_USER+79`), rồi WinDock chuyển tiếp cho Explorer.
+- **App gọi bạn** (nháy nút taskbar, `FlashWindowEx`): icon nảy 3 lần và chấm dưới icon chuyển **màu cam** cho tới khi bạn mở cửa sổ đó. WinDock nhận tin này qua shell hook (`HSHELL_FLASH`).
+- **Thanh tiến trình**: khi app báo tiến trình cho taskbar (`ITaskbarList3::SetProgressValue` / `SetProgressState`: Chrome, Edge tải file, copy file, trình cài đặt…), đáy icon dock hiện một thanh nhỏ: xanh khi đang chạy, vàng khi tạm dừng, đỏ khi lỗi, một đoạn chạy qua lại khi chưa biết còn bao lâu. Giá trị tới WinDock theo thang 0..65534 (`WM_USER+64`), trạng thái qua `WM_USER+65`.
+- Badge mà app đã gắn *trước khi* WinDock chạy chỉ hiện khi app cập nhật lại (có tin mới hoặc bạn đọc tin): WinDock có xin các cửa sổ gửi lại (`TaskbarButtonCreated`) nhưng Zalo, Telegram không gửi.
+
+## Nhiều màn hình
+
+- Mỗi màn hình có dock và menu bar riêng. Dock của màn hình nào hiện các app đã ghim và các app có cửa sổ trên màn hình đó (kéo cửa sổ sang màn hình khác thì icon chuyển theo). Menu bar nào cũng có đủ icon khay, âm lượng, mạng, pin, đồng hồ.
+- Cài đặt › *Nhiều màn hình*: tắt *Dock và menu bar trên mọi màn hình* để chỉ dùng màn hình chính; bật *Mỗi dock hiện app của mọi màn hình* để dock nào cũng đủ app (như mặc định của taskbar Windows). Đổi hai mục này thì WinDock tự khởi động lại.
+- Cắm / rút màn hình: WinDock tự dựng lại các thanh. Khung xem trước và tooltip hiện đúng màn hình của icon.
+
+## Chrome nhiều tài khoản
+
+Mỗi tài khoản (profile) Chrome / Edge / Brave là một icon riêng trên dock, có avatar, giống taskbar Windows. Cửa sổ của tài khoản nào nằm dưới icon của tài khoản đó.
+Để ghim: click phải icon Chrome › *Ghim tài khoản vào Dock* › chọn tài khoản; hoặc mở cửa sổ của tài khoản đó rồi *Giữ trong Dock*. WinDock tạo shortcut cho tài khoản trong `%APPDATA%\WinDock\Pins\` (có `--profile-directory` và đúng AppUserModelID), và xoá shortcut đó khi bỏ ghim.
+
+## App chạy quyền quản trị (PowerToys…)
+
+- Cửa sổ của app chạy quyền admin giờ mở lại / thu nhỏ / đóng được từ dock (WinDock gửi `WM_SYSCOMMAND` như taskbar, thay vì `ShowWindow` bị Windows chặn).
+- Icon khay của các app này: lúc khởi động WinDock phát `TaskbarCreated` (2 lần, cách nhau 3 giây) để mọi app, kể cả PowerToys, đăng ký lại icon. Nếu icon của một app quyền admin vẫn không hiện (Windows có thể chặn tín hiệu từ chương trình thường tới app quyền admin), dùng **Chạy lại với quyền quản trị** (menu chuột phải hoặc Cài đặt), hoặc chọn *Khởi động cùng Windows, quyền quản trị*.
+- Khi WinDock chạy quyền admin, app mở từ dock vẫn chạy **quyền thường**: WinDock nhờ Explorer mở app (`IShellDispatch2::ShellExecute` qua cửa sổ desktop). Riêng *Chạy với quyền quản trị* thì mở quyền admin.
+
+## Cài đặt
+
+Click phải nền dock › *Cài đặt WinDock…* (hoặc `windock.exe --settings`). Mọi thay đổi áp dụng ngay, không cần khởi động lại:
+- Dock: cỡ icon, khoảng cách giữa các icon, bật/tắt phóng to (tắt thì chỉ làm sáng icon như Windows 11), nút Start, thùng rác, độ đậm nền, xem trước cửa sổ, hiện app đang chạy.
+- Menu bar: chiều cao, độ đậm nền, icon khay, định dạng ngày / giờ.
+- Hệ thống: khởi động cùng Windows (thường qua `HKCU\…\Run`, hoặc quyền quản trị qua Task Scheduler, không bị giới hạn thời gian chạy / pin), chạy lại với quyền quản trị, ẩn taskbar, giữ chỗ màn hình.
+- Bật/tắt từng icon khay; sắp xếp / bỏ app đã ghim.
+
+File cấu hình `%APPDATA%\WinDock\config.toml` (tạo ở lần chạy đầu, danh sách `pinned` lấy từ taskbar):
+
+```toml
+hide_taskbar = true        # ẩn taskbar gốc
+tray_host = true           # đưa icon khay lên menu bar
+icon_size = 48.0           # cỡ icon dock (px logic)
+magnification = 1.75       # 1.0 = tắt phóng to
+reserve_space = true       # cửa sổ phóng to không đè lên dock/menu bar
+show_running = true        # hiện app đang chạy nhưng không ghim
+window_previews = true     # rê chuột lên icon để xem trước cửa sổ
+dock_opacity = 175
+menubar_height = 28.0
+menubar_opacity = 185
+date_format = "ddd d MMM"  # theo GetDateFormatEx
+time_format = ""           # trống = theo hệ thống
+tray_hidden = ["onedrive.exe"]   # ẩn icon khay của các exe này
+pinned = ['C:\...\File Explorer.lnk', 'shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App']
+```
+
+## Cách hoạt động (tóm tắt kỹ thuật)
+
+- **Vẽ**: dock và menu bar là cửa sổ `WS_EX_LAYERED`, vẽ bằng tiny-skia (RGBA premultiplied) rồi đẩy lên bằng `UpdateLayeredWindow`, nên có alpha theo từng pixel và bo góc mượt. Pixel trong suốt hoàn toàn thì chuột click xuyên qua. Khung xem trước và cửa sổ Cài đặt là cửa sổ thường (bo góc, viền tối của DWM), vẽ bằng tiny-skia rồi `SetDIBitsToDevice`.
+- **Xem trước**: `DwmRegisterThumbnail` cho từng cửa sổ, nên ảnh là ảnh sống do DWM ghép, xem được cả app chạy quyền admin.
+- **Icon app**: lấy bằng `IShellItemImageFactory`, ở hai cỡ (cỡ thường và cỡ phóng to) để icon luôn nét.
+- **Ghép cửa sổ với icon**: theo AppUserModelID trước, rồi mới đến exe; nếu shortcut và cửa sổ đều có AppUserModelID mà khác nhau thì không ghép theo exe (để tài khoản Chrome khác, web app… không bị gộp). Cửa sổ File Explorer được gán `Microsoft.Windows.Explorer`; app Store / MSIX lấy AppUserModelID của gói (`GetApplicationUserModelId`) nên ghim bằng `shell:AppsFolder\…`, không hỏng khi app cập nhật.
+- **Khay hệ thống**: WinDock tạo một cửa sổ `Shell_TrayWnd` riêng, nằm trên cùng, để nhận `WM_COPYDATA` mà `Shell_NotifyIcon` gửi đi. Sau đó nó **chuyển tiếp nguyên văn** cho Explorer, nên Explorer vẫn hoạt động bình thường. Lúc khởi động, WinDock phát `TaskbarCreated` để mọi app đăng ký lại icon. Click vào icon được gửi tới app y như Explorer làm (`NOTIFYICON_VERSION_4`, `NIN_SELECT`, `WM_CONTEXTMENU`).
+- **Giữ chỗ màn hình**: dock và menu bar đăng ký làm AppBar (`SHAppBarMessage`).
+- **Ẩn taskbar**: bật auto-hide rồi ẩn cửa sổ taskbar. Trạng thái gốc được lưu ở `%APPDATA%\WinDock\taskbar_state.txt` để khôi phục được cả khi app bị crash.
+
+| File | Vai trò |
+|---|---|
+| `main.rs` | Tham số dòng lệnh, chạy một bản, vòng lặp message, menu chung của WinDock |
+| `dock.rs` | Dock: bố cục, phóng to, kéo thả, menu chuột phải |
+| `preview.rs` | Khung xem trước cửa sổ |
+| `filedrop.rs` | Thả file lên dock (OLE `IDropTarget`), mở file bằng app |
+| `trash.rs` | Thùng rác: trạng thái, icon, mở, dọn, chuyển file vào |
+| `attention.rs` | Badge (overlay icon), trạng thái nháy và tiến trình của từng cửa sổ |
+| `menubar.rs` | Menu bar |
+| `tray.rs` | Nhận và chuyển tiếp icon khay, nhận badge (taskband) |
+| `settings.rs` | Cửa sổ Cài đặt |
+| `apps.rs` | Liệt kê cửa sổ, AppUserModelID, tên / icon app, ghép với app ghim |
+| `browsers.rs` | Tài khoản Chrome / Edge / Brave, tạo shortcut ghim tài khoản |
+| `elevation.rs` | Quyền quản trị, mở app bằng quyền thường, khởi động cùng Windows |
+| `taskbar.rs` | Ẩn / khôi phục taskbar gốc |
+| `gfx.rs`, `icons.rs`, `tooltip.rs`, `sysinfo.rs`, `util.rs` | Vẽ, icon, tooltip, pin/âm lượng/mạng, hàm Win32 dùng chung |
+
+## Gỡ lỗi
+
+`set WINDOCK_DUMP=C:\tmp\frames` trước khi chạy để lưu mỗi khung hình ra PNG và ghi log các message khay vào `tray.log`.
+`set WINDOCK_FAKE_CURSOR=835,1722` để giả vị trí chuột cho dock (thử phóng to / xem trước mà không cần rê chuột).
+`cargo run --example overlay_test` mở một cửa sổ thử, gắn badge và nháy nó, để kiểm tra phần báo tin. Thêm `-- 10 progress` để nó báo tiến trình (đang chạy, tạm dừng, lỗi, không xác định, rồi chạy đầy trong 10 giây).
+
+## Giới hạn hiện tại
+
+- Không có thanh menu thật của app như macOS (Windows không có API chung cho việc này).
+- Badge có sẵn từ trước khi WinDock chạy chỉ hiện khi app cập nhật lại.
+- Chưa đọc được Jump List (danh sách file gần đây) của app trong menu chuột phải.
+- Khi WinDock chạy quyền quản trị, Windows chặn kéo thả file từ Explorer (quyền thường) vào dock.

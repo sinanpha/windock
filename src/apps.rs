@@ -1,0 +1,468 @@
+//! Discovering top-level app windows, pinned shortcuts and their identities (AUMID / exe).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use tiny_skia::Pixmap;
+use windows::core::{Interface, BOOL, GUID, HSTRING, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::StructuredStorage::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::PropertiesSystem::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::browsers;
+use crate::icons;
+use crate::util::{class_name, from_wide, take_pwstr, window_text};
+
+const PKEY_AUMID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+
+pub const EXPLORER_AUMID: &str = "Microsoft.Windows.Explorer";
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct WinMeta {
+    pub pid: u32,
+    pub exe: String,
+    pub aumid: Option<String>,
+    pub class: String,
+}
+
+/// Icon rendered at the resting size and at the fully magnified size.
+pub struct IconSet {
+    pub small: Pixmap,
+    pub large: Pixmap,
+}
+
+impl IconSet {
+    pub fn best_for(&self, px: f32) -> &Pixmap {
+        if px <= self.small.width() as f32 + 0.5 {
+            &self.small
+        } else {
+            &self.large
+        }
+    }
+}
+
+thread_local! {
+    static META: RefCell<HashMap<isize, WinMeta>> = RefCell::new(HashMap::new());
+    static EXE: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+    static NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static ICONS: RefCell<HashMap<String, Option<Rc<IconSet>>>> = RefCell::new(HashMap::new());
+}
+
+// ---------------------------------------------------------------- windows
+
+fn is_app_window(h: HWND, own_pid: u32) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let app_window = ex & WS_EX_APPWINDOW.0 != 0;
+        if let Ok(owner) = GetWindow(h, GW_OWNER) {
+            if !owner.is_invalid() && !app_window {
+                return false;
+            }
+        }
+        if ex & WS_EX_TOOLWINDOW.0 != 0 && !app_window {
+            return false;
+        }
+        if ex & WS_EX_NOACTIVATE.0 != 0 && !app_window {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+        if cloaked != 0 {
+            return false;
+        }
+        if GetWindowTextLengthW(h) == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == own_pid {
+            return false;
+        }
+        let cls = class_name(h);
+        !matches!(
+            cls.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow" | "TopLevelWindowForOverflowXamlIsland"
+        )
+    }
+}
+
+/// All app windows, front-most first.
+pub fn list_windows() -> Vec<HWND> {
+    struct Ctx {
+        own: u32,
+        v: Vec<HWND>,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if is_app_window(h, ctx.own) {
+            ctx.v.push(h);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { own: std::process::id(), v: vec![] };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    // forget metadata of windows that are gone
+    META.with(|m| {
+        m.borrow_mut().retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
+    });
+    ctx.v
+}
+
+pub fn exe_for_pid(pid: u32) -> String {
+    if let Some(s) = EXE.with(|c| c.borrow().get(&pid).cloned()) {
+        return s;
+    }
+    let mut s = String::new();
+    unsafe {
+        if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(hp, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
+                s = String::from_utf16_lossy(&buf[..len as usize]);
+            }
+            let _ = CloseHandle(hp);
+        }
+    }
+    EXE.with(|c| c.borrow_mut().insert(pid, s.clone()));
+    s
+}
+
+unsafe fn read_string_prop(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    let mut pv = store.GetValue(key).ok()?;
+    let r = PropVariantToStringAlloc(&pv).ok().map(|p| take_pwstr(p));
+    let _ = PropVariantClear(&mut pv);
+    r.filter(|s| !s.is_empty())
+}
+
+fn window_aumid(h: HWND) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
+        read_string_prop(&store, &PKEY_AUMID)
+    }
+}
+
+/// AppUserModelID of a packaged (MSIX / Store) app's process, e.g. "Claude_pzs8sxrjxfjjc!Claude".
+/// Pinning that instead of the exe keeps working after the app updates (the exe path
+/// contains the version number).
+fn package_aumid(pid: u32) -> Option<String> {
+    use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+    unsafe {
+        let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let r = GetApplicationUserModelId(hp, &mut len, Some(PWSTR(buf.as_mut_ptr())));
+        let _ = CloseHandle(hp);
+        (r == ERROR_SUCCESS).then(|| from_wide(&buf)).filter(|s| !s.is_empty())
+    }
+}
+
+pub fn window_meta(h: HWND) -> WinMeta {
+    let key = h.0 as isize;
+    if let Some(m) = META.with(|c| c.borrow().get(&key).cloned()) {
+        // UWP frames sometimes publish their AUMID late: retry until we have one.
+        if m.aumid.is_some() || m.class != "ApplicationFrameWindow" {
+            return m;
+        }
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    let class = class_name(h);
+    let exe = exe_for_pid(pid);
+    let mut aumid = window_aumid(h).or_else(|| package_aumid(pid));
+    // File Explorer windows publish no AppUserModelID, but its pinned shortcut has this one.
+    if aumid.is_none() && class == "CabinetWClass" && exe.to_lowercase().ends_with("\\explorer.exe") {
+        aumid = Some(EXPLORER_AUMID.into());
+    }
+    let m = WinMeta { pid, exe, aumid, class };
+    META.with(|c| c.borrow_mut().insert(key, m.clone()));
+    m
+}
+
+pub fn title(h: HWND) -> String {
+    window_text(h)
+}
+
+// ---------------------------------------------------------------- names
+
+pub fn file_description(path: &str) -> Option<String> {
+    unsafe {
+        let hp = HSTRING::from(path);
+        let size = GetFileVersionInfoSizeW(&hp, None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(&hp, None, size, data.as_mut_ptr() as *mut _).ok()?;
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let mut subs = vec![];
+        if VerQueryValueW(data.as_ptr() as *const _, windows::core::w!("\\VarFileInfo\\Translation"), &mut p, &mut len)
+            .as_bool()
+            && len >= 4
+        {
+            let lang = *(p as *const u16);
+            let cp = *(p as *const u16).add(1);
+            subs.push(format!("\\StringFileInfo\\{:04x}{:04x}\\FileDescription", lang, cp));
+        }
+        subs.push("\\StringFileInfo\\040904b0\\FileDescription".into());
+        subs.push("\\StringFileInfo\\040904e4\\FileDescription".into());
+        for s in subs {
+            if VerQueryValueW(data.as_ptr() as *const _, &HSTRING::from(s), &mut p, &mut len).as_bool() && len > 1 {
+                let sl = std::slice::from_raw_parts(p as *const u16, len as usize);
+                let v = from_wide(sl).trim().to_string();
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn exe_stem(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// The browser profile a window belongs to, when the browser has more than one profile
+/// (with a single profile Chrome behaves like any other app).
+pub fn browser_profile(meta: &WinMeta) -> Option<(browsers::Kind, browsers::Profile)> {
+    browser_profile_of(&meta.exe, meta.aumid.as_deref())
+}
+
+pub fn browser_profile_of(exe: &str, aumid: Option<&str>) -> Option<(browsers::Kind, browsers::Profile)> {
+    let kind = browsers::Kind::from_exe(exe)?;
+    let aumid = aumid?;
+    if kind.profiles().len() < 2 {
+        return None;
+    }
+    Some((kind, kind.profile_for_aumid(aumid)?))
+}
+
+/// Human name for an app identified by a window.
+pub fn app_name(meta: &WinMeta) -> String {
+    let key = app_key(meta);
+    if let Some(n) = NAMES.with(|c| c.borrow().get(&key).cloned()) {
+        return n;
+    }
+    let mut name = None;
+    if meta.pid == std::process::id() {
+        name = Some("WinDock".to_string());
+    }
+    if let (None, Some((kind, p))) = (&name, browser_profile(meta)) {
+        name = Some(kind.display_name(&p));
+    }
+    if let (None, Some(a)) = (&name, &meta.aumid) {
+        name = icons::shell_display_name(&format!("shell:AppsFolder\\{a}"));
+        // a raw AUMID echoed back is not a useful name
+        if name.as_deref() == Some(a.as_str()) {
+            name = None;
+        }
+    }
+    if name.is_none() && !meta.exe.is_empty() {
+        name = file_description(&meta.exe);
+    }
+    let name = name.unwrap_or_else(|| exe_stem(&meta.exe));
+    NAMES.with(|c| c.borrow_mut().insert(key, name.clone()));
+    name
+}
+
+/// Grouping key for an app: its AUMID when it has one, otherwise the exe path.
+pub fn app_key(meta: &WinMeta) -> String {
+    match &meta.aumid {
+        Some(a) => a.to_lowercase(),
+        None => meta.exe.to_lowercase(),
+    }
+}
+
+/// How to start an app: a path for ShellExecute plus optional arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    pub path: String,
+    pub args: Option<String>,
+}
+
+impl Launch {
+    pub fn path(p: &str) -> Self {
+        Launch { path: p.to_string(), args: None }
+    }
+}
+
+/// Best way to start (another window of) an unpinned app.
+pub fn launch_for(meta: &WinMeta) -> Option<Launch> {
+    if let Some((_, p)) = browser_profile(meta) {
+        return Some(Launch { path: meta.exe.clone(), args: Some(browsers::Kind::launch_args(&p.dir)) });
+    }
+    if let Some(a) = &meta.aumid {
+        let p = format!("shell:AppsFolder\\{a}");
+        if icons::shell_display_name(&p).is_some() {
+            return Some(Launch::path(&p));
+        }
+    }
+    (!meta.exe.is_empty()).then(|| Launch::path(&meta.exe))
+}
+
+/// Best icon source for an unpinned app (a path the shell can render).
+pub fn icon_source(meta: &WinMeta, launch: Option<&Launch>) -> Option<String> {
+    if let Some((kind, p)) = browser_profile(meta) {
+        if let Some(ico) = kind.profile_icon(&p.dir) {
+            return Some(ico);
+        }
+    }
+    launch.map(|l| l.path.clone())
+}
+
+// ---------------------------------------------------------------- icons
+
+pub fn icon_for(source: &str, small_px: i32, large_px: i32) -> Option<Rc<IconSet>> {
+    let key = format!("{source}|{small_px}|{large_px}");
+    if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
+        return v;
+    }
+    let small = icons::shell_image(source, small_px);
+    let large = icons::shell_image(source, large_px);
+    let set = match (small, large) {
+        (Some(s), Some(l)) => Some(Rc::new(IconSet { small: s, large: l })),
+        (Some(s), None) => Some(Rc::new(IconSet { small: s.clone(), large: s })),
+        (None, Some(l)) => Some(Rc::new(IconSet { small: l.clone(), large: l })),
+        _ => None,
+    };
+    ICONS.with(|c| c.borrow_mut().insert(key, set.clone()));
+    set
+}
+
+pub fn icon_for_window(h: HWND) -> Option<Rc<IconSet>> {
+    let p = icons::window_icon(h)?;
+    Some(Rc::new(IconSet { small: p.clone(), large: p }))
+}
+
+// ---------------------------------------------------------------- pins
+
+#[derive(Clone, Debug)]
+pub struct Pin {
+    pub path: String,
+    pub name: String,
+    pub aumid: Option<String>,
+    pub target: Option<String>,
+}
+
+fn lnk_target(path: &str) -> Option<String> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = link.cast().ok()?;
+        pf.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let s = from_wide(&buf);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// AppUserModelID stored in a shortcut (.lnk).
+pub fn shortcut_aumid(path: &str) -> Option<String> {
+    lnk_aumid(path)
+}
+
+fn lnk_aumid(path: &str) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore =
+            SHGetPropertyStoreFromParsingName(&HSTRING::from(path), None, GPS_DEFAULT).ok()?;
+        read_string_prop(&store, &PKEY_AUMID)
+    }
+}
+
+pub fn resolve_pin(path: &str) -> Pin {
+    let lower = path.to_lowercase();
+    if lower.starts_with("shell:appsfolder\\") {
+        let aumid = path[17..].to_string();
+        let name = icons::shell_display_name(path).unwrap_or_else(|| aumid.clone());
+        Pin { path: path.into(), name, aumid: Some(aumid), target: None }
+    } else if lower.ends_with(".lnk") {
+        Pin { path: path.into(), name: exe_stem(path), aumid: lnk_aumid(path), target: lnk_target(path) }
+    } else {
+        let name = file_description(path).unwrap_or_else(|| exe_stem(path));
+        Pin { path: path.into(), name, aumid: None, target: Some(path.into()) }
+    }
+}
+
+impl Pin {
+    pub fn matches_aumid(&self, meta: &WinMeta) -> bool {
+        matches!((&self.aumid, &meta.aumid), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+    }
+    /// Both sides declare an AppUserModelID and they differ: the window belongs to another
+    /// "app" of the same exe (another Chrome profile, an installed web app…), so the exe
+    /// must not be used to match it.
+    fn aumid_conflict(&self, meta: &WinMeta) -> bool {
+        matches!((&self.aumid, &meta.aumid), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+    }
+    pub fn matches_exe(&self, meta: &WinMeta) -> bool {
+        !self.aumid_conflict(meta)
+            && matches!(&self.target, Some(t) if !meta.exe.is_empty() && t.eq_ignore_ascii_case(&meta.exe))
+    }
+    /// Same executable file name (e.g. a launcher stub vs. a versioned app folder).
+    pub fn matches_exe_name(&self, meta: &WinMeta) -> bool {
+        if self.aumid_conflict(meta) {
+            return false;
+        }
+        let file = |p: &str| std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().to_lowercase());
+        match (&self.target, meta.exe.is_empty()) {
+            (Some(t), false) => {
+                let (a, b) = (file(t), file(&meta.exe));
+                a.is_some() && a == b && !matches!(a.as_deref(), Some("explorer.exe" | "applicationframehost.exe"))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(exe: &str, aumid: Option<&str>) -> WinMeta {
+        WinMeta { pid: 1, exe: exe.into(), aumid: aumid.map(str::to_string), class: String::new() }
+    }
+
+    fn pin(target: &str, aumid: Option<&str>) -> Pin {
+        Pin { path: "x.lnk".into(), name: "x".into(), aumid: aumid.map(str::to_string), target: Some(target.into()) }
+    }
+
+    const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+
+    #[test]
+    fn other_profile_is_not_swallowed_by_exe() {
+        let nam = pin(CHROME, Some("Chrome"));
+        assert!(nam.matches_aumid(&meta(CHROME, Some("Chrome"))));
+        let alpha = meta(CHROME, Some("Chrome.UserData.Profile8"));
+        assert!(!nam.matches_aumid(&alpha));
+        assert!(!nam.matches_exe(&alpha));
+        assert!(!nam.matches_exe_name(&alpha));
+    }
+
+    #[test]
+    fn exe_still_matches_when_window_has_no_aumid() {
+        let code = pin(r"C:\Code\Code.exe", Some("Microsoft.VisualStudioCode"));
+        assert!(code.matches_exe(&meta(r"c:\code\code.exe", None)));
+    }
+}

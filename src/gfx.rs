@@ -1,0 +1,360 @@
+//! Rendering helpers: fonts, text, shapes and a per-pixel-alpha layered window surface.
+
+use std::sync::OnceLock;
+
+use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
+    Transform,
+};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+// ---------------------------------------------------------------- fonts
+
+pub struct Fonts {
+    pub regular: FontArc,
+    pub bold: FontArc,
+    pub icons: Option<FontArc>,
+}
+
+static FONTS: OnceLock<Fonts> = OnceLock::new();
+
+pub fn fonts() -> &'static Fonts {
+    FONTS.get_or_init(|| {
+        let regular = load_font(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]).expect("không tìm thấy font hệ thống");
+        let bold = load_font(&["seguisb.ttf", "segoeuib.ttf"]).unwrap_or_else(|| regular.clone());
+        let icons = load_font(&["SegoeIcons.ttf", "segmdl2.ttf"]);
+        Fonts { regular, bold, icons }
+    })
+}
+
+fn load_font(names: &[&str]) -> Option<FontArc> {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    for n in names {
+        if let Ok(bytes) = std::fs::read(format!("{windir}\\Fonts\\{n}")) {
+            if let Ok(f) = FontArc::try_from_vec(bytes) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+pub type Rgba = [u8; 4];
+
+pub fn text_width(font: &FontArc, size: f32, text: &str) -> f32 {
+    let sf = font.as_scaled(PxScale::from(size));
+    let mut w = 0.0;
+    let mut prev = None;
+    for c in text.chars() {
+        let id = sf.glyph_id(c);
+        if let Some(p) = prev {
+            w += sf.kern(p, id);
+        }
+        w += sf.h_advance(id);
+        prev = Some(id);
+    }
+    w
+}
+
+/// Truncate `text` with an ellipsis so it fits in `max_w` pixels.
+pub fn fit_text(font: &FontArc, size: f32, text: &str, max_w: f32) -> String {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if text_width(font, size, text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while n > 0 {
+        n -= 1;
+        let s: String = chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+        if text_width(font, size, &s) <= max_w {
+            return s;
+        }
+    }
+    String::new()
+}
+
+#[inline]
+fn blend_px(data: &mut [u8], idx: usize, c: Rgba, cov: f32) {
+    let a = (c[3] as f32 / 255.0) * cov.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let inv = 1.0 - a;
+    data[idx] = (c[0] as f32 * a + data[idx] as f32 * inv).min(255.0) as u8;
+    data[idx + 1] = (c[1] as f32 * a + data[idx + 1] as f32 * inv).min(255.0) as u8;
+    data[idx + 2] = (c[2] as f32 * a + data[idx + 2] as f32 * inv).min(255.0) as u8;
+    data[idx + 3] = (255.0 * a + data[idx + 3] as f32 * inv).min(255.0) as u8;
+}
+
+/// Draw text with its baseline at `baseline`. Returns the x after the last glyph.
+pub fn draw_text(pm: &mut Pixmap, font: &FontArc, size: f32, x: f32, baseline: f32, text: &str, color: Rgba) -> f32 {
+    let scale = PxScale::from(size);
+    let sf = font.as_scaled(scale);
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    let mut caret = x;
+    let mut prev = None;
+    for c in text.chars() {
+        let id = sf.glyph_id(c);
+        if let Some(p) = prev {
+            caret += sf.kern(p, id);
+        }
+        let glyph = id.with_scale_and_position(scale, point(caret.round(), baseline.round()));
+        caret += sf.h_advance(id);
+        prev = Some(id);
+        if let Some(og) = font.outline_glyph(glyph) {
+            let b = og.px_bounds();
+            og.draw(|gx, gy, cov| {
+                let px = b.min.x as i32 + gx as i32;
+                let py = b.min.y as i32 + gy as i32;
+                if px >= 0 && py >= 0 && px < w && py < h {
+                    // slight gamma boost makes text look less thin on dark backgrounds
+                    blend_px(data, ((py * w + px) * 4) as usize, color, cov.powf(0.85));
+                }
+            });
+        }
+    }
+    caret
+}
+
+/// Draw a single glyph (e.g. from the icon font) centred on (cx, cy).
+pub fn draw_glyph_centered(pm: &mut Pixmap, font: &FontArc, size: f32, ch: char, cx: f32, cy: f32, color: Rgba) {
+    let scale = PxScale::from(size);
+    let id = font.glyph_id(ch);
+    let probe = id.with_scale_and_position(scale, point(0.0, 0.0));
+    let Some(og) = font.outline_glyph(probe) else { return };
+    let b = og.px_bounds();
+    let ox = (cx - (b.min.x + b.max.x) / 2.0).round();
+    let oy = (cy - (b.min.y + b.max.y) / 2.0).round();
+    let glyph = id.with_scale_and_position(scale, point(ox, oy));
+    let Some(og) = font.outline_glyph(glyph) else { return };
+    let b = og.px_bounds();
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    og.draw(|gx, gy, cov| {
+        let px = b.min.x as i32 + gx as i32;
+        let py = b.min.y as i32 + gy as i32;
+        if px >= 0 && py >= 0 && px < w && py < h {
+            blend_px(data, ((py * w + px) * 4) as usize, color, cov);
+        }
+    });
+}
+
+// ---------------------------------------------------------------- shapes
+
+pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let k = 0.5523 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn paint(c: Rgba) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color_rgba8(c[0], c[1], c[2], c[3]);
+    p.anti_alias = true;
+    p
+}
+
+pub fn fill_path(pm: &mut Pixmap, path: &Path, c: Rgba) {
+    pm.fill_path(path, &paint(c), FillRule::Winding, Transform::identity(), None);
+}
+
+pub fn stroke_path(pm: &mut Pixmap, path: &Path, c: Rgba, width: f32) {
+    let s = Stroke { width, ..Default::default() };
+    pm.stroke_path(path, &paint(c), &s, Transform::identity(), None);
+}
+
+pub fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
+    if let Some(r) = Rect::from_xywh(x, y, w.max(0.0), h.max(0.0)) {
+        let mut p = paint(c);
+        p.anti_alias = false;
+        pm.fill_rect(r, &p, Transform::identity(), None);
+    }
+}
+
+pub fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+    if let Some(p) = rounded_rect(x, y, w, h, r) {
+        fill_path(pm, &p, c);
+    }
+}
+
+pub fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, c: Rgba) {
+    if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
+        fill_path(pm, &p, c);
+    }
+}
+
+pub fn draw_image(pm: &mut Pixmap, img: &Pixmap, x: f32, y: f32, size: f32, opacity: f32) {
+    let s = size / img.width().max(1) as f32;
+    let t = Transform::from_row(s, 0.0, 0.0, s, x, y);
+    let pp = PixmapPaint { opacity, quality: FilterQuality::Bicubic, ..Default::default() };
+    pm.draw_pixmap(0, 0, img.as_ref(), &pp, t, None);
+}
+
+pub fn clear(pm: &mut Pixmap) {
+    pm.fill(Color::TRANSPARENT);
+}
+
+// ---------------------------------------------------------------- layered window surface
+
+pub struct Surface {
+    memdc: HDC,
+    hbm: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Surface {
+    pub fn new(w: i32, h: i32) -> Option<Self> {
+        unsafe {
+            let screen = GetDC(None);
+            let memdc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(Some(memdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let old = SelectObject(memdc, hbm.into());
+            Some(Surface { memdc, hbm, old, bits: bits as *mut u8, w, h })
+        }
+    }
+
+    /// Copy an RGBA-premultiplied pixmap into the DIB (as BGRA) and push it to the layered window.
+    pub fn present(&mut self, hwnd: HWND, pm: &Pixmap, x: i32, y: i32) {
+        debug_assert!(pm.width() as i32 == self.w && pm.height() as i32 == self.h);
+        let n = (self.w * self.h * 4) as usize;
+        let src = pm.data();
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(self.bits, n);
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+            let pt = POINT { x, y };
+            let sz = SIZE { cx: self.w, cy: self.h };
+            let src_pt = POINT { x: 0, y: 0 };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&pt as *const POINT),
+                Some(&sz as *const SIZE),
+                Some(self.memdc),
+                Some(&src_pt as *const POINT),
+                COLORREF(0),
+                Some(&blend as *const BLENDFUNCTION),
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.memdc, self.old);
+            let _ = DeleteObject(self.hbm.into());
+            let _ = DeleteDC(self.memdc);
+        }
+    }
+}
+
+/// A pixmap + surface pair that is resized on demand.
+#[derive(Default)]
+pub struct Canvas {
+    pub pm: Option<Pixmap>,
+    surface: Option<Surface>,
+}
+
+impl Canvas {
+    pub fn begin(&mut self, w: i32, h: i32) -> &mut Pixmap {
+        let (w, h) = (w.max(1), h.max(1));
+        let ok = self.pm.as_ref().map(|p| p.width() as i32 == w && p.height() as i32 == h).unwrap_or(false);
+        if !ok {
+            self.pm = Pixmap::new(w as u32, h as u32);
+            self.surface = Surface::new(w, h);
+        }
+        let pm = self.pm.as_mut().unwrap();
+        clear(pm);
+        pm
+    }
+
+    pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) {
+        if let (Some(pm), Some(s)) = (self.pm.as_ref(), self.surface.as_mut()) {
+            s.present(hwnd, pm, x, y);
+            // Debug aid: WINDOCK_DUMP=<dir> saves every frame as <class>@x,y.png
+            if let Ok(dir) = std::env::var("WINDOCK_DUMP") {
+                let name = crate::util::class_name(hwnd).replace('.', "_");
+                let _ = pm.save_png(format!("{dir}/{name}@{x},{y}.png"));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- normal (non-layered) windows
+
+/// Paint an opaque pixmap onto a window DC (used in WM_PAINT of normal windows).
+pub fn blit(hdc: HDC, pm: &Pixmap) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+    for p in pm.data().chunks_exact(4) {
+        bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+    }
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    unsafe {
+        SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
+    }
+}
+
+/// Windows 11 look for a popup: dark mode, rounded corners, subtle border.
+pub fn style_popup(hwnd: HWND, border: Option<[u8; 3]>) {
+    use windows::Win32::Graphics::Dwm::*;
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
+        if let Some([r, g, b]) = border {
+            let c: u32 = r as u32 | (g as u32) << 8 | (b as u32) << 16;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &c as *const _ as *const _, 4);
+        }
+    }
+}
