@@ -211,7 +211,7 @@ impl Dock {
         self.base = (self.cfg.icon_size * s).round();
         self.maxs = self.cfg.magnification.clamp(1.0, 3.0);
         self.gap = (self.cfg.icon_gap.clamp(0.0, 40.0) * s).round();
-        self.hpad = (self.cfg.icon_gap.clamp(7.0, 14.0) * s).round();
+        self.hpad = ((self.cfg.icon_gap + 4.0).clamp(14.0, 20.0) * s).round();
         let (top_pad, bot_pad, bottom_margin) = dock_vertical_pads(s);
         self.bot_pad = bot_pad;
         self.panel_h = self.base + top_pad + self.bot_pad;
@@ -375,25 +375,25 @@ impl Dock {
             gfx::stroke_path(pm, &path, [255, 255, 255, 48], 1.0 * s.max(1.0));
         }
         if let Some(sx) = self.sep_x {
-            let pad = 7.0 * s;
+            let pad = 8.0 * s;
             gfx::fill_rect(pm, sx, py + pad, (1.0 * s).max(1.0), ph - 2.0 * pad, [255, 255, 255, 70]);
         }
         if let Some((sx, sy, sz)) = self.start_rect {
             if self.start_hover || self.start_pressed {
-                let (px_pad, py_pad) = (3.0 * s, 2.5 * s);
+                let (px_pad, py_pad) = (3.5 * s, 3.0 * s);
                 let a = if self.start_pressed { 26 } else { 40 };
-                gfx::fill_rrect(pm, sx - px_pad, sy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 7.0 * s, [255, 255, 255, a]);
+                gfx::fill_rrect(pm, sx - px_pad, sy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             draw_start_logo(pm, sx, sy, sz);
         }
         if let (Some(tsx), Some((tx, ty, tsz))) = (self.trash_sep, self.trash_rect) {
-            let pad = 7.0 * s;
+            let pad = 8.0 * s;
             gfx::fill_rect(pm, tsx, py + pad, (1.0 * s).max(1.0), ph - 2.0 * pad, [255, 255, 255, 70]);
             let target = self.file_drag.as_ref().map(|f| f.on_trash).unwrap_or(false);
             if self.trash_hover || self.trash_pressed || target {
-                let (px_pad, py_pad) = (3.0 * s, 2.5 * s);
+                let (px_pad, py_pad) = (3.5 * s, 3.0 * s);
                 let a = if self.trash_pressed { 26 } else { 40 };
-                gfx::fill_rrect(pm, tx - px_pad, ty - py_pad, tsz + 2.0 * px_pad, tsz + 2.0 * py_pad, 7.0 * s, [255, 255, 255, a]);
+                gfx::fill_rrect(pm, tx - px_pad, ty - py_pad, tsz + 2.0 * px_pad, tsz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             if let Some(set) = &self.trash_icon {
                 gfx::draw_image(pm, set.best_for(tsz), tx, ty, tsz, 1.0);
@@ -427,9 +427,9 @@ impl Dock {
             }
             if self.maxs <= 1.001 && dragging.is_none() && (self.hovered == Some(i) || self.pressed == Some(i)) {
                 // no magnification: light up the icon's slot, like the Windows 11 taskbar
-                let (px_pad, py_pad) = (3.0 * s, 2.5 * s);
+                let (px_pad, py_pad) = (3.5 * s, 3.0 * s);
                 let a = if self.pressed == Some(i) { 26 } else { 40 };
-                gfx::fill_rrect(pm, ix - px_pad, iy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 7.0 * s, [255, 255, 255, a]);
+                gfx::fill_rrect(pm, ix - px_pad, iy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             let opacity = if self.pressed == Some(i) { 0.6 } else { 1.0 };
             draw_icon(pm, e, ix, iy, sz, opacity);
@@ -1963,9 +1963,9 @@ pub fn monitor_devices() -> Vec<String> {
     DOCKS.with(|d| d.borrow().iter().map(|x| x.device.clone()).collect())
 }
 
-/// Compact vertical padding inside/under the Dock pill: `(top_pad, bot_pad, bottom_margin)`.
+/// Balanced vertical padding inside/under the Dock pill: `(top_pad, bot_pad, bottom_margin)`.
 fn dock_vertical_pads(scale: f32) -> (f32, f32, f32) {
-    ((3.5 * scale).round(), (5.5 * scale).round(), (2.0 * scale).round())
+    ((5.5 * scale).round(), (7.5 * scale).round(), (2.0 * scale).round())
 }
 
 /// Reserved AppBar thickness at the bottom edge of the screen.
@@ -1982,7 +1982,7 @@ mod tests {
         let (top_pad, bot_pad, margin) = dock_vertical_pads(1.0);
         let panel_h = 32.0 + top_pad + bot_pad;
         let thickness = dock_appbar_thickness(panel_h, margin, 1.0);
-        assert!(panel_h <= 42.0, "panel_h={panel_h}");
-        assert!(thickness <= 45, "thickness={thickness}");
+        assert!(top_pad >= 5.0 && bot_pad >= 7.0);
+        assert!(thickness <= 49, "thickness={thickness}");
     }
 }
