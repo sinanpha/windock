@@ -9,7 +9,7 @@ use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_LWIN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_LWIN, VK_SHIFT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -493,24 +493,32 @@ impl Dock {
         self.canvas.present(self.hwnd, self.win_x, self.win_y);
     }
 
+    fn preview_target(&self, i: usize) -> Option<preview::Target> {
+        let e = self.entries.get(i)?;
+        if e.windows.is_empty() {
+            return None;
+        }
+        let &(ix, _, sz) = self.layout.get(i)?;
+        let top = self.panel.1 - self.mag_room;
+        Some(preview::Target {
+            key: e.key.clone(),
+            windows: e.windows.clone(),
+            icon: e.icon.clone(),
+            anchor_x: self.win_x + (ix + sz / 2.0).round() as i32,
+            bottom: self.win_y + (top - 6.0 * self.scale).round() as i32,
+            scale: self.scale,
+        })
+    }
+
     /// Tell the preview popup which app (if any) the mouse is over.
     fn update_preview(&self) {
-        let target = self.hovered.and_then(|i| self.entries.get(i).map(|e| (i, e)));
-        match target {
-            Some((i, e)) if !e.windows.is_empty() && self.drag.is_none() && self.file_drag.is_none() && self.cfg.window_previews => {
-                let (ix, _, sz) = self.layout[i];
-                let top = self.panel.1 - self.mag_room;
-                preview::hover(preview::Target {
-                    key: e.key.clone(),
-                    windows: e.windows.clone(),
-                    icon: e.icon.clone(),
-                    anchor_x: self.win_x + (ix + sz / 2.0).round() as i32,
-                    bottom: self.win_y + (top - 6.0 * self.scale).round() as i32,
-                    scale: self.scale,
-                });
+        if self.drag.is_none() && self.file_drag.is_none() && self.cfg.window_previews {
+            if let Some(t) = self.hovered.and_then(|i| self.preview_target(i)) {
+                preview::hover(t);
+                return;
             }
-            _ => preview::unhover(),
         }
+        preview::unhover();
     }
 
     // ------------------------------------------------------------ files dropped from other apps
@@ -1114,6 +1122,24 @@ pub fn hovered_key() -> Option<String> {
     })
 }
 
+/// True if screen point `p` lies over any visible dock panel (used to avoid dismissing a
+/// click-pinned window preview when the user clicks back on the dock itself).
+pub fn is_point_over_dock(p: POINT) -> bool {
+    DOCKS.with(|d| {
+        let Ok(g) = d.try_borrow() else { return false };
+        g.iter().any(|x| {
+            if x.hidden {
+                return false;
+            }
+            let lx = (p.x - x.win_x) as f32;
+            let ly = (p.y - x.win_y) as f32;
+            let (px, py, pw, _) = x.panel;
+            let top = if x.hovering { py - x.mag_room } else { py };
+            lx >= px && lx <= px + pw && ly >= top && ly <= x.win_h as f32
+        })
+    })
+}
+
 // ---------------------------------------------------------------- actions (run outside the borrow)
 
 fn trash_menu(hwnd: HWND, anchor: Anchor) {
@@ -1154,28 +1180,70 @@ fn bounce(key: String) {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClickAction {
+    Launch,
+    Focus(usize),
+    Minimize(usize),
+    TogglePreview,
+}
+
+/// Windows 11 taskbar click rules:
+/// - 0 windows (or Shift+Click): launch a new instance.
+/// - 1 window: minimize if currently foreground & visible, else restore and focus.
+/// - 2+ windows: open/toggle the live window preview picker (never cycle/flip windows).
+fn decide_click_action(win_count: usize, fg_index: Option<usize>, single_minimized: bool, shift_held: bool) -> ClickAction {
+    if win_count == 0 || shift_held {
+        return ClickAction::Launch;
+    }
+    if win_count > 1 {
+        return ClickAction::TogglePreview;
+    }
+    if fg_index == Some(0) && !single_minimized {
+        ClickAction::Minimize(0)
+    } else {
+        ClickAction::Focus(0)
+    }
+}
+
 fn activate(i: usize) {
-    let Some(wins) = with(|d| d.entries.get(i).map(|e| e.windows.clone())).flatten() else {
+    let Some((wins, target)) = with(|d| {
+        let wins = d.entries.get(i)?.windows.clone();
+        let target = d.preview_target(i);
+        Some((wins, target))
+    })
+    .flatten() else {
         return;
     };
-    if wins.is_empty() {
-        launch_entry(i);
-        return;
-    }
-    unsafe {
+    let shift_held = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+    let (fg_index, single_minimized) = unsafe {
         let fg = GetForegroundWindow();
         let fg_root = GetAncestor(fg, GA_ROOTOWNER);
-        if wins.contains(&fg) || wins.contains(&fg_root) {
-            if wins.len() > 1 {
-                util::focus_window(*wins.last().unwrap());
-            } else {
-                util::minimize_window(wins[0]);
+        let fg_idx = wins.iter().position(|&h| h == fg || h == fg_root);
+        let min = wins.len() == 1 && IsIconic(wins[0]).as_bool();
+        (fg_idx, min)
+    };
+    match decide_click_action(wins.len(), fg_index, single_minimized, shift_held) {
+        ClickAction::Launch => {
+            preview::hide();
+            launch_entry(i);
+        }
+        ClickAction::Focus(idx) => {
+            preview::hide();
+            util::focus_window(wins[idx]);
+            request_refresh();
+        }
+        ClickAction::Minimize(idx) => {
+            preview::hide();
+            util::minimize_window(wins[idx]);
+            request_refresh();
+        }
+        ClickAction::TogglePreview => {
+            if let Some(t) = target {
+                preview::toggle_click(t);
             }
-        } else {
-            util::focus_window(wins[0]);
         }
     }
-    request_refresh();
 }
 
 fn add_pin(d: &mut Dock, path: String) {
@@ -1454,7 +1522,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lp);
-            preview::hide();
+            let keep_preview = with(|d| {
+                let i = d.hit_x(x as f32)?;
+                let key = &d.entries.get(i)?.key;
+                Some(preview::is_showing_key(key))
+            })
+            .flatten()
+            .unwrap_or(false);
+            if !keep_preview {
+                preview::hide();
+            }
             with(|d| {
                 if d.hit_start(x as f32) {
                     d.start_pressed = true;
@@ -1984,5 +2061,18 @@ mod tests {
         let thickness = dock_appbar_thickness(panel_h, margin, 1.0);
         assert!(top_pad >= 5.0 && bot_pad >= 7.0);
         assert!(thickness <= 49, "thickness={thickness}");
+    }
+
+    #[test]
+    fn win11_click_action_opens_preview_for_multi_window_apps_instead_of_cycling() {
+        assert_eq!(decide_click_action(0, None, false, false), ClickAction::Launch);
+        assert_eq!(decide_click_action(2, None, false, true), ClickAction::Launch);
+        assert_eq!(decide_click_action(1, None, false, false), ClickAction::Focus(0));
+        assert_eq!(decide_click_action(1, Some(0), true, false), ClickAction::Focus(0));
+        assert_eq!(decide_click_action(1, Some(0), false, false), ClickAction::Minimize(0));
+        // Multi-window apps ALWAYS toggle preview, whether background or foreground
+        assert_eq!(decide_click_action(2, None, false, false), ClickAction::TogglePreview);
+        assert_eq!(decide_click_action(2, Some(0), false, false), ClickAction::TogglePreview);
+        assert_eq!(decide_click_action(3, Some(1), false, false), ClickAction::TogglePreview);
     }
 }

@@ -25,7 +25,39 @@ const T_SHOW: usize = 1;
 const T_POLL: usize = 2;
 const SHOW_DELAY_MS: u32 = 400;
 const HIDE_GRACE_MS: u128 = 350;
+const PIN_FG_GRACE_MS: u128 = 150;
 const MAX_CARDS: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClickTransition {
+    OpenPinned,
+    PinExisting,
+    Close,
+}
+
+fn decide_click_transition(visible: bool, pinned: bool, same_key: bool) -> ClickTransition {
+    if visible && same_key {
+        if pinned {
+            ClickTransition::Close
+        } else {
+            ClickTransition::PinExisting
+        }
+    } else {
+        ClickTransition::OpenPinned
+    }
+}
+
+fn should_dismiss_pinned(outside_click_edge: bool, escape_pressed: bool, fg_changed: bool, past_grace: bool) -> bool {
+    escape_pressed || outside_click_edge || (past_grace && fg_changed)
+}
+
+fn any_mouse_down() -> bool {
+    unsafe {
+        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0
+    }
+}
 
 /// What the dock wants previewed.
 #[derive(Clone)]
@@ -53,6 +85,10 @@ struct Preview {
     target: Option<Target>,
     pending: Option<Target>,
     visible: bool,
+    pinned: bool,
+    pinned_at: Option<Instant>,
+    last_fg: HWND,
+    was_btn_down: bool,
     cards: Vec<Card>,
     hover: Option<usize>,
     hover_close: bool,
@@ -111,6 +147,10 @@ fn ensure() {
                 target: None,
                 pending: None,
                 visible: false,
+                pinned: false,
+                pinned_at: None,
+                last_fg: HWND::default(),
+                was_btn_down: false,
                 cards: vec![],
                 hover: None,
                 hover_close: false,
@@ -133,8 +173,13 @@ pub fn hover(t: Target) {
     with(|p| {
         if p.visible {
             p.away_since = None;
-            let same = p.target.as_ref().map(|c| c.key == t.key && c.windows == t.windows).unwrap_or(false);
+            let same_key = p.target.as_ref().map(|c| c.key == t.key).unwrap_or(false);
+            let same = same_key && p.target.as_ref().map(|c| c.windows == t.windows).unwrap_or(false);
             if !same {
+                if !same_key {
+                    p.pinned = false;
+                    p.pinned_at = None;
+                }
                 p.show(t);
             }
         } else {
@@ -146,7 +191,41 @@ pub fn hover(t: Target) {
     });
 }
 
-/// The mouse left the app icons (the popup stays while the mouse is over it).
+/// User clicked a multi-window dock icon: open/pin the preview immediately (like Windows 11
+/// Taskbar), upgrade an open hover-preview into click-pinned, or close if already click-pinned.
+pub fn toggle_click(t: Target) {
+    ensure();
+    with(|p| {
+        p.pending = None;
+        unsafe {
+            let _ = KillTimer(Some(p.hwnd), T_SHOW);
+        }
+        let same_key = p.target.as_ref().map(|c| c.key == t.key).unwrap_or(false);
+        match decide_click_transition(p.visible, p.pinned, same_key) {
+            ClickTransition::Close => p.hide(),
+            ClickTransition::PinExisting => {
+                p.pinned = true;
+                p.pinned_at = Some(Instant::now());
+                p.last_fg = unsafe { GetForegroundWindow() };
+                p.was_btn_down = any_mouse_down();
+                p.away_since = None;
+                let same_wins = p.target.as_ref().map(|c| c.windows == t.windows).unwrap_or(false);
+                if !same_wins {
+                    p.show(t);
+                }
+            }
+            ClickTransition::OpenPinned => {
+                p.pinned = true;
+                p.pinned_at = Some(Instant::now());
+                p.last_fg = unsafe { GetForegroundWindow() };
+                p.was_btn_down = any_mouse_down();
+                p.show(t);
+            }
+        }
+    });
+}
+
+/// The mouse left the app icons (the popup stays while the mouse is over it or click-pinned).
 pub fn unhover() {
     with(|p| {
         if !p.visible {
@@ -164,6 +243,10 @@ pub fn hide() {
 
 pub fn is_visible() -> bool {
     with(|p| p.visible).unwrap_or(false)
+}
+
+pub fn is_showing_key(key: &str) -> bool {
+    with(|p| p.visible && p.target.as_ref().map(|t| t.key == key).unwrap_or(false)).unwrap_or(false)
 }
 
 // ---------------------------------------------------------------- implementation
@@ -191,6 +274,8 @@ impl Preview {
         self.unregister();
         self.cards.clear();
         self.visible = false;
+        self.pinned = false;
+        self.pinned_at = None;
         self.target = None;
         self.hover = None;
         unsafe {
@@ -248,7 +333,7 @@ impl Preview {
         self.hover = None;
         self.render();
         unsafe {
-            SetTimer(Some(self.hwnd), T_POLL, 100, None);
+            SetTimer(Some(self.hwnd), T_POLL, 50, None);
         }
         util::post(&DOCK_HWND, WM_APP_REDRAW);
     }
@@ -268,7 +353,10 @@ impl Preview {
             let (x, y, cw, _ch) = c.rect;
             let hovered = self.hover == Some(i);
             if hovered {
-                gfx::fill_rrect(pm, x, y, c.rect.2, c.rect.3, 8.0 * s, [255, 255, 255, 26]);
+                gfx::fill_rrect(pm, x, y, c.rect.2, c.rect.3, 8.0 * s, [255, 255, 255, 24]);
+                if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, c.rect.2 - 1.0, c.rect.3 - 1.0, 8.0 * s) {
+                    gfx::stroke_path(pm, &p, [255, 255, 255, 28], 1.0);
+                }
             }
             let title_h = c.tbox.1 - y;
             let isz = (16.0 * s).round();
@@ -286,7 +374,7 @@ impl Preview {
             if hovered {
                 let (bx, by, bs) = close_rect(c, s);
                 if self.hover_close {
-                    gfx::fill_rrect(pm, bx, by, bs, bs, 5.0 * s, [196, 43, 28, 255]);
+                    gfx::fill_rrect(pm, bx, by, bs, bs, 5.0 * s, [255, 255, 255, 34]);
                 }
                 if let Some(icons) = &fonts.icons {
                     gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), '\u{E8BB}', bx + bs / 2.0, by + bs / 2.0, [255, 255, 255, 255]);
@@ -344,6 +432,23 @@ impl Preview {
             let _ = GetWindowRect(self.hwnd, &mut r);
         }
         let over_popup = p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+        let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+        if self.pinned {
+            let btn_down = any_mouse_down();
+            let over_dock = crate::dock::is_point_over_dock(p);
+            let outside_click_edge = btn_down && !self.was_btn_down && !over_popup && !over_dock;
+            self.was_btn_down = btn_down;
+            let fg_changed = unsafe { GetForegroundWindow() } != self.last_fg;
+            let past_grace = self.pinned_at.map(|t| t.elapsed().as_millis() > PIN_FG_GRACE_MS).unwrap_or(true);
+            if should_dismiss_pinned(outside_click_edge, esc, fg_changed, past_grace) {
+                self.hide();
+            }
+            return;
+        }
+        if esc {
+            self.hide();
+            return;
+        }
         let key = self.target.as_ref().map(|t| t.key.clone());
         let over_icon = key.is_some() && crate::dock::hovered_key() == key;
         if over_popup || over_icon || self.cards.len() != before {
@@ -490,5 +595,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn click_transition_opens_upgrades_hover_and_toggles_pinned() {
+        assert_eq!(decide_click_transition(false, false, false), ClickTransition::OpenPinned);
+        assert_eq!(decide_click_transition(true, true, false), ClickTransition::OpenPinned);
+        // Clicking the same app while hover-preview is showing pins it instead of closing
+        assert_eq!(decide_click_transition(true, false, true), ClickTransition::PinExisting);
+        // Clicking the same app a second time while already click-pinned closes it
+        assert_eq!(decide_click_transition(true, true, true), ClickTransition::Close);
+    }
+
+    #[test]
+    fn pinned_preview_dismisses_on_escape_outside_click_or_foreground_change_after_grace() {
+        assert!(!should_dismiss_pinned(false, false, false, true));
+        assert!(!should_dismiss_pinned(false, false, true, false));
+        assert!(should_dismiss_pinned(false, false, true, true));
+        assert!(should_dismiss_pinned(true, false, false, false));
+        assert!(should_dismiss_pinned(false, true, false, false));
     }
 }
