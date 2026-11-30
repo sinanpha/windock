@@ -6,6 +6,7 @@
 //! * let normal apps reach its windows (`ChangeWindowMessageFilterEx`), and
 //! * start apps through Explorer so they do not inherit the administrator token.
 
+use std::sync::mpsc;
 use std::sync::OnceLock;
 
 use windows::core::{Interface, BSTR, HSTRING, PCWSTR};
@@ -86,34 +87,114 @@ fn shell_execute_show_variant() -> VARIANT {
     VARIANT::default()
 }
 
+unsafe fn acquire_shell_dispatch() -> windows::core::Result<IShellDispatch2> {
+    let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+    let loc = variant_i4(0); // CSIDL_DESKTOP
+    let root = VARIANT::default();
+    let mut hwnd = 0i32;
+    let disp = windows.FindWindowSW(&loc, &root, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+    let sp: IServiceProvider = disp.cast()?;
+    let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
+    let view = browser.QueryActiveShellView()?;
+    let bg: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+    let folder: IShellFolderViewDual = bg.cast()?;
+    folder.Application()?.cast()
+}
+
+unsafe fn exec_with_shell(shell: &IShellDispatch2, verb: &str, path: &str, args: Option<&str>) -> windows::core::Result<()> {
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    let mut vargs = variant_bstr(args.unwrap_or(""));
+    let mut vdir = variant_bstr("");
+    let mut vverb = variant_bstr(verb);
+    let vshow = shell_execute_show_variant();
+    let r = shell.ShellExecute(&BSTR::from(path), &vargs, &vdir, &vverb, &vshow);
+    let _ = VariantClear(&mut vargs);
+    let _ = VariantClear(&mut vdir);
+    let _ = VariantClear(&mut vverb);
+    r
+}
+
 /// ShellExecute performed by Explorer (Raymond Chen's "desktop automation" technique):
 /// the new process gets Explorer's normal token instead of ours. Call on an STA thread.
+#[cfg(test)]
 pub fn shell_execute_as_user(verb: &str, path: &str, args: Option<&str>) -> bool {
     unsafe {
-        let run = || -> windows::core::Result<()> {
-            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
-            let loc = variant_i4(0); // CSIDL_DESKTOP
-            let root = VARIANT::default();
-            let mut hwnd = 0i32;
-            let disp = windows.FindWindowSW(&loc, &root, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
-            let sp: IServiceProvider = disp.cast()?;
-            let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
-            let view = browser.QueryActiveShellView()?;
-            let bg: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
-            let folder: IShellFolderViewDual = bg.cast()?;
-            let shell: IShellDispatch2 = folder.Application()?.cast()?;
-            let mut vargs = variant_bstr(args.unwrap_or(""));
-            let mut vdir = variant_bstr("");
-            let mut vverb = variant_bstr(verb);
-            let vshow = shell_execute_show_variant();
-            let r = shell.ShellExecute(&BSTR::from(path), &vargs, &vdir, &vverb, &vshow);
-            let _ = VariantClear(&mut vargs);
-            let _ = VariantClear(&mut vdir);
-            let _ = VariantClear(&mut vverb);
-            r
-        };
-        run().is_ok()
+        acquire_shell_dispatch()
+            .and_then(|shell| exec_with_shell(&shell, verb, path, args))
+            .is_ok()
     }
+}
+
+enum LaunchJob {
+    WarmUp,
+    Exec {
+        verb: String,
+        path: String,
+        args: Option<String>,
+    },
+}
+
+fn launcher_tx() -> &'static mpsc::Sender<LaunchJob> {
+    static TX: OnceLock<mpsc::Sender<LaunchJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<LaunchJob>();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let mut cached: Option<IShellDispatch2> = None;
+            while let Ok(job) = rx.recv() {
+                match job {
+                    LaunchJob::WarmUp => {
+                        if cached.is_none() {
+                            cached = acquire_shell_dispatch().ok();
+                        }
+                    }
+                    LaunchJob::Exec { verb, path, args } => {
+                        let mut ok = false;
+                        if let Some(shell) = cached.as_ref() {
+                            ok = exec_with_shell(shell, &verb, &path, args.as_deref()).is_ok();
+                        }
+                        if !ok {
+                            // First launch or Explorer restarted: refresh cached IShellDispatch2 once.
+                            cached = acquire_shell_dispatch().ok();
+                            if let Some(shell) = cached.as_ref() {
+                                ok = exec_with_shell(shell, &verb, &path, args.as_deref()).is_ok();
+                            }
+                        }
+                        if !ok {
+                            let p = wide(&path);
+                            let a = args.as_deref().map(wide);
+                            let v = wide(&verb);
+                            let _ = AllowSetForegroundWindow(ASFW_ANY);
+                            ShellExecuteW(
+                                None,
+                                PCWSTR(v.as_ptr()),
+                                PCWSTR(p.as_ptr()),
+                                a.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null()),
+                                PCWSTR::null(),
+                                launch_show_cmd(),
+                            );
+                        }
+                    }
+                }
+            }
+            drop(cached);
+            CoUninitialize();
+        });
+        tx
+    })
+}
+
+/// Pre-warm the persistent STA launcher thread and cache `IShellDispatch2` so the very first
+/// click on a Dock icon dispatches immediately without 8 cold COM round-trips.
+pub fn warm_up_launcher() {
+    if is_elevated() {
+        let _ = launcher_tx().send(LaunchJob::WarmUp);
+    }
+}
+
+/// Dispatch an unelevated `ShellExecute` on the warm persistent STA launcher thread.
+pub fn shell_execute_as_user_async(verb: String, path: String, args: Option<String>) {
+    let _ = launcher_tx().send(LaunchJob::Exec { verb, path, args });
 }
 
 /// CLI flags forwarded when WinDock restarts or relaunches elevated.

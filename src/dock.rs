@@ -1163,11 +1163,25 @@ fn trash_menu(hwnd: HWND, anchor: Anchor) {
 }
 
 fn launch_entry(i: usize) {
-    let Some((key, launch)) = with(|d| d.entries.get(i).map(|e| (e.key.clone(), e.launch.clone()))).flatten() else {
+    let Some((key, launch, exe, aumid)) = with(|d| {
+        d.entries.get(i).map(|e| {
+            (
+                e.key.clone(),
+                e.launch.clone(),
+                e.exe.clone(),
+                e.aumid.clone().unwrap_or_default(),
+            )
+        })
+    })
+    .flatten() else {
         return;
     };
     if let Some(l) = launch {
+        let gen = util::bump_launch_focus_gen();
+        let existing: Vec<isize> = apps::list_windows().into_iter().map(|h| h.0 as isize).collect();
+        let fg_before = unsafe { GetForegroundWindow().0 as isize };
         util::launch(&l.path, l.args.as_deref());
+        util::watch_and_focus_launched(gen, exe, aumid, existing, fg_before);
         bounce(key);
     }
 }
@@ -1229,16 +1243,19 @@ fn activate(i: usize) {
             launch_entry(i);
         }
         ClickAction::Focus(idx) => {
+            util::bump_launch_focus_gen();
             preview::hide();
             util::focus_window(wins[idx]);
             request_refresh();
         }
         ClickAction::Minimize(idx) => {
+            util::bump_launch_focus_gen();
             preview::hide();
             util::minimize_window(wins[idx]);
             request_refresh();
         }
         ClickAction::TogglePreview => {
+            util::bump_launch_focus_gen();
             if let Some(t) = target {
                 preview::toggle_click(t);
             }

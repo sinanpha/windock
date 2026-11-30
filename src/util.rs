@@ -1,6 +1,8 @@
 //! Small Win32 helpers shared by all modules.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -226,25 +228,147 @@ pub fn focus_window(h: HWND) {
     }
 }
 
+static LAUNCH_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Advance the dock interaction generation so any older pending launch watcher yields
+/// foreground priority to the most recently clicked / launched app.
+pub fn bump_launch_focus_gen() -> u64 {
+    LAUNCH_FOCUS_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn last_input_tick() -> u32 {
+    let mut li = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut li).as_bool() {
+            li.dwTime
+        } else {
+            0
+        }
+    }
+}
+
+/// Pure decision rule for promoting a newly launched app window to the top of the Z-order:
+/// - Cancel if a newer Dock action superseded this launch (`my_gen != current_gen`).
+/// - Skip if the new window is already foreground.
+/// - Cancel if the user actively switched input to another window after clicking the Dock.
+fn should_promote_launch(
+    my_gen: u64,
+    current_gen: u64,
+    input_before: u32,
+    input_now: u32,
+    fg_matches_new: bool,
+    fg_changed_to_other: bool,
+) -> bool {
+    if my_gen != current_gen || fg_matches_new {
+        return false;
+    }
+    if fg_changed_to_other && input_now.wrapping_sub(input_before) > 250 {
+        return false;
+    }
+    true
+}
+
+fn exe_file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Watch briefly for the top-level window of an app just launched from the Dock and promote
+/// it to the foreground if Windows' foreground lock placed it behind another app.
+pub fn watch_and_focus_launched(
+    my_gen: u64,
+    expected_exe: String,
+    expected_aumid: String,
+    existing: Vec<isize>,
+    fg_before: isize,
+) {
+    let input_before = last_input_tick();
+    std::thread::spawn(move || {
+        let existing_set: HashSet<isize> = existing.into_iter().collect();
+        let want_exe = exe_file_name(&expected_exe).to_lowercase();
+        let want_aumid = expected_aumid.to_lowercase();
+        let has_hint = !want_exe.is_empty() || !want_aumid.is_empty();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(5500);
+
+        while Instant::now() < deadline {
+            if LAUNCH_FOCUS_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let allow_any_new = !has_hint || start.elapsed() >= Duration::from_millis(350);
+            let mut found: Option<HWND> = None;
+            for h in crate::apps::list_windows() {
+                let raw = h.0 as isize;
+                if existing_set.contains(&raw) || is_own_window(h) {
+                    continue;
+                }
+                if has_hint {
+                    let meta = crate::apps::window_meta(h);
+                    let exe_ok = !want_exe.is_empty() && exe_file_name(&meta.exe).eq_ignore_ascii_case(&want_exe);
+                    let aumid_ok = !want_aumid.is_empty()
+                        && meta.aumid.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&want_aumid));
+                    if exe_ok || aumid_ok {
+                        found = Some(h);
+                        break;
+                    }
+                }
+                if allow_any_new && found.is_none() {
+                    found = Some(h);
+                }
+            }
+
+            if let Some(target) = found {
+                for attempt in 0..2 {
+                    if attempt == 1 {
+                        std::thread::sleep(Duration::from_millis(160));
+                    }
+                    let cur_gen = LAUNCH_FOCUS_GEN.load(Ordering::Acquire);
+                    if cur_gen != my_gen || unsafe { !IsWindow(Some(target)).as_bool() } {
+                        return;
+                    }
+                    let (fg_matches, fg_changed_to_other) = unsafe {
+                        let fg = GetForegroundWindow();
+                        let fg_root = GetAncestor(fg, GA_ROOTOWNER);
+                        let matches = fg == target || fg_root == target;
+                        let fg_raw = fg.0 as isize;
+                        let other = !matches && fg_raw != 0 && fg_raw != fg_before;
+                        (matches, other)
+                    };
+                    if should_promote_launch(my_gen, cur_gen, input_before, last_input_tick(), fg_matches, fg_changed_to_other) {
+                        focus_window(target);
+                    }
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(45));
+        }
+    });
+}
+
 pub fn launch(path: &str, args: Option<&str>) {
     launch_verb("open", path, args);
 }
 
 /// ShellExecute on a background thread ("open", "runas", …).
 pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let path = path.to_string();
     let args = args.map(|s| s.to_string());
     let verb = verb.to_string();
+    // Running as administrator: dispatch on the warm persistent STA thread with cached IShellDispatch2
+    // so Explorer starts the app with normal user rights without cold COM setup latency.
+    if verb != "runas" && crate::elevation::is_elevated() {
+        crate::elevation::shell_execute_as_user_async(verb, path, args);
+        return;
+    }
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::*;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        // Running as administrator: let Explorer start the app with the user's normal rights.
-        if verb != "runas"
-            && crate::elevation::is_elevated()
-            && crate::elevation::shell_execute_as_user(&verb, &path, args.as_deref())
-        {
-            return;
-        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let p = wide(&path);
         let a = args.as_deref().map(wide);
         let v = wide(&verb);
@@ -439,5 +563,30 @@ pub fn appbar_remove(hwnd: HWND) {
     let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
     unsafe {
         SHAppBarMessage(ABM_REMOVE, &mut abd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promote_launch_respects_latest_launch_and_user_switch() {
+        // Newly launched app appeared behind Telegram (fg unchanged): promote it!
+        assert!(should_promote_launch(5, 5, 1000, 1050, false, false));
+        // Already on top: no-op
+        assert!(!should_promote_launch(5, 5, 1000, 1050, true, false));
+        // Another app was launched/clicked later (gen advanced): yield to latest app!
+        assert!(!should_promote_launch(5, 6, 1000, 1050, false, false));
+        // User actively switched to another app while waiting: do not steal focus!
+        assert!(!should_promote_launch(5, 5, 1000, 1600, false, true));
+        // Foreground changed briefly within 250ms of the dock click (e.g. splash screen): still promote!
+        assert!(should_promote_launch(5, 5, 1000, 1100, false, true));
+    }
+
+    #[test]
+    fn exe_file_name_extracts_basename() {
+        assert_eq!(exe_file_name(r"C:\Program Files\Mozilla Firefox\firefox.exe"), "firefox.exe");
+        assert_eq!(exe_file_name("firefox.exe"), "firefox.exe");
     }
 }

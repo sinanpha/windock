@@ -119,6 +119,7 @@ fn start_bars() {
         tray::start(&cfg.tray_hidden);
     }
     explorer_tabs::set_enabled(cfg.explorer_single_window, cfg.explorer_single_window);
+    elevation::warm_up_launcher();
     ACTIVE.store(true, Ordering::SeqCst);
 }
 
