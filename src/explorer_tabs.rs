@@ -10,7 +10,7 @@
 //! Holding `Shift` or dragging a tab out (`VK_LBUTTON` pressed) bypasses merging so users can
 //! still detach a window intentionally when needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,9 +36,31 @@ static WORKER_TID: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MERGE_ON_START: AtomicBool = AtomicBool::new(false);
 static SUPPRESSOR: OnceLock<Mutex<RecentSuppressor>> = OnceLock::new();
+static DETACHED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 
 fn suppressor() -> &'static Mutex<RecentSuppressor> {
     SUPPRESSOR.get_or_init(|| Mutex::new(RecentSuppressor::default()))
+}
+
+fn detached() -> &'static Mutex<HashSet<isize>> {
+    DETACHED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_detached(hwnd: isize) {
+    if let Ok(mut d) = detached().lock() {
+        d.retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+        d.insert(hwnd);
+    }
+}
+
+fn is_detached(hwnd: isize) -> bool {
+    detached().lock().map(|d| d.contains(&hwnd)).unwrap_or(false)
+}
+
+fn clear_detached() {
+    if let Ok(mut d) = detached().lock() {
+        d.clear();
+    }
 }
 
 /// Tracks HWNDs that were just merged or restored so duplicate `EVENT_OBJECT_SHOW`
@@ -67,21 +89,27 @@ enum MergePlan {
 }
 
 /// Skip auto-merging when the user explicitly wants a separate window (holding Shift),
-/// is dragging a tab out of Explorer (left mouse button pressed), or the candidate already
-/// holds multiple tabs.
-fn should_bypass_merge(shift_held: bool, lbutton_held: bool, secondary_tab_count: usize) -> bool {
-    shift_held || lbutton_held || secondary_tab_count > 1
+/// is genuinely dragging a torn-off tab window, or the candidate already holds multiple tabs.
+fn should_bypass_merge(shift_held: bool, dragging_tab_out: bool, secondary_tab_count: usize) -> bool {
+    shift_held || dragging_tab_out || secondary_tab_count > 1
+}
+
+/// Detect whether a window was actively moved by the user (tab tear-out drag) rather than
+/// spawned stationary by a normal double-click on a Desktop folder or shortcut.
+fn window_moved_significantly(start: RECT, now: RECT) -> bool {
+    (now.left - start.left).abs() > 20 || (now.top - start.top).abs() > 20
 }
 
 /// Choose the primary `CabinetWClass` window to absorb tabs into.
-/// `candidates` is ordered topmost-first in Z-order as `(hwnd, is_minimized)`.
-fn pick_primary_window(candidates: &[(isize, bool)], exclude: isize) -> Option<isize> {
+/// `candidates` is ordered topmost-first in Z-order as `(hwnd, is_minimized, tab_count)`.
+/// Prefers the window with the most tabs, then non-minimized, then topmost in Z-order.
+fn pick_primary_window(candidates: &[(isize, bool, usize)], exclude: isize) -> Option<isize> {
     candidates
         .iter()
-        .copied()
-        .find(|&(h, iconic)| h != 0 && h != exclude && !iconic)
-        .or_else(|| candidates.iter().copied().find(|&(h, _)| h != 0 && h != exclude))
-        .map(|(h, _)| h)
+        .enumerate()
+        .filter(|&(_, &(h, _, _))| h != 0 && h != exclude)
+        .max_by_key(|&(idx, &(_, iconic, tabs))| (tabs, !iconic, usize::MAX - idx))
+        .map(|(_, &(h, _, _))| h)
 }
 
 fn decide_merge_plan(active_tab_matches_source: bool) -> MergePlan {
@@ -157,9 +185,18 @@ fn worker_main() {
             return;
         }
 
-        let hook = SetWinEventHook(
+        let hook_show = SetWinEventHook(
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_SHOW,
+            None,
+            Some(win_event_cb),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        let hook_fg = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
             None,
             Some(win_event_cb),
             0,
@@ -190,8 +227,11 @@ fn worker_main() {
             }
         }
 
-        if !hook.is_invalid() {
-            let _ = UnhookWinEvent(hook);
+        if !hook_show.is_invalid() {
+            let _ = UnhookWinEvent(hook_show);
+        }
+        if !hook_fg.is_invalid() {
+            let _ = UnhookWinEvent(hook_fg);
         }
         WORKER_TID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst).ok();
         CoUninitialize();
@@ -244,20 +284,47 @@ fn is_key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// Top-level `CabinetWClass` windows in Z-order: `(hwnd, is_minimized)`.
-fn enum_cabinets() -> Vec<(isize, bool)> {
+/// Top-level `CabinetWClass` windows in Z-order: `(hwnd, is_minimized, tab_count)`.
+fn enum_cabinets() -> Vec<(isize, bool, usize)> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let out = &mut *(lp.0 as *mut Vec<(isize, bool)>);
+        let out = &mut *(lp.0 as *mut Vec<(isize, bool, usize)>);
         if IsWindowVisible(h).as_bool() && util::class_name(h) == "CabinetWClass" {
-            out.push((h.0 as isize, IsIconic(h).as_bool()));
+            let tabs = shell_tab_children(h).len();
+            out.push((h.0 as isize, IsIconic(h).as_bool(), tabs));
         }
         windows::core::BOOL(1)
     }
-    let mut out: Vec<(isize, bool)> = vec![];
+    let mut out: Vec<(isize, bool, usize)> = vec![];
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut _ as isize));
     }
     out
+}
+
+/// Distinguish an active tab tear-out drag from a normal double-click on a Desktop folder
+/// or shortcut (where `VK_LBUTTON` is still briefly held down when `CabinetWClass` appears).
+fn wait_is_tab_tear_drag(secondary: HWND) -> bool {
+    if !is_key_down(VK_LBUTTON) {
+        return false;
+    }
+    let mut start = RECT::default();
+    let has_rect = unsafe { GetWindowRect(secondary, &mut start).is_ok() };
+    let deadline = Instant::now() + Duration::from_millis(380);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        if has_rect {
+            let mut cur = RECT::default();
+            if unsafe { GetWindowRect(secondary, &mut cur).is_ok() } && window_moved_significantly(start, cur) {
+                return true;
+            }
+        }
+        if !is_key_down(VK_LBUTTON) {
+            // Left button released without dragging the window: normal double-click!
+            return false;
+        }
+    }
+    // Left button stayed held for >380ms: treat as intentional tab tear-out drag.
+    true
 }
 
 /// All `ShellTabWindowClass` child HWNDs belonging to a `CabinetWClass` window.
@@ -410,14 +477,50 @@ fn select_item_in_browser(browser: &IShellBrowser, item: &OwnedPidl) {
     }
 }
 
-fn open_location_in_primary(primary: HWND, src: &CapturedLocation) -> bool {
-    // Check if the primary window's active tab is already showing this exact folder.
-    let active_matches = find_shell_browser(primary, active_tab_child(primary))
-        .and_then(|b| capture_browser_location(&b))
-        .map(|cur| unsafe { ILIsEqual(cur.folder.0 as *const _, src.folder.0 as *const _).as_bool() })
-        .unwrap_or(false);
+fn close_cabinet_completely(cabinet: HWND) {
+    unsafe {
+        let tabs = shell_tab_children(cabinet);
+        if tabs.len() > 1 {
+            // On Windows 11 26H2, WM_CLOSE on a multi-tab CabinetWClass only closes 1 tab.
+            // SC_CLOSE closes the whole window; if any tabs survive, close each tab child cleanly.
+            let _ = PostMessageW(Some(cabinet), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(40));
+                if !IsWindow(Some(cabinet)).as_bool() {
+                    return;
+                }
+            }
+            for tab in shell_tab_children(cabinet) {
+                let _ = PostMessageW(Some(tab), WM_CLOSE, WPARAM(0), LPARAM(0));
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        } else {
+            let _ = PostMessageW(Some(cabinet), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
-    match decide_merge_plan(active_matches) {
+fn primary_has_folder(primary: HWND, target: &OwnedPidl, check_all_tabs: bool) -> bool {
+    if !check_all_tabs {
+        return find_shell_browser(primary, active_tab_child(primary))
+            .and_then(|b| capture_browser_location(&b))
+            .map(|cur| unsafe { ILIsEqual(cur.folder.0 as *const _, target.0 as *const _).as_bool() })
+            .unwrap_or(false);
+    }
+    for tab in shell_tab_children(primary) {
+        if let Some(cur) = find_shell_browser(primary, Some(tab)).and_then(|b| capture_browser_location(&b)) {
+            if unsafe { ILIsEqual(cur.folder.0 as *const _, target.0 as *const _).as_bool() } {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_tabs: bool) -> bool {
+    let matches_existing = primary_has_folder(primary, &src.folder, dedupe_all_tabs);
+
+    match decide_merge_plan(matches_existing) {
         MergePlan::FocusExisting => {
             if let Some(sel) = &src.selected {
                 if let Some(b) = find_shell_browser(primary, active_tab_child(primary)) {
@@ -430,39 +533,58 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation) -> bool {
             let was_iconic = unsafe { IsIconic(primary).as_bool() };
             if was_iconic {
                 if let Ok(mut s) = suppressor().lock() {
-                    s.suppress(primary.0 as isize, Instant::now(), Duration::from_secs(2));
+                    s.suppress(primary.0 as isize, Instant::now(), Duration::from_secs(3));
                 }
                 util::restore_window(primary);
-                std::thread::sleep(Duration::from_millis(90));
+                std::thread::sleep(Duration::from_millis(120));
             }
             let before = shell_tab_children(primary);
             let mut new_tab = None;
 
+            // 1. Direct WM_COMMAND 0xA21B to active ShellTabWindowClass (works even in background).
             if let Some(tab_host) = active_tab_child(primary) {
                 unsafe {
                     let _ = PostMessageW(Some(tab_host), WM_COMMAND, WPARAM(CMD_NEW_TAB), LPARAM(0));
                 }
-                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(350));
+                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(450));
             }
 
-            // Fallback: focus primary and send Ctrl+T if undocumented 0xA21B did not spawn a tab.
+            // 2. Direct WM_COMMAND 0xA21B to top-level CabinetWClass (also works in background on Win11 26H2).
+            if new_tab.is_none() {
+                unsafe {
+                    let _ = PostMessageW(Some(primary), WM_COMMAND, WPARAM(CMD_NEW_TAB), LPARAM(0));
+                }
+                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(450));
+            }
+
+            // 3. Fallback: focus primary and send Ctrl+T.
             if new_tab.is_none() {
                 util::focus_window(primary);
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(60));
                 util::send_keys(&[VK_CONTROL, VIRTUAL_KEY(0x54)]); // Ctrl+T
-                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(700));
+                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(800));
             }
 
             let Some(tab_hwnd) = new_tab else {
                 return false; // Keep secondary open rather than losing the user's folder.
             };
 
-            let Some(browser) = wait_for_tab_browser(primary, tab_hwnd, Duration::from_millis(900)) else {
+            let Some(browser) = wait_for_tab_browser(primary, tab_hwnd, Duration::from_millis(1800)) else {
+                unsafe {
+                    let _ = PostMessageW(Some(tab_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 return false;
             };
 
-            let nav_ok = unsafe { browser.BrowseObject(src.folder.0 as *const _, SBSP_SAMEBROWSER | SBSP_ABSOLUTE).is_ok() };
+            let mut nav_ok = unsafe { browser.BrowseObject(src.folder.0 as *const _, SBSP_SAMEBROWSER | SBSP_ABSOLUTE).is_ok() };
             if !nav_ok {
+                std::thread::sleep(Duration::from_millis(150));
+                nav_ok = unsafe { browser.BrowseObject(src.folder.0 as *const _, SBSP_SAMEBROWSER | SBSP_ABSOLUTE).is_ok() };
+            }
+            if !nav_ok {
+                unsafe {
+                    let _ = PostMessageW(Some(tab_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 return false;
             }
 
@@ -478,7 +600,7 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation) -> bool {
 fn capture_all_tab_locations(cabinet: HWND) -> Option<Vec<CapturedLocation>> {
     let tabs = shell_tab_children(cabinet);
     if tabs.len() <= 1 {
-        return wait_for_location(cabinet, Duration::from_millis(1200)).map(|loc| vec![loc]);
+        return wait_for_location(cabinet, Duration::from_millis(2500)).map(|loc| vec![loc]);
     }
     let mut locs = Vec::with_capacity(tabs.len());
     for tab in tabs {
@@ -490,50 +612,40 @@ fn capture_all_tab_locations(cabinet: HWND) -> Option<Vec<CapturedLocation>> {
 }
 
 fn merge_all_existing() {
+    clear_detached();
     let cabs = enum_cabinets();
     if cabs.len() <= 1 {
         return;
     }
-    // Prefer the window that already has the most tabs (tie-broken by topmost non-minimized Z-order).
-    let primary_raw = cabs
-        .iter()
-        .enumerate()
-        .max_by_key(|&(idx, &(h, iconic))| {
-            let tabs = shell_tab_children(HWND(h as *mut _)).len();
-            (tabs, !iconic, usize::MAX - idx)
-        })
-        .map(|(_, &(h, _))| h);
-    let Some(primary_raw) = primary_raw else { return };
+    let Some(primary_raw) = pick_primary_window(&cabs, 0) else { return };
     let primary = HWND(primary_raw as *mut _);
 
     if let Ok(mut s) = suppressor().lock() {
-        s.suppress(primary_raw, Instant::now(), Duration::from_secs(3));
+        s.suppress(primary_raw, Instant::now(), Duration::from_secs(5));
     }
 
     let mut merged_any = false;
-    for (h, _) in cabs {
+    for (h, _, _) in cabs {
         if h == primary_raw {
             continue;
         }
         let secondary = HWND(h as *mut _);
         if let Ok(mut s) = suppressor().lock() {
-            s.suppress(h, Instant::now(), Duration::from_secs(3));
+            s.suppress(h, Instant::now(), Duration::from_secs(5));
         }
         let Some(locs) = capture_all_tab_locations(secondary) else {
             continue;
         };
         let mut all_ok = true;
         for loc in &locs {
-            if !open_location_in_primary(primary, loc) {
+            if !open_location_in_primary(primary, loc, true) {
                 all_ok = false;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(90));
         }
         if all_ok {
-            unsafe {
-                let _ = PostMessageW(Some(secondary), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            close_cabinet_completely(secondary);
             merged_any = true;
             std::thread::sleep(Duration::from_millis(120));
         }
@@ -552,6 +664,9 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
     }
     let sec_raw = secondary.0 as isize;
     if !ignore_bypass {
+        if is_detached(sec_raw) {
+            return;
+        }
         let now = Instant::now();
         if let Ok(mut s) = suppressor().lock() {
             if s.is_suppressed(sec_raw, now) {
@@ -559,7 +674,18 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
             }
         }
         let tabs = shell_tab_children(secondary).len();
-        if should_bypass_merge(is_key_down(VK_SHIFT), is_key_down(VK_LBUTTON), tabs) {
+        if tabs > 1 {
+            return;
+        }
+        if is_key_down(VK_SHIFT) {
+            mark_detached(sec_raw);
+            return;
+        }
+        let dragging = wait_is_tab_tear_drag(secondary);
+        if should_bypass_merge(false, dragging, tabs) {
+            if dragging {
+                mark_detached(sec_raw);
+            }
             return;
         }
     }
@@ -571,7 +697,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
     let primary = HWND(primary_raw as *mut _);
 
     // Wait for the newly spawned Explorer window to register its PIDL in IShellWindows.
-    let Some(src) = wait_for_location(secondary, Duration::from_millis(1200)) else {
+    let Some(src) = wait_for_location(secondary, Duration::from_millis(2500)) else {
         return;
     };
 
@@ -583,13 +709,11 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
     if let Ok(mut s) = suppressor().lock() {
         let now = Instant::now();
         s.suppress(sec_raw, now, Duration::from_secs(3));
-        s.suppress(primary_raw, now, Duration::from_secs(2));
+        s.suppress(primary_raw, now, Duration::from_secs(3));
     }
 
-    if open_location_in_primary(primary, &src) {
-        unsafe {
-            let _ = PostMessageW(Some(secondary), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
+    if open_location_in_primary(primary, &src, false) {
+        close_cabinet_completely(secondary);
         util::focus_window(primary);
     }
 }
@@ -608,10 +732,22 @@ mod tests {
     }
 
     #[test]
-    fn pick_primary_prefers_topmost_non_minimized_and_excludes_secondary() {
-        assert_eq!(pick_primary_window(&[(10, false)], 10), None);
-        assert_eq!(pick_primary_window(&[(10, false), (20, true), (30, false)], 10), Some(30));
-        assert_eq!(pick_primary_window(&[(10, false), (20, true), (30, true)], 10), Some(20));
+    fn window_move_distinguishes_double_click_from_tab_tear_drag() {
+        let start = RECT { left: 200, top: 150, right: 1000, bottom: 750 };
+        let jitter = RECT { left: 205, top: 158, right: 1005, bottom: 758 };
+        let dragged = RECT { left: 260, top: 150, right: 1060, bottom: 750 };
+        assert!(!window_moved_significantly(start, start));
+        assert!(!window_moved_significantly(start, jitter));
+        assert!(window_moved_significantly(start, dragged));
+    }
+
+    #[test]
+    fn pick_primary_prefers_most_tabs_then_non_minimized_then_topmost() {
+        assert_eq!(pick_primary_window(&[(10, false, 1)], 10), None);
+        assert_eq!(pick_primary_window(&[(10, false, 1), (20, true, 1), (30, false, 1)], 10), Some(30));
+        assert_eq!(pick_primary_window(&[(10, false, 1), (20, true, 1), (30, true, 1)], 10), Some(20));
+        // Multi-tab primary wins even if minimized behind a 1-tab window
+        assert_eq!(pick_primary_window(&[(10, false, 1), (20, false, 1), (30, true, 3)], 10), Some(30));
     }
 
     #[test]

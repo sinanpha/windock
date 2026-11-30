@@ -118,7 +118,7 @@ fn start_bars() {
     if cfg.tray_host {
         tray::start(&cfg.tray_hidden);
     }
-    explorer_tabs::set_enabled(cfg.explorer_single_window, false);
+    explorer_tabs::set_enabled(cfg.explorer_single_window, cfg.explorer_single_window);
     ACTIVE.store(true, Ordering::SeqCst);
 }
 
