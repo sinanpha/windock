@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{mpsc, OnceLock};
 
 use tiny_skia::Pixmap;
 use windows::core::{w, GUID};
@@ -227,6 +228,71 @@ fn debug_log(d: &ShellTrayData) {
     }
 }
 
+/// Sync forwarding timeout for non-icon `WM_COPYDATA` (AppBar / tray rect queries).
+/// Healthy Explorer replies in <2ms; capping at 250ms prevents 3-second cross-process
+/// deadlocks (`App -> WinDock -> Explorer -> App`, e.g. Microsoft Edge closing).
+const SYNC_FORWARD_TIMEOUT_MS: u32 = 250;
+
+/// `Shell_NotifyIcon` (`dwData == 1`) is already processed by WinDock; forwarding it
+/// asynchronously to Explorer's hidden tray eliminates synchronous 3-way deadlocks while
+/// keeping Explorer's tray in sync.
+fn should_forward_copydata_async(dw_data: usize) -> bool {
+    dw_data == 1
+}
+
+struct CopyDataJob {
+    target: isize,
+    sender: usize,
+    dw_data: usize,
+    payload: Vec<u8>,
+}
+
+fn forward_copydata_async(real: HWND, wp: WPARAM, cds: &COPYDATASTRUCT) {
+    static TX: OnceLock<mpsc::Sender<CopyDataJob>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<CopyDataJob>();
+        std::thread::spawn(move || unsafe {
+            while let Ok(job) = rx.recv() {
+                let target = HWND(job.target as *mut _);
+                if !IsWindow(Some(target)).as_bool() {
+                    continue;
+                }
+                let copy = COPYDATASTRUCT {
+                    dwData: job.dw_data,
+                    cbData: job.payload.len() as u32,
+                    lpData: if job.payload.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        job.payload.as_ptr() as *mut _
+                    },
+                };
+                let mut res: usize = 0;
+                let _ = SendMessageTimeoutW(
+                    target,
+                    WM_COPYDATA,
+                    WPARAM(job.sender),
+                    LPARAM(&copy as *const _ as isize),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    Some(&mut res),
+                );
+            }
+        });
+        tx
+    });
+    let payload = if !cds.lpData.is_null() && cds.cbData > 0 {
+        unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize).to_vec() }
+    } else {
+        Vec::new()
+    };
+    let _ = tx.send(CopyDataJob {
+        target: real.0 as isize,
+        sender: wp.0,
+        dw_data: cds.dwData,
+        payload,
+    });
+}
+
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
@@ -243,10 +309,22 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     util::post(&MENUBAR_HWND, WM_APP_TRAY);
                 }
             }
-            // Always let Explorer see the message too.
+            // Always let Explorer see the message too, without blocking the caller on Shell_NotifyIcon.
             if let Some(real) = explorer_tray() {
+                if should_forward_copydata_async(cds.dwData) {
+                    forward_copydata_async(real, wp, cds);
+                    return LRESULT(1);
+                }
                 let mut res: usize = 0;
-                let ok = SendMessageTimeoutW(real, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 3000, Some(&mut res));
+                let ok = SendMessageTimeoutW(
+                    real,
+                    WM_COPYDATA,
+                    wp,
+                    lp,
+                    SMTO_ABORTIFHUNG,
+                    SYNC_FORWARD_TIMEOUT_MS,
+                    Some(&mut res),
+                );
                 if ok.0 != 0 {
                     return LRESULT(res as isize);
                 }
@@ -334,8 +412,12 @@ unsafe extern "system" fn taskband_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         // Keep Explorer's hidden taskbar in sync, so it is right again when WinDock exits.
         if let Some(real) = explorer_taskband() {
+            if msg == TB_PROGRESS_VALUE || msg == TB_PROGRESS_STATE {
+                let _ = PostMessageW(Some(real), msg, wp, lp);
+                return LRESULT(0);
+            }
             let mut res: usize = 0;
-            if SendMessageTimeoutW(real, msg, wp, lp, SMTO_ABORTIFHUNG, 200, Some(&mut res)).0 != 0 {
+            if SendMessageTimeoutW(real, msg, wp, lp, SMTO_ABORTIFHUNG, 150, Some(&mut res)).0 != 0 {
                 return LRESULT(res as isize);
             }
         }
@@ -574,5 +656,13 @@ mod tests {
             click_params(4, 7, WM_LBUTTONDBLCLK, pt),
             (makelong(1200, 28), makelong(WM_LBUTTONDBLCLK, 7) as isize)
         );
+    }
+
+    #[test]
+    fn copydata_forwarding_is_async_for_notify_icon_and_bounded_otherwise() {
+        assert!(should_forward_copydata_async(1));
+        assert!(!should_forward_copydata_async(0));
+        assert!(!should_forward_copydata_async(3));
+        assert!(SYNC_FORWARD_TIMEOUT_MS <= 300);
     }
 }
