@@ -37,12 +37,27 @@ pub struct WinMeta {
 }
 
 /// Icon rendered at the resting size and at the fully magnified size.
+/// Shares one `Rc<Pixmap>` when resting and magnified sizes match (`magnification == 1.0`).
 pub struct IconSet {
-    pub small: Pixmap,
-    pub large: Pixmap,
+    pub small: Rc<Pixmap>,
+    pub large: Rc<Pixmap>,
 }
 
 impl IconSet {
+    pub fn single(p: Pixmap) -> Rc<Self> {
+        let p = Rc::new(p);
+        Rc::new(Self { small: Rc::clone(&p), large: p })
+    }
+
+    pub fn pair(small: Option<Pixmap>, large: Option<Pixmap>) -> Option<Rc<Self>> {
+        match (small, large) {
+            (Some(s), Some(l)) => Some(Rc::new(Self { small: Rc::new(s), large: Rc::new(l) })),
+            (Some(s), None) => Some(Self::single(s)),
+            (None, Some(l)) => Some(Self::single(l)),
+            (None, None) => None,
+        }
+    }
+
     pub fn best_for(&self, px: f32) -> &Pixmap {
         if px <= self.small.width() as f32 + 0.5 {
             &self.small
@@ -144,7 +159,22 @@ pub fn exe_for_pid(pid: u32) -> String {
             let _ = CloseHandle(hp);
         }
     }
-    EXE.with(|c| c.borrow_mut().insert(pid, s.clone()));
+    EXE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 128 {
+            map.retain(|&p, _| unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p)
+                    .map(|hp| {
+                        let mut code = 0u32;
+                        let alive = GetExitCodeProcess(hp, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+                        let _ = CloseHandle(hp);
+                        alive
+                    })
+                    .unwrap_or(false)
+            });
+        }
+        map.insert(pid, s.clone());
+    });
     s
 }
 
@@ -343,25 +373,26 @@ pub fn icon_source(meta: &WinMeta, launch: Option<&Launch>) -> Option<String> {
 // ---------------------------------------------------------------- icons
 
 pub fn icon_for(source: &str, small_px: i32, large_px: i32) -> Option<Rc<IconSet>> {
-    let key = format!("{source}|{small_px}|{large_px}");
+    let same_size = (small_px - large_px).abs() <= 1;
+    let key = if same_size {
+        format!("{source}|{small_px}")
+    } else {
+        format!("{source}|{small_px}|{large_px}")
+    };
     if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
         return v;
     }
-    let small = icons::shell_image(source, small_px);
-    let large = icons::shell_image(source, large_px);
-    let set = match (small, large) {
-        (Some(s), Some(l)) => Some(Rc::new(IconSet { small: s, large: l })),
-        (Some(s), None) => Some(Rc::new(IconSet { small: s.clone(), large: s })),
-        (None, Some(l)) => Some(Rc::new(IconSet { small: l.clone(), large: l })),
-        _ => None,
+    let set = if same_size {
+        icons::shell_image(source, small_px).map(IconSet::single)
+    } else {
+        IconSet::pair(icons::shell_image(source, small_px), icons::shell_image(source, large_px))
     };
     ICONS.with(|c| c.borrow_mut().insert(key, set.clone()));
     set
 }
 
 pub fn icon_for_window(h: HWND) -> Option<Rc<IconSet>> {
-    let p = icons::window_icon(h)?;
-    Some(Rc::new(IconSet { small: p.clone(), large: p }))
+    icons::window_icon(h).map(IconSet::single)
 }
 
 // ---------------------------------------------------------------- pins

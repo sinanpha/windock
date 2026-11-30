@@ -9,7 +9,10 @@ use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_LWIN, VK_SHIFT};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_LWIN, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -114,6 +117,7 @@ struct Dock {
     pressed: Option<usize>,
     bounce: Vec<(String, Instant)>,
     anim: bool,
+    tracking: bool,
     fg: HWND,
     hidden: bool,
     drag: Option<Drag>,
@@ -733,14 +737,15 @@ impl Dock {
         }
     }
 
-    /// One animation frame. Returns whether the animation timer should keep running.
+    /// One animation frame. Returns whether the 15ms animation timer should keep running.
     fn tick(&mut self) -> bool {
-        let mut p = cursor_pos();
-        if let Ok(fake) = std::env::var("WINDOCK_FAKE_CURSOR") {
-            if let Some((a, b)) = fake.split_once(',') {
-                p = POINT { x: a.trim().parse().unwrap_or(p.x), y: b.trim().parse().unwrap_or(p.y) };
-            }
-        }
+        static FAKE_CURSOR: std::sync::OnceLock<Option<POINT>> = std::sync::OnceLock::new();
+        let fake = *FAKE_CURSOR.get_or_init(|| {
+            let s = std::env::var("WINDOCK_FAKE_CURSOR").ok()?;
+            let (a, b) = s.split_once(',')?;
+            Some(POINT { x: a.trim().parse().ok()?, y: b.trim().parse().ok()? })
+        });
+        let p = fake.unwrap_or_else(cursor_pos);
         let x = (p.x - self.win_x) as f32;
         let y = (p.y - self.win_y) as f32;
         let (px, py, pw, _) = self.panel;
@@ -748,7 +753,8 @@ impl Dock {
         let dragging = self.drag.as_ref().map(|d| d.active).unwrap_or(false);
         let inside = dragging
             || (!self.hidden && x >= px && x <= px + pw && y >= top && y <= self.win_h as f32 && p.x >= self.mon.left);
-        let target = if inside && self.maxs > 1.0 { 1.0 } else { 0.0 };
+        let mag_on = self.maxs > 1.001;
+        let target = if inside && mag_on { 1.0 } else { 0.0 };
         let prev = (self.hover, self.mouse_x, self.hovered, self.hovering);
         let moved = if self.drag.is_some() { self.drag_update(x, y) } else { false };
         self.hovering = inside;
@@ -775,12 +781,28 @@ impl Dock {
         if self.hovered != prev.2 {
             self.update_preview();
         }
-        let changed = moved || start_was != self.start_hover || trash_was != self.trash_hover || prev != (self.hover, self.mouse_x, self.hovered, self.hovering) || !self.bounce.is_empty() || !self.attn_bounce.is_empty();
+        let cursor_changed = if mag_on {
+            prev != (self.hover, self.mouse_x, self.hovered, self.hovering)
+        } else {
+            (prev.0, prev.2, prev.3) != (self.hover, self.hovered, self.hovering)
+        };
+        let changed = moved
+            || start_was != self.start_hover
+            || trash_was != self.trash_hover
+            || cursor_changed
+            || !self.bounce.is_empty()
+            || !self.attn_bounce.is_empty();
         if changed {
             self.render();
         }
         self.file_drag_spring();
-        inside || self.hover > 0.0 || !self.bounce.is_empty() || self.drag.is_some() || !self.attn_bounce.is_empty() || self.file_drag.is_some()
+        let need_hover_timer = inside && mag_on;
+        need_hover_timer
+            || self.hover > 0.0
+            || !self.bounce.is_empty()
+            || self.drag.is_some()
+            || !self.attn_bounce.is_empty()
+            || self.file_drag.is_some()
     }
 
     /// Re-enumerate windows and rebuild the entry list. Returns true when something changed.
@@ -1543,7 +1565,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let _g = CurrentGuard::enter(hwnd);
     match msg {
         WM_MOUSEMOVE => {
-            with(|d| d.ensure_anim());
+            with(|d| {
+                if !d.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    d.tracking = true;
+                }
+                if d.anim || d.maxs > 1.001 || d.drag.is_some() {
+                    d.ensure_anim();
+                } else if d.tick() {
+                    d.ensure_anim();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with(|d| {
+                d.tracking = false;
+                if d.tick() {
+                    d.ensure_anim();
+                }
+            });
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -1828,7 +1875,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     if event == EVENT_SYSTEM_FOREGROUND {
         util::post(&DOCK_HWND, WM_APP_FOREGROUND);
-        util::post(&MENUBAR_HWND, WM_APP_FOREGROUND);
+        crate::menubar::request_foreground();
         request_refresh();
         return;
     }
@@ -1837,7 +1884,7 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     }
     if event == EVENT_OBJECT_NAMECHANGE {
         if hwnd == GetForegroundWindow() {
-            util::post(&MENUBAR_HWND, WM_APP_FOREGROUND);
+            crate::menubar::request_foreground();
         }
         return;
     }
@@ -1845,6 +1892,14 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     if event == EVENT_OBJECT_DESTROY || GetAncestor(hwnd, GA_ROOT) == hwnd {
         if event == EVENT_OBJECT_DESTROY && !is_top_level_known(hwnd) {
             return;
+        }
+        // Skip tooltips, dropdown popups and non-activating overlays that cannot appear on the Dock.
+        if event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let app_window = ex & WS_EX_APPWINDOW.0 != 0;
+            if !app_window && (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0) && !is_top_level_known(hwnd) {
+                return;
+            }
         }
         request_refresh();
     }
@@ -1996,6 +2051,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             pressed: None,
             bounce: vec![],
             anim: false,
+            tracking: false,
             fg: HWND::default(),
             hidden: false,
             drag: None,
@@ -2028,12 +2084,12 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             util::appbar_register(hwnd);
             sync_appbar_of(hwnd);
         }
-        SetTimer(Some(hwnd), T_REFRESH, 2000, None);
+        SetTimer(Some(hwnd), T_REFRESH, 4000, None);
         if std::env::var_os("WINDOCK_FAKE_CURSOR").is_some() && primary {
             with_hwnd(hwnd, |d| d.ensure_anim());
         }
         if primary {
-            SetTimer(Some(hwnd), T_TASKBAR, 700, None);
+            SetTimer(Some(hwnd), T_TASKBAR, 2500, None);
         }
         filedrop::register(hwnd);
     }

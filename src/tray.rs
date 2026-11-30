@@ -490,8 +490,8 @@ pub fn start(hidden_exes: &[String]) {
         crate::elevation::allow_messages(hwnd, &[WM_COPYDATA]);
         start_taskband(hwnd);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetTimer(Some(hwnd), T_PRUNE, 3000, None);
-        SetTimer(Some(hwnd), T_FIRST, 500, None);
+        SetTimer(Some(hwnd), T_PRUNE, 5000, None);
+        SetTimer(Some(hwnd), T_FIRST, 2000, None);
         // Ask every running app to (re-)add its notification icons.
         let msg = crate::taskbar_created_msg();
         broadcast_taskbar_created(msg);

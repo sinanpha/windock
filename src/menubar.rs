@@ -54,6 +54,16 @@ struct MenuBar {
     clock: String,
     tracking: bool,
     hidden: bool,
+    clock_ticks: u32,
+}
+
+static FG_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Coalesced notification that the foreground window or its title changed.
+pub fn request_foreground() {
+    if !FG_PENDING.swap(true, Ordering::AcqRel) {
+        util::post(&MENUBAR_HWND, WM_APP_FOREGROUND);
+    }
 }
 
 thread_local! {
@@ -481,12 +491,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp.0 {
                 T_CLOCK => {
                     with(|b| {
+                        b.clock_ticks = b.clock_ticks.wrapping_add(1);
                         let a = b.poll();
-                        let c = b.update_foreground();
+                        let c = b.clock_ticks % 3 == 0 && b.update_foreground();
                         if a || c {
                             b.render();
                         }
-                        b.check_fullscreen();
+                        if b.clock_ticks % 3 == 0 {
+                            b.check_fullscreen();
+                        }
                     });
                 }
                 T_TIP => {
@@ -547,6 +560,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_FOREGROUND => {
+            FG_PENDING.store(false, Ordering::Release);
             with_all(|b| {
                 b.check_fullscreen();
                 if b.update_foreground() {
@@ -645,6 +659,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             clock: String::new(),
             tracking: false,
             hidden: false,
+            clock_ticks: 0,
         };
         BARS.with(|b| b.borrow_mut().push(bar));
         let _g = CurrentGuard::enter(hwnd);
@@ -659,7 +674,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             util::appbar_register(hwnd);
             sync_appbar();
         }
-        SetTimer(Some(hwnd), T_CLOCK, 1000, None);
+        SetTimer(Some(hwnd), T_CLOCK, 2000, None);
     }
 }
 

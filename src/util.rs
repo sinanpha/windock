@@ -451,7 +451,8 @@ pub fn cursor_pos() -> POINT {
 /// locked? Looks at the top-most app window on the monitor, not just the foreground one:
 /// a video can stay full screen on one monitor while you work on another.
 pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
-    if std::env::var_os("WINDOCK_DUMP").is_some() {
+    static DUMP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DUMP_ON.get_or_init(|| std::env::var_os("WINDOCK_DUMP").is_some()) {
         return false; // debug runs render even on the lock screen
     }
     unsafe {

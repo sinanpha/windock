@@ -1,6 +1,7 @@
 //! Battery, volume and network status for the menu bar.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -18,6 +19,24 @@ pub enum Net {
     Ethernet,
 }
 
+impl Net {
+    fn to_u8(self) -> u8 {
+        match self {
+            Net::None => 0,
+            Net::Wifi => 1,
+            Net::Ethernet => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Net::Wifi,
+            2 => Net::Ethernet,
+            _ => Net::None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Status {
     /// (percent, on AC power)
@@ -27,15 +46,23 @@ pub struct Status {
     pub net: Net,
 }
 
+/// Keep the CoreAudio endpoint cached for 5 minutes (or until a COM call fails) instead of
+/// recreating `IMMDeviceEnumerator` every 10s, avoiding CoreAudio handle/thread churn.
+const AUDIO_REFRESH_SECS: u64 = 300;
+const NET_REFRESH_SECS: u64 = 15;
+
 thread_local! {
     static VOL: RefCell<(Option<IAudioEndpointVolume>, Option<Instant>)> = const { RefCell::new((None, None)) };
-    static NET: RefCell<Option<(Instant, Net)>> = const { RefCell::new(None) };
+    static NET_LAST_TRIGGER: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
-fn endpoint() -> Option<IAudioEndpointVolume> {
+static NET_CACHED: AtomicU8 = AtomicU8::new(0);
+static NET_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn endpoint(force_refresh: bool) -> Option<IAudioEndpointVolume> {
     VOL.with(|v| {
         let mut v = v.borrow_mut();
-        let stale = v.1.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(true);
+        let stale = force_refresh || v.1.map(|t| t.elapsed() > Duration::from_secs(AUDIO_REFRESH_SECS)).unwrap_or(true);
         if v.0.is_none() || stale {
             v.0 = unsafe {
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -49,6 +76,14 @@ fn endpoint() -> Option<IAudioEndpointVolume> {
     })
 }
 
+fn read_volume(ep: &IAudioEndpointVolume) -> Option<(f32, bool)> {
+    unsafe {
+        let lvl = ep.GetMasterVolumeLevelScalar().ok()?;
+        let mute = ep.GetMute().ok()?.as_bool();
+        Some((lvl, mute))
+    }
+}
+
 fn battery() -> Option<(u8, bool)> {
     let mut s = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut s).ok()? };
@@ -58,15 +93,25 @@ fn battery() -> Option<(u8, bool)> {
     Some((s.BatteryLifePercent.min(100), s.ACLineStatus == 1))
 }
 
+/// Non-blocking network check: reads cached state immediately and refreshes `GetAdaptersAddresses`
+/// off the UI thread every 15s so the UI thread never stutters on network stack queries.
 fn network() -> Net {
-    if let Some((t, n)) = NET.with(|c| *c.borrow()) {
-        if t.elapsed() < Duration::from_secs(5) {
-            return n;
+    let need_refresh = NET_LAST_TRIGGER.with(|c| {
+        let mut t = c.borrow_mut();
+        let due = t.map(|prev| prev.elapsed() >= Duration::from_secs(NET_REFRESH_SECS)).unwrap_or(true);
+        if due {
+            *t = Some(Instant::now());
         }
+        due
+    });
+    if need_refresh && !NET_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(|| {
+            let n = unsafe { query_network() };
+            NET_CACHED.store(n.to_u8(), Ordering::Relaxed);
+            NET_IN_FLIGHT.store(false, Ordering::Release);
+        });
     }
-    let n = unsafe { query_network() };
-    NET.with(|c| *c.borrow_mut() = Some((Instant::now(), n)));
-    n
+    Net::from_u8(NET_CACHED.load(Ordering::Relaxed))
 }
 
 unsafe fn query_network() -> Net {
@@ -102,16 +147,15 @@ unsafe fn query_network() -> Net {
 }
 
 pub fn poll() -> Status {
-    let volume = endpoint().and_then(|ep| unsafe {
-        let lvl = ep.GetMasterVolumeLevelScalar().ok()?;
-        let mute = ep.GetMute().ok()?.as_bool();
-        Some((lvl, mute))
-    });
+    let volume = endpoint(false)
+        .and_then(|ep| read_volume(&ep))
+        .or_else(|| endpoint(true).and_then(|ep| read_volume(&ep)));
     Status { battery: battery(), volume, net: network() }
 }
 
 pub fn change_volume(delta: f32) {
-    if let Some(ep) = endpoint() {
+    let ep = endpoint(false).or_else(|| endpoint(true));
+    if let Some(ep) = ep {
         unsafe {
             if let Ok(v) = ep.GetMasterVolumeLevelScalar() {
                 let _ = ep.SetMasterVolumeLevelScalar((v + delta).clamp(0.0, 1.0), std::ptr::null());

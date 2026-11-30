@@ -59,7 +59,7 @@ pub fn text_width(font: &FontArc, size: f32, text: &str) -> f32 {
     w
 }
 
-/// Truncate `text` with an ellipsis so it fits in `max_w` pixels.
+/// Truncate `text` with an ellipsis so it fits in `max_w` pixels (O(log N) binary search).
 pub fn fit_text(font: &FontArc, size: f32, text: &str, max_w: f32) -> String {
     if max_w <= 0.0 {
         return String::new();
@@ -68,15 +68,33 @@ pub fn fit_text(font: &FontArc, size: f32, text: &str, max_w: f32) -> String {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    let mut n = chars.len();
-    while n > 0 {
-        n -= 1;
-        let s: String = chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
-        if text_width(font, size, &s) <= max_w {
-            return s;
+    let (mut lo, mut hi) = (0usize, chars.len());
+    let mut best = String::new();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let cand = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+        if text_width(font, size, &cand) <= max_w {
+            best = cand;
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    String::new()
+    best
+}
+
+#[inline]
+fn text_gamma(cov: f32) -> f32 {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (i as f32 / 255.0).powf(0.85);
+        }
+        t
+    });
+    let idx = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+    lut[idx.min(255)]
 }
 
 #[inline]
@@ -115,7 +133,7 @@ pub fn draw_text(pm: &mut Pixmap, font: &FontArc, size: f32, x: f32, baseline: f
                 let py = b.min.y as i32 + gy as i32;
                 if px >= 0 && py >= 0 && px < w && py < h {
                     // slight gamma boost makes text look less thin on dark backgrounds
-                    blend_px(data, ((py * w + px) * 4) as usize, color, cov.powf(0.85));
+                    blend_px(data, ((py * w + px) * 4) as usize, color, text_gamma(cov));
                 }
             });
         }
@@ -127,19 +145,18 @@ pub fn draw_text(pm: &mut Pixmap, font: &FontArc, size: f32, x: f32, baseline: f
 pub fn draw_glyph_centered(pm: &mut Pixmap, font: &FontArc, size: f32, ch: char, cx: f32, cy: f32, color: Rgba) {
     let scale = PxScale::from(size);
     let id = font.glyph_id(ch);
-    let probe = id.with_scale_and_position(scale, point(0.0, 0.0));
-    let Some(og) = font.outline_glyph(probe) else { return };
-    let b = og.px_bounds();
-    let ox = (cx - (b.min.x + b.max.x) / 2.0).round();
-    let oy = (cy - (b.min.y + b.max.y) / 2.0).round();
-    let glyph = id.with_scale_and_position(scale, point(ox, oy));
+    let glyph = id.with_scale_and_position(scale, point(0.0, 0.0));
     let Some(og) = font.outline_glyph(glyph) else { return };
     let b = og.px_bounds();
+    let ox = (cx - (b.min.x + b.max.x) / 2.0).round() as i32;
+    let oy = (cy - (b.min.y + b.max.y) / 2.0).round() as i32;
+    let base_x = b.min.x as i32 + ox;
+    let base_y = b.min.y as i32 + oy;
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     og.draw(|gx, gy, cov| {
-        let px = b.min.x as i32 + gx as i32;
-        let py = b.min.y as i32 + gy as i32;
+        let px = base_x + gx as i32;
+        let py = base_y + gy as i32;
         if px >= 0 && py >= 0 && px < w && py < h {
             blend_px(data, ((py * w + px) * 4) as usize, color, cov);
         }
@@ -309,10 +326,11 @@ impl Canvas {
     }
 
     pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) {
+        static DUMP_DIR: OnceLock<Option<String>> = OnceLock::new();
         if let (Some(pm), Some(s)) = (self.pm.as_ref(), self.surface.as_mut()) {
             s.present(hwnd, pm, x, y);
             // Debug aid: WINDOCK_DUMP=<dir> saves every frame as <class>@x,y.png
-            if let Ok(dir) = std::env::var("WINDOCK_DUMP") {
+            if let Some(dir) = DUMP_DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()) {
                 let name = crate::util::class_name(hwnd).replace('.', "_");
                 let _ = pm.save_png(format!("{dir}/{name}@{x},{y}.png"));
             }
@@ -324,24 +342,34 @@ impl Canvas {
 
 /// Paint an opaque pixmap onto a window DC (used in WM_PAINT of normal windows).
 pub fn blit(hdc: HDC, pm: &Pixmap) {
+    thread_local! {
+        static BGRA_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let (w, h) = (pm.width() as i32, pm.height() as i32);
-    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-    for p in pm.data().chunks_exact(4) {
-        bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
-    }
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    unsafe {
-        SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
-    }
+    let len = (w * h * 4) as usize;
+    BGRA_SCRATCH.with(|cell| {
+        let mut bgra = cell.borrow_mut();
+        bgra.resize(len, 0);
+        for (dst, src) in bgra.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        unsafe {
+            SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
+        }
+    });
 }
 
 /// Lift a Windows colorization RGB into a legible dark-mode Fluent accent (similar to
@@ -421,5 +449,23 @@ mod tests {
         let lifted = dark_mode_accent([0, 120, 212]); // classic Windows blue
         assert!(lifted[2] > 212 && lifted[1] > 120);
         assert_eq!(lifted[3], 255);
+    }
+
+    #[test]
+    fn text_gamma_lut_matches_powf_and_stays_in_unit_range() {
+        assert_eq!(text_gamma(0.0), 0.0);
+        assert_eq!(text_gamma(1.0), 1.0);
+        let mid = text_gamma(0.5);
+        assert!((mid - 0.5f32.powf(0.85)).abs() < 0.01);
+    }
+
+    #[test]
+    fn fit_text_binary_search_truncates_cleanly_within_max_width() {
+        let f = &fonts().regular;
+        let long = "Sales&Product Report_Q4.26_Hoài Nam - Microsoft Excel (Very Long Window Title)";
+        let fitted = fit_text(f, 15.0, long, 120.0);
+        assert!(fitted.ends_with('…'));
+        assert!(text_width(f, 15.0, &fitted) <= 120.0);
+        assert_eq!(fit_text(f, 15.0, "Short", 500.0), "Short");
     }
 }
