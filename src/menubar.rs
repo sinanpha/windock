@@ -23,11 +23,13 @@ use crate::util::{self, *};
 
 const T_CLOCK: usize = 1;
 const T_TIP: usize = 2;
+const T_VOL_TIP: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Start,
     App,
+    TrayOverflow,
     Tray(usize),
     Volume,
     Network,
@@ -48,6 +50,8 @@ struct MenuBar {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     tray: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>,
+    overflow_count: usize,
+    fg_hwnd: HWND,
     app_name: String,
     title: String,
     sys: Status,
@@ -109,6 +113,14 @@ fn sync_appbar_of(hwnd: HWND) {
     sync_appbar();
 }
 
+fn clock_timer_ms(time_format: &str) -> u32 {
+    if time_format.contains('s') {
+        1000
+    } else {
+        2000
+    }
+}
+
 fn clock_text(cfg: &Config) -> String {
     unsafe {
         let mut d = [0u16; 80];
@@ -118,8 +130,9 @@ fn clock_text(cfg: &Config) -> String {
         let dfp = if cfg.date_format.is_empty() { PCWSTR::null() } else { PCWSTR(df.as_ptr()) };
         let tfp = if cfg.time_format.is_empty() { PCWSTR::null() } else { PCWSTR(tf.as_ptr()) };
         let dflags = if cfg.date_format.is_empty() { DATE_SHORTDATE } else { ENUM_DATE_FORMATS_FLAGS(0) };
+        let tflags = if cfg.time_format.is_empty() { TIME_NOSECONDS } else { TIME_FORMAT_FLAGS(0) };
         GetDateFormatEx(PCWSTR::null(), dflags, None, dfp, Some(&mut d), PCWSTR::null());
-        GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, tfp, Some(&mut t));
+        GetTimeFormatEx(PCWSTR::null(), tflags, None, tfp, Some(&mut t));
         let (d, t) = (util::from_wide(&d), util::from_wide(&t));
         if d.is_empty() {
             t
@@ -155,15 +168,16 @@ impl MenuBar {
             {
                 return false;
             }
-            let (name, title) = if matches!(cls.as_str(), "Progman" | "WorkerW") {
-                ("Desktop".to_string(), String::new())
+            let (fg_hwnd, name, title) = if matches!(cls.as_str(), "Progman" | "WorkerW") {
+                (HWND::default(), "Desktop".to_string(), String::new())
             } else {
                 let root = GetAncestor(fg, GA_ROOTOWNER);
                 let root = if root.is_invalid() { fg } else { root };
                 let meta = apps::window_meta(root);
-                (apps::app_name(&meta), util::window_text(fg))
+                (root, apps::app_name(&meta), util::window_text(fg))
             };
             let changed = name != self.app_name || title != self.title;
+            self.fg_hwnd = fg_hwnd;
             self.app_name = name;
             self.title = title;
             changed
@@ -275,14 +289,29 @@ impl MenuBar {
         // tray icons, newest on the left
         let slot = (24.0 * s).round();
         let isz = (16.0 * s).min(hf - 6.0 * s).round();
+        let overflow_reserve = if self.overflow_count > 0 { 26.0 * s } else { 0.0 };
         for (i, (_, icon, _)) in self.tray.iter().enumerate().rev() {
-            if rx - slot < left_end + 120.0 * s {
+            if rx - slot < left_end + 120.0 * s + overflow_reserve {
                 break;
             }
             let x0 = rx - slot;
             region(pm, Hit::Tray(i), x0, rx);
             if let Some(img) = icon {
                 gfx::draw_image(pm, img, (x0 + (slot - isz) / 2.0).round(), ((hf - isz) / 2.0).round(), isz, 1.0);
+            }
+            rx = x0;
+        }
+        if self.overflow_count > 0 && rx - 22.0 * s >= left_end + 80.0 * s {
+            let ov_w = (22.0 * s).round();
+            let x0 = rx - ov_w;
+            let open = crate::tray_overflow::is_visible();
+            if open {
+                gfx::fill_rrect(pm, x0, 3.0 * s, ov_w, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 48]);
+            }
+            region(pm, Hit::TrayOverflow, x0, rx);
+            if let Some(icons) = &fonts.icons {
+                let g = if open { '\u{E70E}' } else { '\u{E70D}' };
+                gfx::draw_glyph_centered(pm, icons, (10.5 * s).round(), g, x0 + ov_w / 2.0, hf / 2.0, white);
             }
             rx = x0;
         }
@@ -349,6 +378,123 @@ fn tray_anchor(range: (f32, f32), bar: &MenuBar) -> POINT {
     POINT { x: bar.mon.left + ((range.0 + range.1) / 2.0) as i32, y: bar.mon.top + bar.h }
 }
 
+fn status_tooltip(hit: Hit, sys: &Status, overflow_count: usize) -> Option<String> {
+    match hit {
+        Hit::TrayOverflow => Some(format!("Ngăn thu gọn ({overflow_count} biểu tượng)")),
+        Hit::Volume => {
+            let (lvl, muted) = sys.volume?;
+            let pct = (lvl * 100.0).round() as u32;
+            let line1 = if muted || pct == 0 {
+                format!("Âm lượng: Tắt tiếng ({pct}%)")
+            } else {
+                format!("Âm lượng: {pct}%")
+            };
+            Some(format!("{line1}\nCuộn chuột để chỉnh"))
+        }
+        Hit::Network => Some(match sys.net {
+            Net::Wifi => "Mạng: Wi-Fi".into(),
+            Net::Ethernet => "Mạng: Ethernet".into(),
+            Net::None => "Mạng: Không có kết nối".into(),
+        }),
+        Hit::Battery => {
+            let (pct, ac) = sys.battery?;
+            if ac {
+                Some(format!("Pin: {pct}% — Đang cắm sạc"))
+            } else if let Some(secs) = sys.battery_secs {
+                Some(format!("Pin: {pct}% — Còn khoảng {}", sysinfo::format_duration_vi(secs)))
+            } else {
+                Some(format!("Pin: {pct}%"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn volume_osd_text(sys: &Status) -> Option<String> {
+    let (lvl, muted) = sys.volume?;
+    let pct = (lvl * 100.0).round() as u32;
+    if muted || pct == 0 {
+        Some("Âm lượng: Tắt tiếng".into())
+    } else {
+        Some(format!("Âm lượng: {pct}%"))
+    }
+}
+
+fn app_window_menu() {
+    let Some((hwnd, fg, anchor)) = with(|b| {
+        let range = b.hit_range(Hit::App).unwrap_or((40.0 * b.scale, 140.0 * b.scale));
+        let top = b.mon.top + b.h + (6.0 * b.scale).round() as i32;
+        let x = b.mon.left + range.0.round() as i32;
+        (b.hwnd, b.fg_hwnd, crate::menu::Anchor::BelowLeft { x, top })
+    }) else {
+        return;
+    };
+    let valid = !fg.is_invalid() && unsafe { IsWindow(Some(fg)).as_bool() };
+    let (zoomed, can_max, topmost) = if valid {
+        (
+            unsafe { IsZoomed(fg).as_bool() },
+            crate::window_state::has_maximize_box(fg),
+            util::is_topmost(fg),
+        )
+    } else {
+        (false, false, false)
+    };
+
+    let mut items = Vec::with_capacity(7);
+    if valid {
+        items.push(crate::menu::Entry::item(1, "Thu nhỏ", Some('\u{E921}')));
+        if zoomed {
+            items.push(crate::menu::Entry::item(2, "Thu gọn kích thước", Some('\u{E923}')));
+        } else if can_max {
+            items.push(crate::menu::Entry::item(2, "Phóng to", Some('\u{E922}')));
+        } else {
+            items.push(crate::menu::Entry::disabled_item(2, "Phóng to", Some('\u{E922}')));
+        }
+        items.push(crate::menu::Entry::checked_item(3, "Luôn trên cùng", topmost));
+        items.push(crate::menu::Entry::Separator);
+        items.push(crate::menu::Entry::danger_item(4, "Đóng cửa sổ", Some('\u{E8BB}')));
+        items.push(crate::menu::Entry::Separator);
+    }
+    items.push(crate::menu::Entry::item(5, "Mở cài đặt WinDock", Some('\u{E713}')));
+
+    match crate::menu::show(hwnd, anchor, &items) {
+        1 if valid => util::minimize_window(fg),
+        2 if valid => {
+            if zoomed {
+                util::unmaximize_window(fg);
+            } else {
+                util::maximize_window(fg);
+            }
+            util::focus_window(fg);
+        }
+        3 if valid => util::set_topmost(fg, !topmost),
+        4 if valid => util::close_window(fg),
+        5 => crate::settings::open(),
+        _ => {}
+    }
+}
+
+fn overflow_chevron_menu() {
+    let Some((hwnd, anchor)) = with(|b| {
+        let range = b.hit_range(Hit::TrayOverflow).unwrap_or((b.w as f32 - 200.0 * b.scale, b.w as f32 - 170.0 * b.scale));
+        let top = b.mon.top + b.h + (6.0 * b.scale).round() as i32;
+        let x = b.mon.left + range.0.round() as i32;
+        (b.hwnd, crate::menu::Anchor::BelowLeft { x, top })
+    }) else {
+        return;
+    };
+    let items = vec![
+        crate::menu::Entry::item(1, "Quản lý icon khay hệ thống…", Some('\u{EA8F}')),
+        crate::menu::Entry::Separator,
+        crate::menu::Entry::item(2, "Mở cài đặt WinDock", Some('\u{E713}')),
+    ];
+    match crate::menu::show(hwnd, anchor, &items) {
+        1 => crate::settings::open_menubar_tab(),
+        2 => crate::settings::open(),
+        _ => {}
+    }
+}
+
 fn do_click(hit: Hit, kind: Click) {
     match hit {
         Hit::Tray(i) => {
@@ -366,11 +512,44 @@ fn do_click(hit: Hit, kind: Click) {
             let anchor = POINT { x: p.x, y: anchor.y.max(p.y) };
             tray::click(key, kind, anchor);
         }
+        Hit::TrayOverflow => {
+            tooltip::hide();
+            if matches!(kind, Click::Right) {
+                crate::tray_overflow::hide();
+                overflow_chevron_menu();
+                with_all(|b| b.render());
+                return;
+            }
+            if let Some((anchor, toggle_rect, s)) = with(|b| {
+                let r = b.hit_range(Hit::TrayOverflow)?;
+                let rect = RECT {
+                    left: b.mon.left + r.0.floor() as i32,
+                    top: b.mon.top,
+                    right: b.mon.left + r.1.ceil() as i32,
+                    bottom: b.mon.top + b.h,
+                };
+                Some((tray_anchor(r, b), rect, b.scale))
+            })
+            .flatten()
+            {
+                crate::tray_overflow::toggle(anchor.x, anchor.y + (6.0 * s).round() as i32, toggle_rect, s);
+                with_all(|b| b.render());
+            }
+        }
         _ if matches!(kind, Click::Right) => bar_menu(),
         Hit::Start => util::send_keys(&[VK_LWIN]),
-        Hit::App => util::send_keys(&[VK_MENU, VK_SPACE]),
-        Hit::Volume | Hit::Network | Hit::Battery => util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x41)]), // Win+A
-        Hit::Clock => util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x4E)]),                              // Win+N
+        Hit::App => {
+            tooltip::hide();
+            app_window_menu();
+        }
+        Hit::Volume | Hit::Network | Hit::Battery => {
+            tooltip::hide();
+            util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x41)]); // Win+A (Windows 11 Quick Settings)
+        }
+        Hit::Clock => {
+            tooltip::hide();
+            util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x4E)]); // Win+N
+        }
     }
 }
 
@@ -420,8 +599,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     b.hover = hit;
                     b.render();
                     tooltip::hide();
-                    if matches!(hit, Some(Hit::Tray(_))) {
-                        SetTimer(Some(hwnd), T_TIP, 450, None);
+                    let _ = KillTimer(Some(hwnd), T_TIP);
+                    if matches!(
+                        hit,
+                        Some(Hit::Tray(_) | Hit::TrayOverflow | Hit::Volume | Hit::Network | Hit::Battery)
+                    ) {
+                        SetTimer(Some(hwnd), T_TIP, 420, None);
                     }
                 }
             });
@@ -437,9 +620,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tooltip::hide();
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let (x, _) = lparam_xy(lp);
             with(|b| b.pressed = b.hit_at(x as f32));
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let (x, _) = lparam_xy(lp);
+            let key = with(|b| {
+                let h = b.hit_at(x as f32);
+                let ok = h.is_some() && h == b.pressed;
+                b.pressed = None;
+                if ok {
+                    if let Some(Hit::Tray(i)) = h {
+                        return b.tray.get(i).map(|t| t.0);
+                    }
+                }
+                None
+            })
+            .flatten();
+            if let Some(k) = key {
+                tooltip::hide();
+                tray::toggle_overflow_for_key(k);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -480,10 +683,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let over_volume = with(|b| b.hit_at((p.x - b.mon.left) as f32) == Some(Hit::Volume)).unwrap_or(false);
             if over_volume {
                 sysinfo::change_volume(if delta > 0 { 0.04 } else { -0.04 });
-                with(|b| {
+                let osd = with(|b| {
                     b.poll();
                     b.render();
-                });
+                    let r = b.hit_range(Hit::Volume)?;
+                    let txt = volume_osd_text(&b.sys)?;
+                    Some((txt, tray_anchor(r, b), b.scale))
+                })
+                .flatten();
+                if let Some((txt, anchor, s)) = osd {
+                    let _ = KillTimer(Some(hwnd), T_TIP);
+                    tooltip::show(&txt, anchor.x, anchor.y + (4.0 * s) as i32, s);
+                    SetTimer(Some(hwnd), T_VOL_TIP, 1100, None);
+                }
             }
             LRESULT(0)
         }
@@ -492,43 +704,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_CLOCK => {
                     with(|b| {
                         b.clock_ticks = b.clock_ticks.wrapping_add(1);
+                        let fg_every = if b.cfg.time_format.contains('s') { 6 } else { 3 };
                         let a = b.poll();
-                        let c = b.clock_ticks % 3 == 0 && b.update_foreground();
+                        let c = b.clock_ticks % fg_every == 0 && b.update_foreground();
                         if a || c {
                             b.render();
                         }
-                        if b.clock_ticks % 3 == 0 {
+                        if b.clock_ticks % fg_every == 0 {
                             b.check_fullscreen();
                         }
                     });
                 }
                 T_TIP => {
                     let _ = KillTimer(Some(hwnd), T_TIP);
-                    let tip = with(|b| match b.hover {
-                        Some(Hit::Tray(i)) => {
-                            let r = b.hit_range(Hit::Tray(i))?;
-                            let text = b.tray.get(i)?.2.clone();
-                            (!text.is_empty()).then(|| (text, tray_anchor(r, b), b.scale))
-                        }
-                        _ => None,
+                    let tip = with(|b| {
+                        let hit = b.hover?;
+                        let r = b.hit_range(hit)?;
+                        let text = match hit {
+                            Hit::Tray(i) => b.tray.get(i)?.2.clone(),
+                            _ => status_tooltip(hit, &b.sys, b.overflow_count)?,
+                        };
+                        (!text.is_empty()).then(|| (text, tray_anchor(r, b), b.scale))
                     })
                     .flatten();
                     if let Some((text, anchor, s)) = tip {
                         tooltip::show(&text, anchor.x, anchor.y + (4.0 * s) as i32, s);
                     }
                 }
+                T_VOL_TIP => {
+                    let _ = KillTimer(Some(hwnd), T_VOL_TIP);
+                    tooltip::hide();
+                }
                 _ => {}
             }
             LRESULT(0)
         }
+        WM_APP_REDRAW => {
+            with_all(|b| b.render());
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             let new = tray::visible();
+            let ov_count = tray::overflow().len();
             let mut changed = false;
             with_all(|b| {
-                changed |= new.len() != b.tray.len() || new.iter().zip(&b.tray).any(|(a, c)| a.0 != c.0);
+                changed |= new.len() != b.tray.len()
+                    || ov_count != b.overflow_count
+                    || new.iter().zip(&b.tray).any(|(a, c)| a.0 != c.0);
                 b.tray = new.clone();
+                b.overflow_count = ov_count;
                 b.render();
             });
+            crate::tray_overflow::refresh_if_visible();
             if changed {
                 crate::settings::refresh_lists();
             }
@@ -537,17 +764,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_RELOAD => {
             let cfg = crate::config::load();
             let tray_now = tray::visible();
+            let ov_count = tray::overflow().len();
             let mut changes: Vec<(HWND, bool, bool)> = vec![];
+            let timer_ms = clock_timer_ms(&cfg.time_format);
             with_all(|b| {
                 let old = b.cfg.reserve_space;
                 b.cfg = cfg.clone();
                 b.update_metrics();
                 b.clock = clock_text(&b.cfg);
                 b.tray = tray_now.clone();
+                b.overflow_count = ov_count;
                 b.render();
                 changes.push((b.hwnd, old, b.cfg.reserve_space));
             });
             for (h, old, new) in changes {
+                SetTimer(Some(h), T_CLOCK, timer_ms, None);
                 match (old, new) {
                     (false, true) => {
                         util::appbar_register(h);
@@ -653,6 +884,8 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             hover: None,
             pressed: None,
             tray: tray::visible(),
+            overflow_count: tray::overflow().len(),
+            fg_hwnd: HWND::default(),
             app_name: "Desktop".into(),
             title: String::new(),
             sys: Status::default(),
@@ -674,12 +907,13 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             util::appbar_register(hwnd);
             sync_appbar();
         }
-        SetTimer(Some(hwnd), T_CLOCK, 2000, None);
+        SetTimer(Some(hwnd), T_CLOCK, clock_timer_ms(&cfg.time_format), None);
     }
 }
 
 pub fn destroy() {
     let bars: Vec<(HWND, bool)> = BARS.with(|b| b.borrow().iter().map(|x| (x.hwnd, x.cfg.reserve_space)).collect());
+    crate::tray_overflow::hide();
     tooltip::hide();
     for (hwnd, reserve) in bars {
         if reserve {
@@ -711,5 +945,60 @@ mod tests {
         let dbl = handle_lbutton_dblclk(&mut pressed, Some(Hit::Volume));
         assert_eq!(dbl, None);
         assert_eq!(pressed, Some(Hit::Volume));
+    }
+
+    #[test]
+    fn clock_formats_and_timer_cadence_handle_custom_time_formats() {
+        assert_eq!(clock_timer_ms(""), 2000);
+        assert_eq!(clock_timer_ms("HH:mm"), 2000);
+        assert_eq!(clock_timer_ms("h:mm tt"), 2000);
+        assert_eq!(clock_timer_ms("HH:mm:ss"), 1000);
+
+        for fmt in ["", "HH:mm", "h:mm tt", "HH:mm:ss"] {
+            let mut cfg = Config::default();
+            cfg.date_format = String::new();
+            cfg.time_format = fmt.into();
+            let text = clock_text(&cfg);
+            assert!(!text.is_empty(), "clock_text returned empty for format {fmt:?}");
+            if fmt == "HH:mm:ss" {
+                assert_eq!(text.matches(':').count(), 2, "expected seconds in {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn status_tooltips_format_volume_network_battery_and_overflow() {
+        let sys = Status {
+            battery: Some((80, false)),
+            battery_secs: Some(3 * 3600 + 20 * 60),
+            volume: Some((0.46, false)),
+            net: Net::Wifi,
+        };
+        assert_eq!(
+            status_tooltip(Hit::Volume, &sys, 0).as_deref(),
+            Some("Âm lượng: 46%\nCuộn chuột để chỉnh")
+        );
+        assert_eq!(volume_osd_text(&sys).as_deref(), Some("Âm lượng: 46%"));
+        assert_eq!(status_tooltip(Hit::Network, &sys, 0).as_deref(), Some("Mạng: Wi-Fi"));
+        assert_eq!(
+            status_tooltip(Hit::Battery, &sys, 0).as_deref(),
+            Some("Pin: 80% — Còn khoảng 3g 20p")
+        );
+        assert_eq!(
+            status_tooltip(Hit::TrayOverflow, &sys, 4).as_deref(),
+            Some("Ngăn thu gọn (4 biểu tượng)")
+        );
+
+        let muted_ac = Status {
+            battery: Some((100, true)),
+            battery_secs: None,
+            volume: Some((0.5, true)),
+            net: Net::None,
+        };
+        assert_eq!(volume_osd_text(&muted_ac).as_deref(), Some("Âm lượng: Tắt tiếng"));
+        assert_eq!(
+            status_tooltip(Hit::Battery, &muted_ac, 0).as_deref(),
+            Some("Pin: 100% — Đang cắm sạc")
+        );
     }
 }

@@ -10,7 +10,7 @@ use crate::gfx::{self, Canvas};
 use crate::util;
 
 thread_local! {
-    static TIP: RefCell<Option<(HWND, Canvas, String)>> = const { RefCell::new(None) };
+    static TIP: RefCell<Option<(HWND, Canvas)>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -38,11 +38,18 @@ fn ensure() -> Option<HWND> {
                     None,
                 )
                 .ok()?;
-                *t = Some((h, Canvas::default(), String::new()));
+                *t = Some((h, Canvas::default()));
             }
         }
         t.as_ref().map(|x| x.0)
     })
+}
+
+fn max_tooltip_text_width(mon_w: i32, scale: f32) -> f32 {
+    let pad = 20.0 * scale;
+    let by_scale = 340.0 * scale;
+    let by_mon = (mon_w as f32 * 0.45 - pad).max(120.0 * scale);
+    by_scale.min(by_mon)
 }
 
 /// Show `text` centred horizontally on `x`, with its top edge at `y`.
@@ -50,15 +57,26 @@ pub fn show(text: &str, x: i32, y: i32, scale: f32) {
     let Some(_) = ensure() else { return };
     TIP.with(|t| {
         let Ok(mut t) = t.try_borrow_mut() else { return };
-        let Some((h, canvas, cur)) = t.as_mut() else { return };
+        let Some((h, canvas)) = t.as_mut() else { return };
         let fonts = gfx::fonts();
         let fs = 12.5 * scale;
-        let lines: Vec<&str> = text.lines().take(4).collect();
-        let tw = lines.iter().map(|l| gfx::text_width(&fonts.regular, fs, l)).fold(0.0, f32::max);
+        let (mon, _) = util::monitor_at(POINT { x, y });
+        let max_text_w = max_tooltip_text_width(mon.right - mon.left, scale);
+        let lines: Vec<String> = text
+            .lines()
+            .take(4)
+            .map(|l| gfx::fit_text(&fonts.regular, fs, l, max_text_w))
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let tw = lines
+            .iter()
+            .map(|l| gfx::text_width(&fonts.regular, fs, l))
+            .fold(0.0, f32::max);
         let line_h = fs * 1.35;
         let w = (tw + 20.0 * scale).ceil() as i32;
         let hgt = (lines.len() as f32 * line_h + 12.0 * scale).ceil() as i32;
-        let (mon, _) = util::monitor_at(POINT { x, y });
         let left = (x - w / 2).clamp(mon.left + 4, mon.right - w - 4);
         let pm = canvas.begin(w, hgt);
         if let Some(p) = gfx::rounded_rect(0.5, 0.5, w as f32 - 1.0, hgt as f32 - 1.0, 6.0 * scale) {
@@ -70,7 +88,6 @@ pub fn show(text: &str, x: i32, y: i32, scale: f32) {
             gfx::draw_text(pm, &fonts.regular, fs, 10.0 * scale, base, l, [255, 255, 255, 255]);
         }
         canvas.present(*h, left, y);
-        *cur = text.to_string();
         unsafe {
             let _ = ShowWindow(*h, SW_SHOWNOACTIVATE);
         }
@@ -80,11 +97,23 @@ pub fn show(text: &str, x: i32, y: i32, scale: f32) {
 pub fn hide() {
     TIP.with(|t| {
         if let Ok(t) = t.try_borrow() {
-            if let Some((h, _, _)) = t.as_ref() {
+            if let Some((h, _)) = t.as_ref() {
                 unsafe {
                     let _ = ShowWindow(*h, SW_HIDE);
                 }
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_max_width_clamps_for_narrow_and_wide_monitors() {
+        assert!((max_tooltip_text_width(1920, 1.0) - 340.0).abs() < 0.01);
+        assert!((max_tooltip_text_width(1920, 1.5) - 510.0).abs() < 0.01);
+        assert!(max_tooltip_text_width(640, 1.0) <= 270.0);
+    }
 }

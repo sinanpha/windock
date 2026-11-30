@@ -93,9 +93,27 @@ pub struct TrayKey {
     pub guid: Option<GUID>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayPlacement {
+    Show,
+    Overflow,
+    Hidden,
+}
+
+pub fn classify_exe(exe: &str, hidden: &[String], overflow: &[String]) -> TrayPlacement {
+    if hidden.iter().any(|h| h.eq_ignore_ascii_case(exe)) {
+        TrayPlacement::Hidden
+    } else if overflow.iter().any(|o| o.eq_ignore_ascii_case(exe)) {
+        TrayPlacement::Overflow
+    } else {
+        TrayPlacement::Show
+    }
+}
+
 thread_local! {
     static ICONS: RefCell<Vec<TrayIcon>> = const { RefCell::new(Vec::new()) };
     static HIDDEN_EXES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static OVERFLOW_EXES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 static FAKE_TRAY: AtomicIsize = AtomicIsize::new(0);
@@ -465,8 +483,9 @@ pub fn request_button_state(h: HWND) {
     }
 }
 
-pub fn start(hidden_exes: &[String]) {
+pub fn start(hidden_exes: &[String], overflow_exes: &[String]) {
     HIDDEN_EXES.with(|h| *h.borrow_mut() = hidden_exes.iter().map(|s| s.to_lowercase()).collect());
+    OVERFLOW_EXES.with(|o| *o.borrow_mut() = overflow_exes.iter().map(|s| s.to_lowercase()).collect());
     unsafe {
         util::register_class(w!("Shell_TrayWnd"), Some(tray_proc));
         let Ok(hwnd) = CreateWindowExW(
@@ -526,10 +545,39 @@ pub fn stop() {
     }
 }
 
-/// Change which programs' icons are hidden (exe file names) and repaint the menu bar.
-pub fn set_hidden(hidden_exes: &[String]) {
+/// Change which programs' icons are hidden or placed in the overflow drawer, and repaint the menu bar.
+pub fn set_filters(hidden_exes: &[String], overflow_exes: &[String]) {
     HIDDEN_EXES.with(|h| *h.borrow_mut() = hidden_exes.iter().map(|s| s.to_lowercase()).collect());
+    OVERFLOW_EXES.with(|o| *o.borrow_mut() = overflow_exes.iter().map(|s| s.to_lowercase()).collect());
     util::post(&MENUBAR_HWND, WM_APP_TRAY);
+}
+
+/// Move a tray icon's exe between the main Menu Bar and the overflow drawer (`⌄`), persisting to `config.toml`.
+pub fn toggle_overflow_for_key(key: TrayKey) {
+    let Some(exe) = exe_for_key(key) else { return };
+    if exe.is_empty() {
+        return;
+    }
+    let mut cfg = crate::config::load();
+    cfg.tray_hidden.retain(|h| !h.eq_ignore_ascii_case(&exe));
+    if let Some(i) = cfg.tray_overflow.iter().position(|o| o.eq_ignore_ascii_case(&exe)) {
+        cfg.tray_overflow.remove(i);
+    } else {
+        cfg.tray_overflow.push(exe);
+    }
+    crate::config::save(&cfg);
+    set_filters(&cfg.tray_hidden, &cfg.tray_overflow);
+    crate::settings::refresh_lists();
+}
+
+pub fn exe_for_key(key: TrayKey) -> Option<String> {
+    ICONS.with(|c| {
+        c.try_borrow()
+            .ok()?
+            .iter()
+            .find(|t| TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid } == key)
+            .map(|t| t.exe.clone())
+    })
 }
 
 pub fn is_running() -> bool {
@@ -551,22 +599,36 @@ pub fn programs() -> Vec<(String, String, Option<Rc<Pixmap>>)> {
     })
 }
 
-/// Snapshot of the icons that should be shown: (key, icon, tooltip).
-pub fn visible() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
+fn filtered_icons(want: TrayPlacement) -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
     if !is_running() {
         return vec![];
     }
     let hidden = HIDDEN_EXES.with(|h| h.borrow().clone());
+    let overflow = OVERFLOW_EXES.with(|o| o.borrow().clone());
     ICONS.with(|c| {
         c.try_borrow()
             .map(|v| {
                 v.iter()
-                    .filter(|t| !t.hidden && t.icon.is_some() && !hidden.iter().any(|h| *h == t.exe))
+                    .filter(|t| {
+                        !t.hidden
+                            && t.icon.is_some()
+                            && classify_exe(&t.exe, &hidden, &overflow) == want
+                    })
                     .map(|t| (TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid }, t.icon.clone(), t.tip.clone()))
                     .collect()
             })
             .unwrap_or_default()
     })
+}
+
+/// Snapshot of the icons shown directly on the Menu Bar: (key, icon, tooltip).
+pub fn visible() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
+    filtered_icons(TrayPlacement::Show)
+}
+
+/// Snapshot of the icons placed in the collapsible overflow shelf (`⌄`): (key, icon, tooltip).
+pub fn overflow() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
+    filtered_icons(TrayPlacement::Overflow)
 }
 
 #[derive(Clone, Copy)]
@@ -664,5 +726,15 @@ mod tests {
         assert!(!should_forward_copydata_async(0));
         assert!(!should_forward_copydata_async(3));
         assert!(SYNC_FORWARD_TIMEOUT_MS <= 300);
+    }
+
+    #[test]
+    fn classify_exe_separates_show_overflow_and_hidden_case_insensitively() {
+        let hidden = vec!["OneDrive.exe".to_string()];
+        let overflow = vec!["googledrivefs.exe".to_string(), "onedrive.exe".to_string()];
+        assert_eq!(classify_exe("zalo.exe", &hidden, &overflow), TrayPlacement::Show);
+        assert_eq!(classify_exe("GoogleDriveFS.exe", &hidden, &overflow), TrayPlacement::Overflow);
+        // Hidden takes priority over overflow
+        assert_eq!(classify_exe("onedrive.exe", &hidden, &overflow), TrayPlacement::Hidden);
     }
 }

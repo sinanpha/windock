@@ -12,17 +12,20 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Persisted {
     #[serde(default)]
     maximized: HashMap<String, bool>,
+    #[serde(default)]
+    settings_bounds: Option<[i32; 4]>,
 }
 
 struct Store {
     maximized: HashMap<String, bool>,
+    settings_bounds: Option<[i32; 4]>,
     /// Suppress recording for an entry briefly after launching so a window that starts
     /// non-maximized doesn't overwrite `true` before we restore it.
     launch_grace: HashMap<String, Instant>,
@@ -34,6 +37,7 @@ impl Store {
     fn in_memory() -> Self {
         Self {
             maximized: HashMap::new(),
+            settings_bounds: None,
             launch_grace: HashMap::new(),
             path: None,
         }
@@ -47,6 +51,7 @@ impl Store {
             .unwrap_or_default();
         Self {
             maximized: persisted.maximized,
+            settings_bounds: persisted.settings_bounds,
             launch_grace: HashMap::new(),
             path: Some(path),
         }
@@ -81,6 +86,7 @@ impl Store {
         let Some(path) = &self.path else { return };
         let data = Persisted {
             maximized: self.maximized.clone(),
+            settings_bounds: self.settings_bounds,
         };
         if let Ok(text) = toml::to_string_pretty(&data) {
             if let Some(dir) = path.parent() {
@@ -89,6 +95,56 @@ impl Store {
             let _ = std::fs::write(path, text);
         }
     }
+}
+
+pub fn settings_bounds() -> Option<[i32; 4]> {
+    store().lock().ok().and_then(|s| s.settings_bounds)
+}
+
+pub fn save_settings_bounds(bounds: [i32; 4]) {
+    if let Ok(mut s) = store().lock() {
+        if s.settings_bounds != Some(bounds) {
+            s.settings_bounds = Some(bounds);
+            s.save();
+        }
+    }
+}
+
+/// Restore saved Settings `[x, y, w, h]` if its center lies inside any connected monitor,
+/// clamping size cleanly and falling back to centered defaults on `work` if off-screen.
+pub fn clamp_window_bounds(
+    saved: Option<[i32; 4]>,
+    monitors: &[RECT],
+    work: RECT,
+    default_w: i32,
+    default_h: i32,
+    min_w: i32,
+    min_h: i32,
+) -> (i32, i32, i32, i32) {
+    let fallback = (
+        work.left + (work.right - work.left - default_w) / 2,
+        work.top + (work.bottom - work.top - default_h) / 2,
+        default_w,
+        default_h,
+    );
+    let Some([sx, sy, sw, sh]) = saved else {
+        return fallback;
+    };
+    if sw < min_w || sh < min_h {
+        return fallback;
+    }
+    let cx = sx + sw / 2;
+    let cy = sy + sh / 2;
+    let Some(&mon) = monitors.iter().find(|m| cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom) else {
+        return fallback;
+    };
+    let mw = (mon.right - mon.left).max(min_w);
+    let mh = (mon.bottom - mon.top).max(min_h);
+    let w = sw.clamp(min_w, mw);
+    let h = sh.clamp(min_h, mh);
+    let x = sx.clamp(mon.left, (mon.right - w).max(mon.left));
+    let y = sy.clamp(mon.top, (mon.bottom - h).max(mon.top));
+    (x, y, w, h)
 }
 
 static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
@@ -182,5 +238,21 @@ mod tests {
         s.end_launch("pin:xiom");
         assert!(s.observe("pin:xiom", false, t0 + Duration::from_secs(2)));
         assert!(!s.was_maximized("pin:xiom"));
+    }
+
+    #[test]
+    fn clamp_window_bounds_restores_valid_bounds_and_falls_back_when_offscreen() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 0, top: 28, right: 1920, bottom: 1020 };
+        let ok = clamp_window_bounds(Some([120, 80, 1000, 720]), &[mon], work, 960, 680, 640, 480);
+        assert_eq!(ok, (120, 80, 1000, 720));
+
+        // Unplugged secondary monitor -> falls back centered on primary work area
+        let offscreen = clamp_window_bounds(Some([2500, 100, 960, 680]), &[mon], work, 960, 680, 640, 480);
+        assert_eq!(offscreen, (480, 184, 960, 680));
+
+        // Too-small corrupt bounds -> falls back to default
+        let tiny = clamp_window_bounds(Some([100, 100, 120, 90]), &[mon], work, 960, 680, 640, 480);
+        assert_eq!(tiny, (480, 184, 960, 680));
     }
 }

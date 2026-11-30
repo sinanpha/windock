@@ -1,13 +1,17 @@
 //! Battery, volume and network status for the menu bar.
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{HANDLE, NO_ERROR};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::*;
 
@@ -41,9 +45,24 @@ impl Net {
 pub struct Status {
     /// (percent, on AC power)
     pub battery: Option<(u8, bool)>,
+    /// Estimated remaining battery seconds when running on battery power (`None` if AC or unknown).
+    pub battery_secs: Option<u32>,
     /// (level 0..1, muted)
     pub volume: Option<(f32, bool)>,
     pub net: Net,
+}
+
+pub fn format_duration_vi(secs: u32) -> String {
+    let mins = secs / 60;
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 && m > 0 {
+        format!("{h}g {m}p")
+    } else if h > 0 {
+        format!("{h} giờ")
+    } else {
+        format!("{} phút", m.max(1))
+    }
 }
 
 /// Keep the CoreAudio endpoint cached for 5 minutes (or until a COM call fails) instead of
@@ -58,6 +77,8 @@ thread_local! {
 
 static NET_CACHED: AtomicU8 = AtomicU8::new(0);
 static NET_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static NET_DIRTY: AtomicBool = AtomicBool::new(true);
+static NET_WATCHER_OK: OnceLock<bool> = OnceLock::new();
 
 fn endpoint(force_refresh: bool) -> Option<IAudioEndpointVolume> {
     VOL.with(|v| {
@@ -84,32 +105,68 @@ fn read_volume(ep: &IAudioEndpointVolume) -> Option<(f32, bool)> {
     }
 }
 
-fn battery() -> Option<(u8, bool)> {
+fn battery() -> (Option<(u8, bool)>, Option<u32>) {
     let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut s).ok()? };
-    if s.BatteryFlag & 128 != 0 || s.BatteryLifePercent == 255 {
-        return None;
+    if unsafe { GetSystemPowerStatus(&mut s).is_err() } {
+        return (None, None);
     }
-    Some((s.BatteryLifePercent.min(100), s.ACLineStatus == 1))
+    if s.BatteryFlag & 128 != 0 || s.BatteryLifePercent == 255 {
+        return (None, None);
+    }
+    let ac = s.ACLineStatus == 1;
+    let secs = (!ac && s.BatteryLifeTime != u32::MAX && s.BatteryLifeTime > 0).then_some(s.BatteryLifeTime);
+    (Some((s.BatteryLifePercent.min(100), ac)), secs)
 }
 
-/// Non-blocking network check: reads cached state immediately and refreshes `GetAdaptersAddresses`
-/// off the UI thread every 15s so the UI thread never stutters on network stack queries.
+unsafe extern "system" fn on_ip_interface_change(
+    _ctx: *const c_void,
+    _row: *const MIB_IPINTERFACE_ROW,
+    _notif: MIB_NOTIFICATION_TYPE,
+) {
+    // Only mark dirty inside the IP Helper callback (never call IP Helper APIs synchronously
+    // here to avoid re-entrancy deadlocks). Coalesced by the UI poll loop.
+    NET_DIRTY.store(true, Ordering::Release);
+}
+
+fn ensure_net_watcher() -> bool {
+    *NET_WATCHER_OK.get_or_init(|| unsafe {
+        let mut handle = HANDLE::default();
+        NotifyIpInterfaceChange(
+            AF_UNSPEC,
+            Some(on_ip_interface_change),
+            None,
+            false,
+            &mut handle,
+        ) == NO_ERROR
+    })
+}
+
+/// Non-blocking event-driven network check: uses `NotifyIpInterfaceChange` so idle polling spawns
+/// zero threads, coalescing interface change bursts into a single off-UI `GetAdaptersAddresses`
+/// refresh. Falls back to periodic 15s polling only if OS notification registration fails.
 fn network() -> Net {
-    let need_refresh = NET_LAST_TRIGGER.with(|c| {
-        let mut t = c.borrow_mut();
-        let due = t.map(|prev| prev.elapsed() >= Duration::from_secs(NET_REFRESH_SECS)).unwrap_or(true);
-        if due {
-            *t = Some(Instant::now());
-        }
-        due
-    });
+    let watcher_active = ensure_net_watcher();
+    let need_refresh = if watcher_active {
+        NET_DIRTY.swap(false, Ordering::AcqRel)
+    } else {
+        NET_LAST_TRIGGER.with(|c| {
+            let mut t = c.borrow_mut();
+            let due = t.map(|prev| prev.elapsed() >= Duration::from_secs(NET_REFRESH_SECS)).unwrap_or(true);
+            if due {
+                *t = Some(Instant::now());
+            }
+            due
+        })
+    };
     if need_refresh && !NET_IN_FLIGHT.swap(true, Ordering::AcqRel) {
         std::thread::spawn(|| {
             let n = unsafe { query_network() };
             NET_CACHED.store(n.to_u8(), Ordering::Relaxed);
             NET_IN_FLIGHT.store(false, Ordering::Release);
         });
+    } else if need_refresh && watcher_active {
+        // A refresh was already in flight while another interface change arrived; re-run once done.
+        NET_DIRTY.store(true, Ordering::Release);
     }
     Net::from_u8(NET_CACHED.load(Ordering::Relaxed))
 }
@@ -150,7 +207,8 @@ pub fn poll() -> Status {
     let volume = endpoint(false)
         .and_then(|ep| read_volume(&ep))
         .or_else(|| endpoint(true).and_then(|ep| read_volume(&ep)));
-    Status { battery: battery(), volume, net: network() }
+    let (battery, battery_secs) = battery();
+    Status { battery, battery_secs, volume, net: network() }
 }
 
 pub fn change_volume(delta: f32) {

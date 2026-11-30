@@ -38,9 +38,36 @@ const TAB_LOSS_WINDOW: Duration = Duration::from_millis(1600);
 static WORKER_TID: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MERGE_ON_START: AtomicBool = AtomicBool::new(false);
+static SHELL_PID: AtomicU32 = AtomicU32::new(0);
+static CABINET_PID: AtomicU32 = AtomicU32::new(0);
 static SUPPRESSOR: OnceLock<Mutex<RecentSuppressor>> = OnceLock::new();
 static DETACHED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static TRACKER: OnceLock<Mutex<TabTracker>> = OnceLock::new();
+
+fn is_tracked_explorer_pid(pid: u32, shell_pid: u32, cabinet_pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if shell_pid == 0 && cabinet_pid == 0 {
+        return true;
+    }
+    pid == shell_pid || pid == cabinet_pid
+}
+
+fn refresh_shell_pid() -> u32 {
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.is_invalid() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        if pid != 0 {
+            SHELL_PID.store(pid, Ordering::Relaxed);
+        }
+        pid
+    }
+}
 
 fn suppressor() -> &'static Mutex<RecentSuppressor> {
     SUPPRESSOR.get_or_init(|| Mutex::new(RecentSuppressor::default()))
@@ -281,7 +308,8 @@ fn worker_main() {
             return;
         }
 
-        // Seed initial snapshot of existing File Explorer windows and their tabs.
+        // Seed initial shell PID and snapshot of existing File Explorer windows and their tabs.
+        refresh_shell_pid();
         if let Ok(mut tr) = tracker().lock() {
             tr.reset(&snapshot_cabinet_tabs());
             let fg = GetForegroundWindow();
@@ -405,16 +433,32 @@ unsafe extern "system" fn win_event_cb(
         let _ = PostThreadMessageW(tid, WM_FG_CHANGED, WPARAM(hwnd.0 as usize), LPARAM(0));
         return;
     }
-    let cls = util::class_name(hwnd);
+    if event == EVENT_OBJECT_NAMECHANGE {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let shell_pid = SHELL_PID.load(Ordering::Relaxed);
+        let cab_pid = CABINET_PID.load(Ordering::Relaxed);
+        if !is_tracked_explorer_pid(pid, shell_pid, cab_pid) {
+            return;
+        }
+        if util::class_name(hwnd) == "CabinetWClass" {
+            // Explorer updates the top-level window title whenever tabs are added/removed/torn out.
+            let _ = PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
     if event == EVENT_OBJECT_SHOW {
+        let cls = util::class_name(hwnd);
         if cls == "CabinetWClass" {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 {
+                CABINET_PID.store(pid, Ordering::Relaxed);
+            }
             let _ = PostThreadMessageW(tid, WM_MERGE_WINDOW, WPARAM(hwnd.0 as usize), LPARAM(0));
         } else if cls == "ShellTabWindowClass" {
             let _ = PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0));
         }
-    } else if event == EVENT_OBJECT_NAMECHANGE && cls == "CabinetWClass" {
-        // Explorer updates the top-level window title whenever tabs are added/removed/torn out.
-        let _ = PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -1022,5 +1066,17 @@ mod tests {
         tr.on_foreground(None, &HashMap::from([(100, vec![1])]), t0 + Duration::from_millis(200));
         let desktop_open = HashMap::from([(100, vec![1]), (300, vec![88])]);
         assert_eq!(tr.detect_tear_out_source(&desktop_open, 300, t0 + Duration::from_millis(300)), None);
+    }
+
+    #[test]
+    fn explorer_pid_filter_skips_unrelated_processes() {
+        assert!(!is_tracked_explorer_pid(0, 1234, 0));
+        // Before any shell/cabinet PID is discovered, allow fallback inspection
+        assert!(is_tracked_explorer_pid(9999, 0, 0));
+        // Once shell PID is known, only shell or cabinet PIDs pass
+        assert!(is_tracked_explorer_pid(1234, 1234, 0));
+        assert!(!is_tracked_explorer_pid(5678, 1234, 0));
+        // Separate folder process setting: cabinet PID also passes
+        assert!(is_tracked_explorer_pid(5678, 1234, 5678));
     }
 }

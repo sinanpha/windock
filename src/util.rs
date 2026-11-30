@@ -207,8 +207,43 @@ pub fn minimize_window(h: HWND) {
     }
 }
 
+pub fn maximize_window(h: HWND) {
+    unsafe {
+        let _ = ShowWindow(h, SW_MAXIMIZE);
+        if !IsZoomed(h).as_bool() {
+            syscommand(h, SC_MAXIMIZE);
+        }
+    }
+}
+
+pub fn unmaximize_window(h: HWND) {
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+        if IsZoomed(h).as_bool() {
+            syscommand(h, SC_RESTORE);
+        }
+    }
+}
+
+pub fn is_topmost(h: HWND) -> bool {
+    unsafe { (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 }
+}
+
+pub fn set_topmost(h: HWND, topmost: bool) {
+    unsafe {
+        let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
 pub fn close_window(h: HWND) {
     unsafe {
+        // Windows 11 multi-tab File Explorer only closes one tab on WM_CLOSE;
+        // SC_CLOSE closes the entire CabinetWClass window cleanly.
+        if class_name(h) == "CabinetWClass" {
+            syscommand(h, SC_CLOSE);
+            return;
+        }
         if PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
             syscommand(h, SC_CLOSE);
         }

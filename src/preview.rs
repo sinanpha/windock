@@ -98,6 +98,8 @@ struct Preview {
     k: f32,
     away_since: Option<Instant>,
     tracking: bool,
+    menu_open: bool,
+    poll_ticks: u32,
 }
 
 thread_local! {
@@ -160,6 +162,8 @@ fn ensure() {
                 k: 1.0,
                 away_since: None,
                 tracking: false,
+                menu_open: false,
+                poll_ticks: 0,
             })
         });
     }
@@ -410,9 +414,9 @@ impl Preview {
         (None, false)
     }
 
-    /// Periodic check: drop closed windows, hide once the mouse is away from icon and popup.
+    /// Periodic check: drop closed windows, refresh live titles, and hide once away.
     fn poll(&mut self) {
-        if !self.visible {
+        if !self.visible || self.menu_open {
             return;
         }
         let before = self.cards.len();
@@ -424,6 +428,21 @@ impl Preview {
                     return;
                 }
                 self.show(t);
+            }
+        }
+        // Refresh card titles periodically (~250ms) so live title updates (tabs, media, downloads) show up.
+        self.poll_ticks = self.poll_ticks.wrapping_add(1);
+        if self.poll_ticks % 5 == 0 {
+            let mut title_changed = false;
+            for c in &mut self.cards {
+                let latest = util::window_text(c.hwnd);
+                if !latest.is_empty() && latest != c.title {
+                    c.title = latest;
+                    title_changed = true;
+                }
+            }
+            if title_changed {
+                self.render();
             }
         }
         let p = util::cursor_pos();
@@ -504,6 +523,74 @@ unsafe fn DwmQuerySizeOrDefault(id: isize) -> SIZE {
     DwmQueryThumbnailSourceSize(id).unwrap_or_default()
 }
 
+fn show_card_menu(owner: HWND, target: HWND, scale: f32) {
+    let iconic = unsafe { IsIconic(target).as_bool() };
+    let zoomed = unsafe { IsZoomed(target).as_bool() };
+    let can_max = crate::window_state::has_maximize_box(target);
+
+    let mut items = Vec::with_capacity(5);
+    items.push(crate::menu::Entry::item(
+        1,
+        if iconic { "Khôi phục" } else { "Chuyển tới cửa sổ" },
+        Some('\u{E8A7}'),
+    ));
+    if zoomed {
+        items.push(crate::menu::Entry::item(2, "Thu gọn kích thước", Some('\u{E923}')));
+    } else if can_max {
+        items.push(crate::menu::Entry::item(2, "Phóng to", Some('\u{E922}')));
+    } else {
+        items.push(crate::menu::Entry::disabled_item(2, "Phóng to", Some('\u{E922}')));
+    }
+    if iconic {
+        items.push(crate::menu::Entry::disabled_item(3, "Thu nhỏ", Some('\u{E921}')));
+    } else {
+        items.push(crate::menu::Entry::item(3, "Thu nhỏ", Some('\u{E921}')));
+    }
+    items.push(crate::menu::Entry::Separator);
+    items.push(crate::menu::Entry::danger_item(4, "Đóng cửa sổ", Some('\u{E8BB}')));
+
+    let p = util::cursor_pos();
+    let anchor = crate::menu::Anchor::AboveCursor {
+        x: p.x,
+        y: p.y - (4.0 * scale).round() as i32,
+    };
+    let chosen = crate::menu::show(owner, anchor, &items);
+
+    with(|pv| {
+        pv.menu_open = false;
+        pv.away_since = None;
+        pv.was_btn_down = any_mouse_down();
+        pv.last_fg = unsafe { GetForegroundWindow() };
+    });
+
+    match chosen {
+        1 => {
+            hide();
+            util::focus_window(target);
+        }
+        2 => {
+            hide();
+            if zoomed {
+                util::unmaximize_window(target);
+            } else {
+                util::maximize_window(target);
+            }
+            util::focus_window(target);
+        }
+        3 => {
+            hide();
+            util::minimize_window(target);
+        }
+        4 => {
+            if let Some(key) = with(|pv| pv.target.as_ref().map(|t| t.key.clone())).flatten() {
+                crate::window_state::observe_entry(&key, &[target]);
+            }
+            util::close_window(target);
+        }
+        _ => {}
+    }
+}
+
 // ---------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -566,6 +653,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             .flatten();
             match act {
                 Some((h, true)) => {
+                    if let Some(key) = with(|pv| pv.target.as_ref().map(|t| t.key.clone())).flatten() {
+                        crate::window_state::observe_entry(&key, &[h]);
+                    }
                     util::close_window(h);
                     // the poll timer drops the card once the window is really gone
                 }
@@ -574,6 +664,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     util::focus_window(h);
                 }
                 None => {}
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = util::lparam_xy(lp);
+            let card = with(|p| {
+                let (hit, _) = p.hit(x as f32, y as f32);
+                let i = hit?;
+                p.menu_open = true;
+                Some((p.cards[i].hwnd, p.target.as_ref().map(|t| t.scale).unwrap_or(1.0)))
+            })
+            .flatten();
+            if let Some((target_hwnd, scale)) = card {
+                show_card_menu(hwnd, target_hwnd, scale);
             }
             LRESULT(0)
         }

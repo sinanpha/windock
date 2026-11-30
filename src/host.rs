@@ -116,7 +116,7 @@ fn start_bars() {
     menubar::create(&cfg);
     dock::create(&cfg);
     if cfg.tray_host {
-        tray::start(&cfg.tray_hidden);
+        tray::start(&cfg.tray_hidden, &cfg.tray_overflow);
     }
     explorer_tabs::set_enabled(cfg.explorer_single_window, cfg.explorer_single_window);
     elevation::warm_up_launcher();
@@ -127,6 +127,7 @@ fn stop_bars() {
     ACTIVE.store(false, Ordering::SeqCst);
     explorer_tabs::stop();
     preview::hide();
+    crate::tray_overflow::hide();
     tooltip::hide();
     tray::stop();
     menubar::destroy();

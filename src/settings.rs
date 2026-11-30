@@ -107,6 +107,7 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Field {
     IconSize,
+    IconScale,
     IconGap,
     Magnification,
     DockOpacity,
@@ -131,6 +132,7 @@ impl Field {
     fn glyph(self) -> char {
         match self {
             Field::IconSize => '\u{E740}',
+            Field::IconScale => '\u{E73F}',
             Field::IconGap => '\u{E8A9}',
             Field::Magnification | Field::Magnify => '\u{E8A3}',
             Field::DockOpacity | Field::MenubarOpacity => '\u{E790}',
@@ -182,7 +184,7 @@ enum Act {
     Slider(Field),
     Choice(Field),
     RunElevated,
-    TrayToggle(String),
+    SetTrayState(String, crate::tray::TrayPlacement),
     PinMove(usize, i32),
     PinOpenLocation(usize),
     PinRemove(usize),
@@ -319,8 +321,20 @@ pub fn refresh_lists() {
 
 /// Open the WinDock app window (or bring it to the front).
 pub fn open() {
+    open_at(None);
+}
+
+/// Open the WinDock app window directly on the Menu bar tab (e.g. from the tray overflow chevron).
+pub fn open_menubar_tab() {
+    open_at(Some(Tab::MenuBar));
+}
+
+fn open_at(initial_tab: Option<Tab>) {
     if let Some(h) = with(|s| s.hwnd) {
         refresh_lists();
+        if let Some(tab) = initial_tab {
+            with(|s| s.select_tab(tab));
+        }
         util::focus_window(h);
         return;
     }
@@ -346,9 +360,19 @@ pub fn open() {
         let style = WS_OVERLAPPEDWINDOW;
         let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), (96.0 * scale) as u32);
-        let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-        let x = work.left + (work.right - work.left - ww) / 2;
-        let y = work.top + (work.bottom - work.top - wh) / 2;
+        let (def_w, def_h) = (r.right - r.left, r.bottom - r.top);
+        let mon_rects: Vec<RECT> = util::monitors().into_iter().map(|m| m.rect).collect();
+        let min_w = (720.0 * scale).round() as i32;
+        let min_h = (500.0 * scale).round() as i32;
+        let (x, y, ww, wh) = crate::window_state::clamp_window_bounds(
+            crate::window_state::settings_bounds(),
+            &mon_rects,
+            work,
+            def_w,
+            def_h,
+            min_w,
+            min_h,
+        );
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("WinDock.Settings"),
@@ -383,7 +407,7 @@ pub fn open() {
         let mut s = Settings {
             hwnd,
             cfg: config::load(),
-            tab: Tab::Overview,
+            tab: initial_tab.unwrap_or(Tab::Overview),
             autostart: elevation::autostart(),
             start_menu_shortcut: app_icon::start_menu_shortcut_exists(),
             accent: gfx::windows_accent(),
@@ -443,7 +467,8 @@ fn sample(fmt: &str, time: bool) -> String {
     let p = if fmt.is_empty() { PCWSTR::null() } else { PCWSTR(f.as_ptr()) };
     unsafe {
         if time {
-            GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, p, Some(&mut buf));
+            let flags = if fmt.is_empty() { TIME_NOSECONDS } else { TIME_FORMAT_FLAGS(0) };
+            GetTimeFormatEx(PCWSTR::null(), flags, None, p, Some(&mut buf));
         } else {
             let flags = if fmt.is_empty() { DATE_SHORTDATE } else { ENUM_DATE_FORMATS_FLAGS(0) };
             GetDateFormatEx(PCWSTR::null(), flags, None, p, Some(&mut buf), PCWSTR::null());
@@ -509,6 +534,7 @@ impl Settings {
         let c = &self.cfg;
         match f {
             Field::IconSize => c.icon_size,
+            Field::IconScale => c.icon_scale.clamp(0.65, 1.0),
             Field::IconGap => c.icon_gap,
             Field::Magnification => c.magnification,
             Field::DockOpacity => c.dock_opacity as f32,
@@ -521,6 +547,7 @@ impl Settings {
     fn range(f: Field) -> (f32, f32, f32) {
         match f {
             Field::IconSize => (24.0, 96.0, 2.0),
+            Field::IconScale => (0.65, 1.0, 0.02),
             Field::IconGap => (0.0, 32.0, 1.0),
             Field::Magnification => (1.1, 2.5, 0.05),
             Field::DockOpacity | Field::MenubarOpacity => (0.0, 255.0, 1.0),
@@ -533,6 +560,7 @@ impl Settings {
         let v = self.value(f);
         match f {
             Field::IconSize | Field::MenubarHeight | Field::IconGap => format!("{} px", v.round()),
+            Field::IconScale => format!("{:.0}%", v * 100.0),
             Field::Magnification if v <= 1.001 => "Tắt".into(),
             Field::Magnification => format!("{:.0}%", v * 100.0),
             Field::DockOpacity | Field::MenubarOpacity => format!("{:.0}%", v / 255.0 * 100.0),
@@ -546,6 +574,7 @@ impl Settings {
         let c = &mut self.cfg;
         match f {
             Field::IconSize => c.icon_size = v,
+            Field::IconScale => c.icon_scale = (v * 100.0).round() / 100.0,
             Field::IconGap => c.icon_gap = v,
             Field::Magnification => c.magnification = (v * 100.0).round() / 100.0,
             Field::DockOpacity => c.dock_opacity = v as u8,
@@ -646,7 +675,14 @@ impl Settings {
                     Kind::Slider(Field::IconSize),
                     Some(Field::IconSize.glyph()),
                     "Cỡ icon",
-                    "Kích thước mặc định của mỗi biểu tượng trên Dock",
+                    "Kích thước ô mặc định của mỗi biểu tượng trên Dock",
+                    64.0,
+                );
+                lay.card(
+                    Kind::Slider(Field::IconScale),
+                    Some(Field::IconScale.glyph()),
+                    "Độ gọn icon trong ô",
+                    "Thu nhỏ hoặc phóng rộng biểu tượng bên trong ô mà vẫn giữ nguyên cỡ thanh Dock",
                     64.0,
                 );
                 lay.card(
@@ -748,7 +784,7 @@ impl Settings {
                     Kind::Toggle(Field::TrayHost),
                     Some(Field::TrayHost.glyph()),
                     "Hiện icon khay hệ thống",
-                    "Đưa các icon khay (Zalo, Unikey, Drive…) lên Menu bar",
+                    "Chọn hiện trên thanh, đưa vào ngăn thu gọn (⌄) hoặc ẩn hẳn · Chuột giữa lên icon để chuyển nhanh",
                     64.0,
                 );
                 if !active {
@@ -1465,19 +1501,50 @@ impl Settings {
                     hots.push(Hot { rect: (bx, by - off, bw, bh), act: Act::Choice(f) });
                 }
                 Kind::Tray(i) => {
+                    use crate::tray::{classify_exe, TrayPlacement};
                     let (exe, _, icon) = &self.tray[*i];
                     let isz = (20.0 * s).round();
                     if let Some(img) = icon {
                         gfx::draw_image(pm, img, cx + 18.0 * s, mid - isz / 2.0, isz, 1.0);
                     }
+                    let seg_w = (204.0 * s).min(cw * 0.44);
+                    let seg_h = 30.0 * s;
+                    let sx = right - seg_w;
+                    let sy = mid - seg_h / 2.0;
                     let tx = cx + 18.0 * s + isz + 14.0 * s;
-                    draw_label(pm, tx, right - tx - 94.0 * s);
-                    let on = !self.cfg.tray_hidden.iter().any(|h| h.eq_ignore_ascii_case(exe));
-                    draw_win11_switch(pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, accent);
-                    let lbl = if on { "Bật" } else { "Tắt" };
-                    let lw = gfx::text_width(&fonts.regular, fs_sub, lbl);
-                    gfx::draw_text(pm, &fonts.regular, fs_sub, right - 50.0 * s - lw, mid + fs_sub * 0.35, lbl, TEXT_SEC);
-                    hots.push(Hot { rect: (cx, row.y, cw, rh), act: Act::TrayToggle(exe.clone()) });
+                    draw_label(pm, tx, sx - tx - 14.0 * s);
+
+                    gfx::fill_rrect(pm, sx, sy, seg_w, seg_h, 5.0 * s, BASE_BG);
+                    if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, seg_w - 1.0, seg_h - 1.0, 5.0 * s) {
+                        gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
+                    }
+                    let cur = classify_exe(exe, &self.cfg.tray_hidden, &self.cfg.tray_overflow);
+                    let opts = [
+                        (TrayPlacement::Show, "Hiện"),
+                        (TrayPlacement::Overflow, "Thu gọn"),
+                        (TrayPlacement::Hidden, "Ẩn"),
+                    ];
+                    let bw = seg_w / 3.0;
+                    for (k, (state, label)) in opts.into_iter().enumerate() {
+                        let bx = sx + k as f32 * bw;
+                        let hi_idx = hots.len();
+                        let hovered = hovered_content == Some(hi_idx);
+                        let selected = cur == state;
+                        if selected {
+                            gfx::fill_rrect(pm, bx + 2.0 * s, sy + 2.0 * s, bw - 4.0 * s, seg_h - 4.0 * s, 4.0 * s, CONTROL_HOVER);
+                            gfx::fill_rrect(pm, bx + bw * 0.28, sy + seg_h - 4.0 * s, bw * 0.44, 2.0 * s, 1.0 * s, accent);
+                        } else if hovered {
+                            gfx::fill_rrect(pm, bx + 2.0 * s, sy + 2.0 * s, bw - 4.0 * s, seg_h - 4.0 * s, 4.0 * s, [255, 255, 255, 10]);
+                        }
+                        let col = if selected { TEXT } else { TEXT_SEC };
+                        let font = if selected { &fonts.bold } else { &fonts.regular };
+                        let lw = gfx::text_width(font, fs_sub, label);
+                        gfx::draw_text(pm, font, fs_sub, bx + (bw - lw) / 2.0, mid + fs_sub * 0.35, label, col);
+                        hots.push(Hot {
+                            rect: (bx, sy - off, bw, seg_h),
+                            act: Act::SetTrayState(exe.clone(), state),
+                        });
+                    }
                 }
                 Kind::Pin(i) => {
                     let i = *i;
@@ -1574,13 +1641,13 @@ impl Settings {
         }
         if old.tray_host != self.cfg.tray_host {
             if self.cfg.tray_host {
-                crate::tray::start(&self.cfg.tray_hidden);
+                crate::tray::start(&self.cfg.tray_hidden, &self.cfg.tray_overflow);
             } else {
                 crate::tray::stop();
             }
         }
-        if old.tray_hidden != self.cfg.tray_hidden {
-            crate::tray::set_hidden(&self.cfg.tray_hidden);
+        if old.tray_hidden != self.cfg.tray_hidden || old.tray_overflow != self.cfg.tray_overflow {
+            crate::tray::set_filters(&self.cfg.tray_hidden, &self.cfg.tray_overflow);
         }
         if old.hide_taskbar != self.cfg.hide_taskbar {
             if self.cfg.hide_taskbar && !host::keep_taskbar() {
@@ -1790,13 +1857,15 @@ fn run(act: Act, hwnd: HWND, x: f32) {
                 crate::quit();
             }
         }
-        Act::TrayToggle(exe) => {
+        Act::SetTrayState(exe, state) => {
+            use crate::tray::TrayPlacement;
             with(|s| {
-                let hidden = &mut s.cfg.tray_hidden;
-                if let Some(i) = hidden.iter().position(|h| h.eq_ignore_ascii_case(&exe)) {
-                    hidden.remove(i);
-                } else {
-                    hidden.push(exe.clone());
+                s.cfg.tray_hidden.retain(|h| !h.eq_ignore_ascii_case(&exe));
+                s.cfg.tray_overflow.retain(|o| !o.eq_ignore_ascii_case(&exe));
+                match state {
+                    TrayPlacement::Show => {}
+                    TrayPlacement::Overflow => s.cfg.tray_overflow.push(exe.clone()),
+                    TrayPlacement::Hidden => s.cfg.tray_hidden.push(exe.clone()),
                 }
                 s.apply();
                 s.render();
@@ -2104,11 +2173,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_EXITSIZEMOVE => {
+            save_window_bounds(hwnd);
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            save_window_bounds(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
+            save_window_bounds(hwnd);
             let _ = KillTimer(Some(hwnd), T_APPLY);
             S.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
@@ -2130,6 +2205,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn save_window_bounds(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
+            crate::window_state::save_settings_bounds([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+        }
     }
 }
 

@@ -13,6 +13,8 @@ pub struct Config {
     pub tray_host: bool,
     /// Kích thước icon dock (px logic, chưa nhân DPI).
     pub icon_size: f32,
+    /// Tỉ lệ vẽ icon bên trong mỗi ô dock (0.65 - 1.00, giữ nguyên kích thước thanh Dock).
+    pub icon_scale: f32,
     /// Thùng rác ở cuối dock.
     pub trash_button: bool,
     /// Nút Start (logo Windows) ở đầu dock.
@@ -45,6 +47,8 @@ pub struct Config {
     pub time_format: String,
     /// Ẩn icon khay của các tiến trình này (tên exe, ví dụ "onedrive.exe").
     pub tray_hidden: Vec<String>,
+    /// Đưa icon khay của các tiến trình này vào ngăn thu gọn (⌄) trên Menu bar.
+    pub tray_overflow: Vec<String>,
     /// Danh sách app ghim trên dock: đường dẫn .lnk / .exe / shell:AppsFolder\<AUMID>.
     pub pinned: Vec<String>,
 }
@@ -55,6 +59,7 @@ impl Default for Config {
             hide_taskbar: true,
             tray_host: true,
             icon_size: 48.0,
+            icon_scale: 0.84,
             trash_button: true,
             start_button: true,
             icon_gap: 12.0,
@@ -71,6 +76,7 @@ impl Default for Config {
             date_format: "ddd d MMM".into(),
             time_format: String::new(),
             tray_hidden: vec![],
+            tray_overflow: vec![],
             pinned: vec![],
         }
     }

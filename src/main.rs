@@ -28,9 +28,10 @@ mod sysinfo;
 mod taskbar;
 mod tooltip;
 mod trash;
-mod window_state;
 mod tray;
+mod tray_overflow;
 mod util;
+mod window_state;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;

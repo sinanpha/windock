@@ -22,11 +22,28 @@ use crate::util;
 
 const BG: Rgba = [42, 42, 48, 255];
 const HOVER: Rgba = [255, 255, 255, 22];
+const DANGER_HOVER: Rgba = [216, 59, 51, 72];
 const DIVIDER: Rgba = [255, 255, 255, 22];
 const TEXT: Rgba = [255, 255, 255, 245];
+const DANGER_TEXT: Rgba = [255, 136, 128, 255];
+const DANGER_TEXT_HOVER: Rgba = [255, 178, 172, 255];
 const ICON_DIM: Rgba = [255, 255, 255, 195];
 const DISABLED: Rgba = [255, 255, 255, 90];
 const ACCENT: Rgba = [76, 194, 255, 255];
+
+fn item_colors(danger: bool, disabled: bool, checked: bool, hovered: bool) -> (Option<Rgba>, Rgba, Rgba) {
+    if disabled {
+        return (None, DISABLED, DISABLED);
+    }
+    if danger {
+        let bg = hovered.then_some(DANGER_HOVER);
+        let col = if hovered { DANGER_TEXT_HOVER } else { DANGER_TEXT };
+        return (bg, col, col);
+    }
+    let bg = hovered.then_some(HOVER);
+    let ic = if checked { ACCENT } else { ICON_DIM };
+    (bg, TEXT, ic)
+}
 
 #[derive(Clone, Debug)]
 pub enum Entry {
@@ -264,18 +281,11 @@ impl MenuPanel {
                 Entry::Separator => {
                     gfx::fill_rect(pm, 10.0 * s, mid.round(), w as f32 - 20.0 * s, 1.0, DIVIDER);
                 }
-                Entry::Item { label, icon, checked, disabled, .. } => {
-                    if hovered && !disabled {
-                        gfx::fill_rrect(pm, pad, ry + 1.0, w as f32 - 2.0 * pad, rh - 2.0, 5.0 * s, HOVER);
+                Entry::Item { id: _, label, icon, checked, disabled, danger } => {
+                    let (hover_bg, txt_col, ic_col) = item_colors(*danger, *disabled, *checked, hovered);
+                    if let Some(bg) = hover_bg {
+                        gfx::fill_rrect(pm, pad, ry + 1.0, w as f32 - 2.0 * pad, rh - 2.0, 5.0 * s, bg);
                     }
-                    let txt_col = if *disabled { DISABLED } else { TEXT };
-                    let ic_col = if *disabled {
-                        DISABLED
-                    } else if *checked {
-                        ACCENT
-                    } else {
-                        ICON_DIM
-                    };
                     if self.gutter {
                         let glyph = if *checked { Some('\u{E73E}') } else { *icon };
                         if let (Some(g), Some(icons)) = (glyph, &fonts.icons) {
@@ -840,5 +850,23 @@ mod tests {
         assert!(!has_gutter(&plain));
         let with_icon = vec![Entry::Item { id: 1, label: "Icon".into(), icon: Some('\u{E711}'), checked: false, disabled: false, danger: false }];
         assert!(has_gutter(&with_icon));
+    }
+
+    #[test]
+    fn danger_items_use_red_tint_and_hover_fill() {
+        let (bg, txt, ic) = item_colors(true, false, false, false);
+        assert_eq!(bg, None);
+        assert_eq!(txt, DANGER_TEXT);
+        assert_eq!(ic, DANGER_TEXT);
+
+        let (hbg, htxt, hic) = item_colors(true, false, false, true);
+        assert_eq!(hbg, Some(DANGER_HOVER));
+        assert_eq!(htxt, DANGER_TEXT_HOVER);
+        assert_eq!(hic, DANGER_TEXT_HOVER);
+
+        let (dbg, dtxt, dic) = item_colors(true, true, false, true);
+        assert_eq!(dbg, None);
+        assert_eq!(dtxt, DISABLED);
+        assert_eq!(dic, DISABLED);
     }
 }

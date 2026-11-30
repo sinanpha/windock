@@ -382,13 +382,14 @@ impl Dock {
             let pad = 8.0 * s;
             gfx::fill_rect(pm, sx, py + pad, (1.0 * s).max(1.0), ph - 2.0 * pad, [255, 255, 255, 70]);
         }
+        let icon_scale = self.cfg.icon_scale.clamp(0.65, 1.0);
         if let Some((sx, sy, sz)) = self.start_rect {
             if self.start_hover || self.start_pressed {
                 let (px_pad, py_pad) = (3.5 * s, 3.0 * s);
                 let a = if self.start_pressed { 26 } else { 40 };
                 gfx::fill_rrect(pm, sx - px_pad, sy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
-            draw_start_logo(pm, sx, sy, sz);
+            draw_start_logo(pm, sx, sy, sz, icon_scale);
         }
         if let (Some(tsx), Some((tx, ty, tsz))) = (self.trash_sep, self.trash_rect) {
             let pad = 8.0 * s;
@@ -400,7 +401,7 @@ impl Dock {
                 gfx::fill_rrect(pm, tx - px_pad, ty - py_pad, tsz + 2.0 * px_pad, tsz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             if let Some(set) = &self.trash_icon {
-                let (rx, ry, rsz) = icon_draw_rect(tx, ty, tsz);
+                let (rx, ry, rsz) = icon_draw_rect(tx, ty, tsz, icon_scale);
                 gfx::draw_image(pm, set.best_for(rsz), rx, ry, rsz, 1.0);
             }
         }
@@ -437,7 +438,7 @@ impl Dock {
                 gfx::fill_rrect(pm, ix - px_pad, iy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             let opacity = if self.pressed == Some(i) { 0.6 } else { 1.0 };
-            let (rx, ry, rsz) = icon_draw_rect(ix, iy, sz);
+            let (rx, ry, rsz) = icon_draw_rect(ix, iy, sz, icon_scale);
             draw_icon(pm, e, rx, ry, rsz, opacity);
             if !e.windows.is_empty() {
                 let active = e.windows.contains(&self.fg);
@@ -462,7 +463,7 @@ impl Dock {
             }
         }
         if let (Some((i, dx, dy, sz)), Some((_, _, remove))) = (dragged, &dragging) {
-            let (rx, ry, rsz) = icon_draw_rect(dx, dy, sz);
+            let (rx, ry, rsz) = icon_draw_rect(dx, dy, sz, icon_scale);
             draw_icon(pm, &self.entries[i], rx, ry, rsz, if *remove { 0.45 } else { 0.9 });
             if *remove {
                 draw_label(pm, s, w, dx + sz / 2.0, dy, "Bỏ khỏi Dock");
@@ -989,12 +990,13 @@ impl Dock {
     }
 }
 
-/// Render icons slightly inset inside their slot so the Dock keeps its comfortable pill size
-/// and hit targets while icons have clean breathing room around them.
+/// Default inset scale so the Dock keeps its comfortable pill size and hit targets while icons
+/// have clean breathing room around them (user-configurable via `config.icon_scale`).
 const ICON_VISUAL_SCALE: f32 = 0.84;
 
-fn icon_draw_rect(ix: f32, iy: f32, sz: f32) -> (f32, f32, f32) {
-    let rsz = (sz * ICON_VISUAL_SCALE).round().max(12.0);
+fn icon_draw_rect(ix: f32, iy: f32, sz: f32, visual_scale: f32) -> (f32, f32, f32) {
+    let scale = visual_scale.clamp(0.65, 1.0);
+    let rsz = (sz * scale).round().max(12.0);
     let pad = ((sz - rsz) / 2.0).round();
     (ix + pad, iy + pad, rsz)
 }
@@ -1014,8 +1016,8 @@ fn draw_icon(pm: &mut tiny_skia::Pixmap, e: &Entry, ix: f32, iy: f32, sz: f32, o
 }
 
 /// The Windows 11 logo: four blue squares, lighter towards the bottom right.
-fn draw_start_logo(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, sz: f32) {
-    let logo = (sz * 0.66).round();
+fn draw_start_logo(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, sz: f32, icon_scale: f32) {
+    let logo = (sz * (0.66 * (icon_scale.clamp(0.65, 1.0) / ICON_VISUAL_SCALE)).clamp(0.50, 0.78)).round();
     let gap = (logo * 0.07).max(1.0);
     let q = (logo - gap) / 2.0;
     let ox = (x + (sz - logo) / 2.0).round();
@@ -1364,7 +1366,8 @@ fn pin_profile(exe: &str, kind: browsers::Kind, p: &browsers::Profile) {
 }
 
 fn close_app(i: usize) {
-    if let Some(wins) = with(|d| d.entries.get(i).map(|e| e.windows.clone())).flatten() {
+    if let Some((key, wins)) = with(|d| d.entries.get(i).map(|e| (e.key.clone(), e.windows.clone()))).flatten() {
+        crate::window_state::observe_entry(&key, &wins);
         for h in wins {
             util::close_window(h);
         }
@@ -2180,9 +2183,15 @@ mod tests {
 
     #[test]
     fn icon_draw_rect_insets_and_centers_icon_inside_unchanged_slot() {
-        let (rx, ry, rsz) = icon_draw_rect(100.0, 20.0, 64.0);
+        let (rx, ry, rsz) = icon_draw_rect(100.0, 20.0, 64.0, ICON_VISUAL_SCALE);
         assert!(rsz < 64.0 && rsz >= 50.0, "rsz={rsz}");
         assert_eq!(rx - 100.0, ry - 20.0);
         assert!(((rx + rsz / 2.0) - 132.0).abs() <= 1.0);
+
+        let (fx, fy, fsz) = icon_draw_rect(100.0, 20.0, 64.0, 1.0);
+        assert_eq!((fx, fy, fsz), (100.0, 20.0, 64.0));
+
+        let (_, _, csz) = icon_draw_rect(100.0, 20.0, 64.0, 0.72);
+        assert!(csz < rsz && csz >= 44.0, "csz={csz}");
     }
 }
