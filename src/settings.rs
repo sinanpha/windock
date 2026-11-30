@@ -119,6 +119,7 @@ enum Field {
     TimeFormat,
     HideTaskbar,
     ReserveSpace,
+    ExplorerSingleWindow,
     AllMonitors,
     DockAllWindows,
     Magnify,
@@ -141,6 +142,7 @@ impl Field {
             Field::TimeFormat => '\u{E823}',
             Field::HideTaskbar => '\u{ED1A}',
             Field::ReserveSpace => '\u{E740}',
+            Field::ExplorerSingleWindow => '\u{E8DA}',
             Field::AllMonitors => '\u{E7F4}',
             Field::DockAllWindows => '\u{E737}',
             Field::StartButton => '\u{E80F}',
@@ -185,6 +187,7 @@ enum Act {
     PinOpenLocation(usize),
     PinRemove(usize),
     OpenConfig,
+    MergeExplorerNow,
     Restart,
     QuitApp,
 }
@@ -560,6 +563,7 @@ impl Settings {
             Field::TrayHost => c.tray_host,
             Field::HideTaskbar => c.hide_taskbar,
             Field::ReserveSpace => c.reserve_space,
+            Field::ExplorerSingleWindow => c.explorer_single_window,
             Field::Magnify => c.magnification > 1.001,
             Field::StartButton => c.start_button,
             Field::TrashButton => c.trash_button,
@@ -1115,7 +1119,7 @@ impl Settings {
 
         // ==== LEFT COLUMN: Card 1 ("Cài đặt đề xuất") + Card 2 ("Tác vụ nhanh")
         let mut ly0 = grid_y0;
-        let rec_row_h = 58.0 * s;
+        let rec_row_h = 62.0 * s;
         let rec_rows: [(char, &str, String, Tab); 4] = [
             (
                 Tab::Dock.glyph(),
@@ -1177,36 +1181,51 @@ impl Settings {
         ly0 += rec_h + cols.gutter;
 
         // Card 2: Quick Actions ("Tác vụ nhanh")
-        let qa_h = 114.0 * s;
+        let qa_h = 136.0 * s;
         draw_card_box(pm, cols.left_x, ly0 + off, cols.left_w, qa_h, card_r);
         gfx::draw_text(pm, &fonts.bold, card_title_fs, cols.left_x + 20.0 * s, ly0 + off + 30.0 * s, "Tác vụ nhanh", TEXT);
-        let qa_sub = gfx::fit_text(&fonts.regular, fs_sub, "Khởi động lại dịch vụ hoặc mở file cấu hình", cols.left_w - 40.0 * s);
+        let qa_sub = gfx::fit_text(&fonts.regular, fs_sub, "Khởi động lại dịch vụ, mở cấu hình hoặc gộp Explorer", cols.left_w - 40.0 * s);
         gfx::draw_text(pm, &fonts.regular, fs_sub, cols.left_x + 20.0 * s, ly0 + off + 50.0 * s, &qa_sub, TEXT_MUTED);
 
-        let btn_y0 = ly0 + 66.0 * s;
+        let btn_y0 = ly0 + 62.0 * s;
         let btn_y = btn_y0 + off;
-        let btn_h = 32.0 * s;
+        let btn_h = 30.0 * s;
         let mut bx = cols.left_x + 20.0 * s;
         for (txt, act) in [("Khởi động lại WinDock", Act::Restart), ("Mở config.toml", Act::OpenConfig)] {
-            let bw = (gfx::text_width(&fonts.regular, fs_sub, txt) + 26.0 * s).min((cols.left_w - 50.0 * s) / 2.0);
+            let bw = (gfx::text_width(&fonts.regular, fs_sub, txt) + 24.0 * s).min((cols.left_w - 50.0 * s) / 2.0);
             let hi_idx = hots.len();
             let hovered = hovered_content == Some(hi_idx);
             draw_win11_button(pm, bx, btn_y, bw, btn_h, s, txt, hovered);
             hots.push(Hot { rect: (bx, btn_y0, bw, btn_h), act });
             bx += bw + 10.0 * s;
         }
+        let merge_y0 = btn_y0 + btn_h + 8.0 * s;
+        let merge_y = merge_y0 + off;
+        let merge_txt = "Gộp cửa sổ File Explorer đang mở";
+        let merge_w = (gfx::text_width(&fonts.regular, fs_sub, merge_txt) + 26.0 * s).min(cols.left_w - 40.0 * s);
+        let hi_idx = hots.len();
+        let hovered = hovered_content == Some(hi_idx);
+        draw_win11_button(pm, cols.left_x + 20.0 * s, merge_y, merge_w, btn_h, s, merge_txt, hovered);
+        hots.push(Hot { rect: (cols.left_x + 20.0 * s, merge_y0, merge_w, btn_h), act: Act::MergeExplorerNow });
         ly0 += qa_h;
 
         // ==== RIGHT COLUMN: Card 3 ("Tích hợp Windows") + Card 4 ("Khởi động cùng Windows")
         let mut ry_col = if cols.two_col { grid_y0 } else { ly0 + cols.gutter };
-        let int_row_h = 58.0 * s;
-        let int_rows: [(char, &str, &str, bool, Act); 4] = [
+        let int_row_h = 54.0 * s;
+        let int_rows: [(char, &str, &str, bool, Act); 5] = [
             (
                 '\u{E7E8}',
                 "Chế độ WinDock",
                 if active { "Dock và Menu bar đang bật" } else { "Đang dùng taskbar gốc" },
                 active,
                 Act::MasterToggle,
+            ),
+            (
+                Field::ExplorerSingleWindow.glyph(),
+                "File Explorer dạng tab",
+                "Chỉ 1 cửa sổ duy nhất · Giữ Shift để tách riêng",
+                self.cfg.explorer_single_window,
+                Act::Toggle(Field::ExplorerSingleWindow),
             ),
             (
                 Field::HideTaskbar.glyph(),
@@ -1233,15 +1252,16 @@ impl Settings {
         let int_h = hdr_h + int_rows.len() as f32 * int_row_h;
         draw_card_box(pm, cols.right_x, ry_col + off, cols.right_w, int_h, card_r);
         gfx::draw_text(pm, &fonts.bold, card_title_fs, cols.right_x + 20.0 * s, ry_col + off + 30.0 * s, "Tích hợp Windows", TEXT);
-        let int_sub = gfx::fit_text(&fonts.regular, fs_sub, "Bật tắt WinDock, taskbar gốc và lối tắt hệ thống", cols.right_w - 40.0 * s);
+        let int_sub = gfx::fit_text(&fonts.regular, fs_sub, "Bật tắt WinDock, File Explorer dạng tab và taskbar", cols.right_w - 40.0 * s);
         gfx::draw_text(pm, &fonts.regular, fs_sub, cols.right_x + 20.0 * s, ry_col + off + 50.0 * s, &int_sub, TEXT_MUTED);
 
+        let int_last = int_rows.len() - 1;
         for (i, (glyph, title, sub, on, act)) in int_rows.into_iter().enumerate() {
             let r_y0 = ry_col + hdr_h + i as f32 * int_row_h;
             let r_y = r_y0 + off;
             let hi_idx = hots.len();
             let hovered = hovered_content == Some(hi_idx);
-            let is_last = i == 3;
+            let is_last = i == int_last;
             gfx::fill_rect(pm, cols.right_x + 1.0, r_y, cols.right_w - 2.0, 1.0, DIVIDER);
             if hovered {
                 if is_last {
@@ -1569,6 +1589,9 @@ impl Settings {
                 crate::taskbar::restore();
             }
         }
+        if old.explorer_single_window != self.cfg.explorer_single_window {
+            crate::explorer_tabs::set_enabled(self.cfg.explorer_single_window, self.cfg.explorer_single_window);
+        }
         util::post(&DOCK_HWND, WM_APP_RELOAD);
         util::post(&MENUBAR_HWND, WM_APP_RELOAD);
     }
@@ -1734,6 +1757,7 @@ fn run(act: Act, hwnd: HWND, x: f32) {
                     Field::TrayHost => c.tray_host = !c.tray_host,
                     Field::HideTaskbar => c.hide_taskbar = !c.hide_taskbar,
                     Field::ReserveSpace => c.reserve_space = !c.reserve_space,
+                    Field::ExplorerSingleWindow => c.explorer_single_window = !c.explorer_single_window,
                     Field::Magnify => c.magnification = if c.magnification > 1.001 { 1.0 } else { 1.75 },
                     Field::StartButton => c.start_button = !c.start_button,
                     Field::TrashButton => c.trash_button = !c.trash_button,
@@ -1819,6 +1843,9 @@ fn run(act: Act, hwnd: HWND, x: f32) {
         Act::OpenConfig => {
             let p = config::path();
             util::launch("notepad.exe", Some(&format!("\"{}\"", p.display())));
+        }
+        Act::MergeExplorerNow => {
+            crate::explorer_tabs::merge_once_async();
         }
         Act::Restart => crate::restart(),
         Act::QuitApp => crate::quit(),

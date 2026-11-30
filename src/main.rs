@@ -15,6 +15,7 @@ mod browsers;
 mod config;
 mod dock;
 mod elevation;
+mod explorer_tabs;
 mod filedrop;
 mod gfx;
 mod host;

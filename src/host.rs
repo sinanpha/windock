@@ -14,6 +14,7 @@ use crate::app_icon;
 use crate::config;
 use crate::dock;
 use crate::elevation;
+use crate::explorer_tabs;
 use crate::menubar;
 use crate::preview;
 use crate::settings;
@@ -117,11 +118,13 @@ fn start_bars() {
     if cfg.tray_host {
         tray::start(&cfg.tray_hidden);
     }
+    explorer_tabs::set_enabled(cfg.explorer_single_window, false);
     ACTIVE.store(true, Ordering::SeqCst);
 }
 
 fn stop_bars() {
     ACTIVE.store(false, Ordering::SeqCst);
+    explorer_tabs::stop();
     preview::hide();
     tooltip::hide();
     tray::stop();

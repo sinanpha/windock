@@ -23,6 +23,8 @@ pub struct Config {
     pub magnification: f32,
     /// Giữ chỗ trên màn hình cho dock & menu bar để cửa sổ phóng to không đè lên.
     pub reserve_space: bool,
+    /// Giữ File Explorer chỉ 1 cửa sổ duy nhất: tự động gộp cửa sổ mới mở thành tab mới.
+    pub explorer_single_window: bool,
     /// Hiện dock và menu bar trên mọi màn hình (không chỉ màn hình chính).
     pub all_monitors: bool,
     /// Với nhiều màn hình: dock nào cũng hiện app của mọi màn hình (mặc định: chỉ app có cửa sổ trên màn hình đó).
@@ -58,6 +60,7 @@ impl Default for Config {
             icon_gap: 12.0,
             magnification: 1.75,
             reserve_space: true,
+            explorer_single_window: false,
             all_monitors: true,
             dock_all_windows: false,
             show_running: true,
