@@ -28,6 +28,7 @@ mod sysinfo;
 mod taskbar;
 mod tooltip;
 mod trash;
+mod window_state;
 mod tray;
 mod util;
 

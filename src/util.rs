@@ -275,17 +275,29 @@ fn exe_file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// Watch briefly for the top-level window of an app just launched from the Dock and promote
-/// it to the foreground if Windows' foreground lock placed it behind another app.
+/// Watch briefly for the top-level window of an app just launched from the Dock:
+/// 1) restore maximized state if the user last had this app maximized (fixes Chromium
+///    multi-profile ignoring `maximized=true` when another profile window is minimized), and
+/// 2) promote it to the foreground if Windows' foreground lock placed it behind another app.
 pub fn watch_and_focus_launched(
     my_gen: u64,
+    entry_key: String,
     expected_exe: String,
     expected_aumid: String,
     existing: Vec<isize>,
     fg_before: isize,
+    restore_maximized: bool,
 ) {
     let input_before = last_input_tick();
     std::thread::spawn(move || {
+        struct GraceGuard(String);
+        impl Drop for GraceGuard {
+            fn drop(&mut self) {
+                crate::window_state::end_launch(&self.0);
+            }
+        }
+        let _grace = GraceGuard(entry_key);
+
         let existing_set: HashSet<isize> = existing.into_iter().collect();
         let want_exe = exe_file_name(&expected_exe).to_lowercase();
         let want_aumid = expected_aumid.to_lowercase();
@@ -327,6 +339,14 @@ pub fn watch_and_focus_launched(
                     let cur_gen = LAUNCH_FOCUS_GEN.load(Ordering::Acquire);
                     if cur_gen != my_gen || unsafe { !IsWindow(Some(target)).as_bool() } {
                         return;
+                    }
+                    if restore_maximized
+                        && crate::window_state::has_maximize_box(target)
+                        && unsafe { !IsZoomed(target).as_bool() }
+                    {
+                        unsafe {
+                            let _ = ShowWindow(target, SW_MAXIMIZE);
+                        }
                     }
                     let (fg_matches, fg_changed_to_other) = unsafe {
                         let fg = GetForegroundWindow();

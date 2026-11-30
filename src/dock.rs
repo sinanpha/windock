@@ -884,6 +884,13 @@ impl Dock {
         self.entries = entries;
         // New windows: ask them for their badge (apps answer TaskbarButtonCreated with it).
         let hub = self.hwnd == hwnd_of(&DOCK_HWND);
+        if hub {
+            for e in &self.entries {
+                if !e.windows.is_empty() {
+                    crate::window_state::observe_entry(&e.key, &e.windows);
+                }
+            }
+        }
         if crate::tray::is_running() && (hub || self.own_windows_only) {
             let all: Vec<HWND> = self.entries.iter().flat_map(|e| e.windows.iter().copied()).collect();
             self.notified.retain(|k| all.iter().any(|h| h.0 as isize == *k));
@@ -1178,10 +1185,12 @@ fn launch_entry(i: usize) {
     };
     if let Some(l) = launch {
         let gen = util::bump_launch_focus_gen();
+        let restore_max = crate::window_state::was_maximized(&key);
+        crate::window_state::begin_launch(&key);
         let existing: Vec<isize> = apps::list_windows().into_iter().map(|h| h.0 as isize).collect();
         let fg_before = unsafe { GetForegroundWindow().0 as isize };
         util::launch(&l.path, l.args.as_deref());
-        util::watch_and_focus_launched(gen, exe, aumid, existing, fg_before);
+        util::watch_and_focus_launched(gen, key.clone(), exe, aumid, existing, fg_before, restore_max);
         bounce(key);
     }
 }
@@ -1743,6 +1752,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // the user looked at the window that was asking for attention
             let seen = attention::clear_flash(fg) | attention::clear_flash(GetAncestor(fg, GA_ROOTOWNER));
             with_all(|d| {
+                if d.hwnd == hwnd_of(&DOCK_HWND) {
+                    for e in &d.entries {
+                        if e.windows.contains(&fg) || e.windows.contains(&d.fg) {
+                            crate::window_state::observe_entry(&e.key, &e.windows);
+                        }
+                    }
+                }
                 d.check_fullscreen();
                 if fg != d.fg || seen {
                     d.fg = fg;
