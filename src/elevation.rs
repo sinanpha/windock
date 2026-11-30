@@ -74,6 +74,18 @@ fn variant_i4(i: i32) -> VARIANT {
     v
 }
 
+/// Default `ShowCmd` when launching an app/shortcut: `SW_SHOWDEFAULT` lets shortcuts
+/// (`Run: Maximized`) and apps' own saved window placement take effect instead of forcing normal.
+pub fn launch_show_cmd() -> SHOW_WINDOW_CMD {
+    SW_SHOWDEFAULT
+}
+
+/// Omitting `vShow` (`VT_EMPTY`) in `IShellDispatch2::ShellExecute` tells Explorer to honor
+/// `.lnk` shortcut `WindowStyle` and the application's own saved window placement.
+fn shell_execute_show_variant() -> VARIANT {
+    VARIANT::default()
+}
+
 /// ShellExecute performed by Explorer (Raymond Chen's "desktop automation" technique):
 /// the new process gets Explorer's normal token instead of ours. Call on an STA thread.
 pub fn shell_execute_as_user(verb: &str, path: &str, args: Option<&str>) -> bool {
@@ -93,7 +105,7 @@ pub fn shell_execute_as_user(verb: &str, path: &str, args: Option<&str>) -> bool
             let mut vargs = variant_bstr(args.unwrap_or(""));
             let mut vdir = variant_bstr("");
             let mut vverb = variant_bstr(verb);
-            let vshow = variant_i4(SW_SHOWNORMAL.0);
+            let vshow = shell_execute_show_variant();
             let r = shell.ShellExecute(&BSTR::from(path), &vargs, &vdir, &vverb, &vshow);
             let _ = VariantClear(&mut vargs);
             let _ = VariantClear(&mut vdir);
@@ -321,6 +333,14 @@ mod tests {
             build_relaunch_args(true, true, true),
             vec!["--restart", "--standby", "--settings", "--keep-taskbar"]
         );
+    }
+
+    #[test]
+    fn app_launch_preserves_shortcut_and_app_default_window_state() {
+        assert_eq!(launch_show_cmd(), SW_SHOWDEFAULT);
+        let v = shell_execute_show_variant();
+        let vt = unsafe { (*v.Anonymous.Anonymous).vt };
+        assert_eq!(vt, VT_EMPTY);
     }
 
     /// Manual check (opens Notepad through Explorer): cargo test -- --ignored launches_through_explorer

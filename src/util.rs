@@ -254,7 +254,7 @@ pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
             PCWSTR(p.as_ptr()),
             a.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null()),
             PCWSTR::null(),
-            SW_SHOWNORMAL,
+            crate::elevation::launch_show_cmd(),
         );
     });
 }

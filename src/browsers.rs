@@ -170,6 +170,9 @@ pub fn create_shortcut(name: &str, exe: &str, args: &str, icon: Option<&str>, au
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.SetPath(&HSTRING::from(exe)).ok()?;
         link.SetArguments(&HSTRING::from(args)).ok()?;
+        if let Some(dir) = Path::new(exe).parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()));
+        }
         if let Some(i) = icon {
             let _ = link.SetIconLocation(&HSTRING::from(i), 0);
         }
