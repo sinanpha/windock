@@ -269,9 +269,14 @@ pub fn open_task_manager() {
 }
 
 pub fn register_class(name: PCWSTR, proc_: WNDPROC) {
+    register_class_styled(name, proc_, WNDCLASS_STYLES(0));
+}
+
+pub fn register_class_styled(name: PCWSTR, proc_: WNDPROC, style: WNDCLASS_STYLES) {
     unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style,
             lpfnWndProc: proc_,
             hInstance: hinstance(),
             lpszClassName: name,

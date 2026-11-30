@@ -488,7 +488,6 @@ pub fn visible() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 pub enum Click {
     Left,
     Right,
@@ -497,6 +496,24 @@ pub enum Click {
 
 fn makelong(lo: u32, hi: u32) -> usize {
     ((lo & 0xFFFF) | ((hi & 0xFFFF) << 16)) as usize
+}
+
+fn click_messages(kind: Click, version: u32) -> &'static [u32] {
+    match (kind, version >= 3) {
+        (Click::Left, false) => &[WM_LBUTTONDOWN, WM_LBUTTONUP],
+        (Click::Left, true) => &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
+        (Click::Double, _) => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        (Click::Right, false) => &[WM_RBUTTONDOWN, WM_RBUTTONUP],
+        (Click::Right, true) => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
+    }
+}
+
+fn click_params(version: u32, uid: u32, msg: u32, anchor: POINT) -> (usize, isize) {
+    if version >= 4 {
+        (makelong(anchor.x as u32, anchor.y as u32), makelong(msg, uid) as isize)
+    } else {
+        (uid as usize, msg as isize)
+    }
 }
 
 /// Deliver a mouse click to the app that owns the icon, the same way Explorer does.
@@ -510,35 +527,9 @@ pub fn click(key: TrayKey, kind: Click, anchor: POINT) {
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
         let _ = AllowSetForegroundWindow(pid);
-        let send = |m: u32| {
-            let (wp, lp) = if version >= 4 {
-                (makelong(anchor.x as u32, anchor.y as u32), makelong(m, uid) as isize)
-            } else {
-                (uid as usize, m as isize)
-            };
+        for &m in click_messages(kind, version) {
+            let (wp, lp) = click_params(version, uid, m, anchor);
             let _ = SendNotifyMessageW(h, callback, WPARAM(wp), LPARAM(lp));
-        };
-        match kind {
-            Click::Left => {
-                send(WM_LBUTTONDOWN);
-                send(WM_LBUTTONUP);
-                if version >= 3 {
-                    send(NIN_SELECT);
-                }
-            }
-            Click::Double => {
-                send(WM_LBUTTONDBLCLK);
-                if version >= 3 {
-                    send(NIN_SELECT);
-                }
-            }
-            Click::Right => {
-                send(WM_RBUTTONDOWN);
-                send(WM_RBUTTONUP);
-                if version >= 3 {
-                    send(WM_CONTEXTMENU);
-                }
-            }
         }
     }
 }
@@ -564,5 +555,24 @@ mod tests {
         });
         clear_icons();
         assert_eq!(ICONS.with(|c| c.borrow().len()), 0);
+    }
+
+    #[test]
+    fn double_click_messages_send_dblclk_and_up_without_extra_select() {
+        assert_eq!(click_messages(Click::Double, 0), &[WM_LBUTTONDBLCLK, WM_LBUTTONUP]);
+        assert_eq!(click_messages(Click::Double, 4), &[WM_LBUTTONDBLCLK, WM_LBUTTONUP]);
+        assert_eq!(click_messages(Click::Left, 0), &[WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        assert_eq!(click_messages(Click::Left, 3), &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT]);
+        assert_eq!(click_messages(Click::Right, 4), &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU]);
+    }
+
+    #[test]
+    fn click_params_encode_legacy_and_v4_formats() {
+        let pt = POINT { x: 1200, y: 28 };
+        assert_eq!(click_params(0, 7, WM_LBUTTONDBLCLK, pt), (7, WM_LBUTTONDBLCLK as isize));
+        assert_eq!(
+            click_params(4, 7, WM_LBUTTONDBLCLK, pt),
+            (makelong(1200, 28), makelong(WM_LBUTTONDBLCLK, 7) as isize)
+        );
     }
 }

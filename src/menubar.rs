@@ -339,7 +339,7 @@ fn tray_anchor(range: (f32, f32), bar: &MenuBar) -> POINT {
     POINT { x: bar.mon.left + ((range.0 + range.1) / 2.0) as i32, y: bar.mon.top + bar.h }
 }
 
-fn do_click(hit: Hit, right: bool) {
+fn do_click(hit: Hit, kind: Click) {
     match hit {
         Hit::Tray(i) => {
             let Some((key, anchor)) = with(|b| {
@@ -354,13 +354,24 @@ fn do_click(hit: Hit, right: bool) {
             // Explorer passes the cursor position; most apps open their menu there.
             let p = util::cursor_pos();
             let anchor = POINT { x: p.x, y: anchor.y.max(p.y) };
-            tray::click(key, if right { Click::Right } else { Click::Left }, anchor);
+            tray::click(key, kind, anchor);
         }
-        _ if right => bar_menu(),
+        _ if matches!(kind, Click::Right) => bar_menu(),
         Hit::Start => util::send_keys(&[VK_LWIN]),
         Hit::App => util::send_keys(&[VK_MENU, VK_SPACE]),
         Hit::Volume | Hit::Network | Hit::Battery => util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x41)]), // Win+A
         Hit::Clock => util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x4E)]),                              // Win+N
+    }
+}
+
+fn handle_lbutton_dblclk(pressed: &mut Option<Hit>, hit: Option<Hit>) -> Option<Hit> {
+    if matches!(hit, Some(Hit::Tray(_))) {
+        // Absorb the trailing WM_LBUTTONUP so a double-click does not also fire a second single-click.
+        *pressed = None;
+        hit
+    } else {
+        *pressed = hit;
+        None
     }
 }
 
@@ -421,6 +432,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|b| b.pressed = b.hit_at(x as f32));
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            let (x, _) = lparam_xy(lp);
+            let dbl = with(|b| {
+                let hit = b.hit_at(x as f32);
+                handle_lbutton_dblclk(&mut b.pressed, hit)
+            })
+            .flatten();
+            if let Some(h) = dbl {
+                do_click(h, Click::Double);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             let (x, _) = lparam_xy(lp);
             let right = msg == WM_RBUTTONUP;
@@ -435,7 +458,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .flatten();
             match hit {
-                Some(h) => do_click(h, right),
+                Some(h) => do_click(h, if right { Click::Right } else { Click::Left }),
                 None if right => bar_menu(),
                 None => {}
             }
@@ -575,7 +598,7 @@ pub fn sync_appbar() {
 }
 
 pub fn create(cfg: &Config) {
-    util::register_class(w!("WinDock.MenuBar"), Some(wndproc));
+    util::register_class_styled(w!("WinDock.MenuBar"), Some(wndproc), CS_DBLCLKS);
     for (i, m) in crate::dock::bar_monitors(cfg).iter().enumerate() {
         create_one(cfg, m, i == 0);
     }
@@ -653,4 +676,25 @@ pub fn destroy() {
     }
     BARS.with(|b| b.borrow_mut().clear());
     MENUBAR_HWND.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dblclk_on_tray_dispatches_and_clears_pressed() {
+        let mut pressed = Some(Hit::Tray(2));
+        let dbl = handle_lbutton_dblclk(&mut pressed, Some(Hit::Tray(2)));
+        assert_eq!(dbl, Some(Hit::Tray(2)));
+        assert_eq!(pressed, None);
+    }
+
+    #[test]
+    fn dblclk_on_non_tray_preserves_pressed_for_up() {
+        let mut pressed = None;
+        let dbl = handle_lbutton_dblclk(&mut pressed, Some(Hit::Volume));
+        assert_eq!(dbl, None);
+        assert_eq!(pressed, Some(Hit::Volume));
+    }
 }
