@@ -400,7 +400,8 @@ impl Dock {
                 gfx::fill_rrect(pm, tx - px_pad, ty - py_pad, tsz + 2.0 * px_pad, tsz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             if let Some(set) = &self.trash_icon {
-                gfx::draw_image(pm, set.best_for(tsz), tx, ty, tsz, 1.0);
+                let (rx, ry, rsz) = icon_draw_rect(tx, ty, tsz);
+                gfx::draw_image(pm, set.best_for(rsz), rx, ry, rsz, 1.0);
             }
         }
 
@@ -436,7 +437,8 @@ impl Dock {
                 gfx::fill_rrect(pm, ix - px_pad, iy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             let opacity = if self.pressed == Some(i) { 0.6 } else { 1.0 };
-            draw_icon(pm, e, ix, iy, sz, opacity);
+            let (rx, ry, rsz) = icon_draw_rect(ix, iy, sz);
+            draw_icon(pm, e, rx, ry, rsz, opacity);
             if !e.windows.is_empty() {
                 let active = e.windows.contains(&self.fg);
                 let cx = ix + sz / 2.0;
@@ -452,15 +454,16 @@ impl Dock {
                 gfx::fill_rrect(pm, cx - iw / 2.0, cy - ih / 2.0, iw, ih, ih / 2.0, c);
                 if let Some(p) = attention::progress_for(&e.windows) {
                     any_indeterminate |= p.state == attention::TBPF_INDETERMINATE;
-                    draw_progress(pm, p, ix, iy, sz, s);
+                    draw_progress(pm, p, rx, ry, rsz, s);
                 }
                 if let Some(badge) = attention::overlay_for(&e.windows) {
-                    draw_badge(pm, &badge, ix, iy, sz, s);
+                    draw_badge(pm, &badge, rx, ry, rsz, s);
                 }
             }
         }
         if let (Some((i, dx, dy, sz)), Some((_, _, remove))) = (dragged, &dragging) {
-            draw_icon(pm, &self.entries[i], dx, dy, sz, if *remove { 0.45 } else { 0.9 });
+            let (rx, ry, rsz) = icon_draw_rect(dx, dy, sz);
+            draw_icon(pm, &self.entries[i], rx, ry, rsz, if *remove { 0.45 } else { 0.9 });
             if *remove {
                 draw_label(pm, s, w, dx + sz / 2.0, dy, "Bỏ khỏi Dock");
             }
@@ -986,6 +989,16 @@ impl Dock {
     }
 }
 
+/// Render icons slightly inset inside their slot so the Dock keeps its comfortable pill size
+/// and hit targets while icons have clean breathing room around them.
+const ICON_VISUAL_SCALE: f32 = 0.84;
+
+fn icon_draw_rect(ix: f32, iy: f32, sz: f32) -> (f32, f32, f32) {
+    let rsz = (sz * ICON_VISUAL_SCALE).round().max(12.0);
+    let pad = ((sz - rsz) / 2.0).round();
+    (ix + pad, iy + pad, rsz)
+}
+
 fn draw_icon(pm: &mut tiny_skia::Pixmap, e: &Entry, ix: f32, iy: f32, sz: f32, opacity: f32) {
     match &e.icon {
         Some(set) => gfx::draw_image(pm, set.best_for(sz), ix, iy, sz, opacity),
@@ -1002,7 +1015,7 @@ fn draw_icon(pm: &mut tiny_skia::Pixmap, e: &Entry, ix: f32, iy: f32, sz: f32, o
 
 /// The Windows 11 logo: four blue squares, lighter towards the bottom right.
 fn draw_start_logo(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, sz: f32) {
-    let logo = (sz * 0.74).round();
+    let logo = (sz * 0.66).round();
     let gap = (logo * 0.07).max(1.0);
     let q = (logo - gap) / 2.0;
     let ox = (x + (sz - logo) / 2.0).round();
@@ -2163,5 +2176,13 @@ mod tests {
         assert_eq!(decide_click_action(2, None, false, false), ClickAction::TogglePreview);
         assert_eq!(decide_click_action(2, Some(0), false, false), ClickAction::TogglePreview);
         assert_eq!(decide_click_action(3, Some(1), false, false), ClickAction::TogglePreview);
+    }
+
+    #[test]
+    fn icon_draw_rect_insets_and_centers_icon_inside_unchanged_slot() {
+        let (rx, ry, rsz) = icon_draw_rect(100.0, 20.0, 64.0);
+        assert!(rsz < 64.0 && rsz >= 50.0, "rsz={rsz}");
+        assert_eq!(rx - 100.0, ry - 20.0);
+        assert!(((rx + rsz / 2.0) - 132.0).abs() <= 1.0);
     }
 }
