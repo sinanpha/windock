@@ -1,9 +1,11 @@
 //! The WinDock desktop application window ("WinDock").
 //!
-//! A pure-Rust `tiny-skia` 2-column Fluent-dark application window with a fixed left
-//! sidebar (brand header, live Active/Standby status, 5 tabs, utility footer) and a
-//! scrollable right content pane. Settings save immediately to `config.toml` and apply
-//! live whenever WinDock is active (or persist safely for next activation while in Standby).
+//! A pure-Rust `tiny-skia` Windows 11 Settings (Fluent Design) application window:
+//! - Unified Mica-dark `#202020` surface seamlessly shared across caption, NavigationView, and content.
+//! - Live Windows system accent color (adapted for dark mode) with neutral monochrome cards/controls.
+//! - `Tổng quan` uses the Windows 11 Settings Home 2-column Bento layout (hero preview strip +
+//!   responsive 2-column cards); detail tabs use individual Windows 11 `SettingsCard` rows with
+//!   leading Fluent icons.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,21 +32,20 @@ use crate::host;
 use crate::util::{self, DOCK_HWND, MENUBAR_HWND, WM_APP_REFRESH, WM_APP_RELOAD};
 
 const T_APPLY: usize = 1;
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 
-// Fluent Dark palette
-const SIDEBAR_BG: Rgba = [24, 24, 28, 255];
-const CANVAS_BG: Rgba = [32, 32, 36, 255];
-const CARD_BG: Rgba = [42, 42, 48, 255];
-const CARD_BORDER: Rgba = [255, 255, 255, 18];
-const DIVIDER: Rgba = [255, 255, 255, 14];
+// Authentic Windows 11 Dark (Fluent / WinUI 3) palette
+const BASE_BG: Rgba = [32, 32, 32, 255]; // #202020 unified Mica-dark base
+const CARD_BG: Rgba = [43, 43, 43, 255]; // #2B2B2B LayerFillColorDefault
+const CARD_HOVER: Rgba = [50, 50, 50, 255]; // #323232 SubtleFillColorSecondary over card
+const CARD_BORDER: Rgba = [255, 255, 255, 14];
+const DIVIDER: Rgba = [255, 255, 255, 13];
+const CONTROL_BG: Rgba = [53, 53, 53, 255]; // #353535 ControlFillColorDefault
+const CONTROL_HOVER: Rgba = [62, 62, 62, 255]; // #3E3E3E ControlFillColorSecondary
+const CONTROL_BORDER: Rgba = [255, 255, 255, 22];
 const TEXT: Rgba = [255, 255, 255, 255];
-const DIM: Rgba = [255, 255, 255, 150];
-const MUTED: Rgba = [255, 255, 255, 105];
-const ACCENT: Rgba = [76, 194, 255, 255];
-const GREEN: Rgba = [48, 209, 88, 255];
-const CONTROL: Rgba = [255, 255, 255, 20];
-const CONTROL_HOVER: Rgba = [255, 255, 255, 34];
-const DANGER_HOVER: Rgba = [196, 43, 28, 210];
+const TEXT_SEC: Rgba = [207, 207, 207, 255];
+const TEXT_MUTED: Rgba = [158, 158, 158, 255];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -74,11 +75,11 @@ impl Tab {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Tab::Overview => "Bật tắt WinDock, khởi động cùng Windows và tích hợp hệ thống",
+            Tab::Overview => "Trạng thái WinDock, khởi động cùng Windows và tích hợp hệ thống",
             Tab::Dock => "Kích thước, hiệu ứng phóng to, nút Start, thùng rác và xem trước cửa sổ",
             Tab::MenuBar => "Thanh trên cùng, định dạng ngày giờ và quản lý icon khay hệ thống",
-            Tab::Pins => "Sắp xếp nhanh các ứng dụng đã ghim (cũng có thể kéo thả trực tiếp trên Dock)",
-            Tab::Displays => "Trạng thái màn hình đang kết nối và cách hiển thị trên nhiều màn hình",
+            Tab::Pins => "Sắp xếp ứng dụng đã ghim (cũng có thể kéo thả trực tiếp trên Dock)",
+            Tab::Displays => "Màn hình đang kết nối và cách hiển thị trên nhiều màn hình",
         }
     }
 
@@ -89,6 +90,16 @@ impl Tab {
             Tab::MenuBar => '\u{E700}',
             Tab::Pins => '\u{E718}',
             Tab::Displays => '\u{E7F4}',
+        }
+    }
+
+    fn icon_tint(self, accent: Rgba) -> Rgba {
+        match self {
+            Tab::Overview => accent,
+            Tab::Dock => [96, 205, 255, 255],
+            Tab::MenuBar => [76, 194, 255, 255],
+            Tab::Pins => [154, 168, 255, 255],
+            Tab::Displays => [92, 214, 214, 255],
         }
     }
 }
@@ -115,25 +126,44 @@ enum Field {
     TrashButton,
 }
 
+impl Field {
+    fn glyph(self) -> char {
+        match self {
+            Field::IconSize => '\u{E740}',
+            Field::IconGap => '\u{E8A9}',
+            Field::Magnification | Field::Magnify => '\u{E8A3}',
+            Field::DockOpacity | Field::MenubarOpacity => '\u{E790}',
+            Field::ShowRunning => '\u{E737}',
+            Field::Previews => '\u{E8B9}',
+            Field::MenubarHeight => '\u{E740}',
+            Field::TrayHost => '\u{EA8F}',
+            Field::DateFormat => '\u{E787}',
+            Field::TimeFormat => '\u{E823}',
+            Field::HideTaskbar => '\u{ED1A}',
+            Field::ReserveSpace => '\u{E740}',
+            Field::AllMonitors => '\u{E7F4}',
+            Field::DockAllWindows => '\u{E737}',
+            Field::StartButton => '\u{E80F}',
+            Field::TrashButton => '\u{E74D}',
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
     Section(String),
     Info(String),
-    HeroMaster,
-    AutostartSeg,
     Toggle(Field),
-    StartMenuToggle,
     Slider(Field),
     Choice(Field),
-    Elevation,
     Tray(usize),
     Pin(usize),
     MonitorInfo(usize),
-    QuickActions,
 }
 
 struct Row {
     kind: Kind,
+    icon: Option<char>,
     label: String,
     sub: String,
     y: f32,
@@ -159,7 +189,7 @@ enum Act {
     QuitApp,
 }
 
-/// Clickable hit target.
+/// Clickable hit target (content targets store un-scrolled content coordinates).
 struct Hot {
     rect: (f32, f32, f32, f32),
     act: Act,
@@ -171,12 +201,23 @@ enum HoverTarget {
     Content(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HomeColumns {
+    two_col: bool,
+    left_x: f32,
+    left_w: f32,
+    right_x: f32,
+    right_w: f32,
+    gutter: f32,
+}
+
 struct Settings {
     hwnd: HWND,
     cfg: Config,
     tab: Tab,
     autostart: Autostart,
     start_menu_shortcut: bool,
+    accent: Rgba,
     scale: f32,
     w: i32,
     h: i32,
@@ -220,13 +261,40 @@ fn finish_slider_drag(slider: &mut Option<Field>, pending_apply: &mut bool) -> b
     was_dragging
 }
 
-/// Geometry of the 2-column layout in physical px: `(sidebar_w, content_x, content_w)`.
+/// Geometry of the seamless 2-pane Windows 11 Settings layout in physical px:
+/// `(sidebar_w, content_x, content_w)`.
 fn pane_geometry(win_w: f32, scale: f32) -> (f32, f32, f32) {
-    let sidebar_w = (216.0 * scale).round();
-    let pad = (24.0 * scale).round();
+    let sidebar_w = (224.0 * scale).round();
+    let pad = (28.0 * scale).round();
     let content_x = sidebar_w + pad;
     let content_w = (win_w - sidebar_w - 2.0 * pad).max(200.0 * scale);
     (sidebar_w, content_x, content_w)
+}
+
+/// Responsive 2-column Bento geometry for the Windows 11 Home (`Tổng quan`) tab.
+fn home_columns(cx: f32, cw: f32, scale: f32) -> HomeColumns {
+    let gutter = (14.0 * scale).round();
+    if cw >= 580.0 * scale {
+        let left_w = ((cw - gutter) / 2.0).floor();
+        let right_w = cw - left_w - gutter;
+        HomeColumns {
+            two_col: true,
+            left_x: cx,
+            left_w,
+            right_x: cx + left_w + gutter,
+            right_w,
+            gutter,
+        }
+    } else {
+        HomeColumns {
+            two_col: false,
+            left_x: cx,
+            left_w: cw,
+            right_x: cx,
+            right_w: cw,
+            gutter,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- public
@@ -238,6 +306,7 @@ pub fn refresh_lists() {
             s.cfg = config::load();
             s.autostart = elevation::autostart();
             s.start_menu_shortcut = app_icon::start_menu_shortcut_exists();
+            s.accent = gfx::windows_accent();
             s.load_lists();
             s.build();
             s.render();
@@ -269,8 +338,8 @@ pub fn open() {
         if work.right <= work.left {
             work = mon;
         }
-        let cw = ((880.0 * scale) as i32).min(work.right - work.left - (48.0 * scale) as i32);
-        let ch = ((650.0 * scale) as i32).min(work.bottom - work.top - (60.0 * scale) as i32);
+        let cw = ((960.0 * scale) as i32).min(work.right - work.left - (48.0 * scale) as i32);
+        let ch = ((680.0 * scale) as i32).min(work.bottom - work.top - (60.0 * scale) as i32);
         let style = WS_OVERLAPPEDWINDOW;
         let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), (96.0 * scale) as u32);
@@ -293,7 +362,7 @@ pub fn open() {
         ) else {
             return;
         };
-        gfx::style_app_window(hwnd, [SIDEBAR_BG[0], SIDEBAR_BG[1], SIDEBAR_BG[2]]);
+        gfx::style_app_window(hwnd, [BASE_BG[0], BASE_BG[1], BASE_BG[2]]);
         let hicon_big = app_icon::create_hicon((32.0 * scale).round() as u32);
         let hicon_small = app_icon::create_hicon((16.0 * scale).round() as u32);
         if let Some(ic) = hicon_big {
@@ -314,6 +383,7 @@ pub fn open() {
             tab: Tab::Overview,
             autostart: elevation::autostart(),
             start_menu_shortcut: app_icon::start_menu_shortcut_exists(),
+            accent: gfx::windows_accent(),
             scale,
             w: actual_w,
             h: actual_h,
@@ -327,7 +397,7 @@ pub fn open() {
             slider: None,
             pending_apply: false,
             pm: None,
-            brand_icon: app_icon::render_pixmap((36.0 * scale).round() as u32),
+            brand_icon: app_icon::render_pixmap((40.0 * scale).round() as u32),
             hicon_big,
             hicon_small,
             tray: vec![],
@@ -390,8 +460,8 @@ fn option_label(fmt: &str, fixed: &str, time: bool) -> String {
 fn autostart_desc(a: Autostart) -> &'static str {
     match a {
         Autostart::Off => "Không tự chạy khi mở máy",
-        Autostart::Normal => "Tự chạy khi đăng nhập Windows (quyền người dùng thường)",
-        Autostart::Admin => "Tự chạy quyền quản trị qua Task Scheduler, không hiện hộp thoại UAC",
+        Autostart::Normal => "Tự chạy khi đăng nhập Windows (quyền thường)",
+        Autostart::Admin => "Tự chạy quyền quản trị qua Task Scheduler, không hiện UAC",
     }
 }
 
@@ -526,125 +596,208 @@ impl Settings {
         }
     }
 
-    /// Lay out rows for the active tab (content coordinates, starting below the tab header).
+    /// Lay out individual Windows 11 `SettingsCard` rows for detail tabs.
+    /// (`Tab::Overview` uses the dedicated 2-column Bento renderer.)
     fn build(&mut self) {
         let s = self.scale;
         let active = host::is_active();
+        if self.tab == Tab::Overview {
+            self.rows.clear();
+            return;
+        }
         struct Lay {
             rows: Vec<Row>,
             y: f32,
             s: f32,
         }
         impl Lay {
-            fn push(&mut self, kind: Kind, label: &str, sub: &str, h: f32) {
-                self.rows.push(Row { kind, label: label.into(), sub: sub.into(), y: self.y, h: h * self.s });
-                self.y += h * self.s;
+            fn section(&mut self, title: impl Into<String>) {
+                if !self.rows.is_empty() {
+                    self.y += 14.0 * self.s;
+                }
+                let h = 28.0 * self.s;
+                self.rows.push(Row {
+                    kind: Kind::Section(title.into()),
+                    icon: None,
+                    label: String::new(),
+                    sub: String::new(),
+                    y: self.y,
+                    h,
+                });
+                self.y += h + 4.0 * self.s;
             }
-            fn gap(&mut self, h: f32) {
-                self.y += h * self.s;
+            fn card(&mut self, kind: Kind, icon: Option<char>, label: &str, sub: &str, h: f32) {
+                let hp = h * self.s;
+                self.rows.push(Row { kind, icon, label: label.into(), sub: sub.into(), y: self.y, h: hp });
+                self.y += hp + 4.0 * self.s;
             }
         }
-        let mut lay = Lay { rows: vec![], y: 84.0 * s, s };
+        let mut lay = Lay { rows: vec![], y: 92.0 * s, s };
 
         match self.tab {
-            Tab::Overview => {
-                lay.push(Kind::HeroMaster, "Chế độ WinDock", "", 76.0);
-                lay.gap(10.0);
-
-                lay.push(Kind::Section("Khởi động".into()), "", "", 28.0);
-                lay.push(Kind::AutostartSeg, "Khởi động cùng Windows", autostart_desc(self.autostart), 68.0);
-                lay.gap(10.0);
-
-                lay.push(Kind::Section("Tích hợp Windows".into()), "", "", 28.0);
-                lay.push(Kind::Elevation, "Quyền quản trị", "", 58.0);
-                let tb_sub = if active {
-                    "Taskbar gốc trở lại ngay khi tạm tắt hoặc thoát WinDock"
-                } else {
-                    "Áp dụng khi bật WinDock (taskbar gốc đang hiển thị)"
-                };
-                let sp_sub = if active {
-                    "Cửa sổ phóng to không che mất Dock và Menu bar"
-                } else {
-                    "Áp dụng khi bật WinDock"
-                };
-                lay.push(Kind::Toggle(Field::HideTaskbar), "Ẩn taskbar gốc của Windows", tb_sub, 56.0);
-                lay.push(Kind::Toggle(Field::ReserveSpace), "Giữ chỗ trên màn hình", sp_sub, 56.0);
-                lay.push(
-                    Kind::StartMenuToggle,
-                    "Lối tắt trong Start Menu",
-                    "Tạo mục WinDock trong Start Menu để tìm và mở nhanh bất cứ lúc nào",
-                    56.0,
-                );
-                lay.gap(6.0);
-                lay.push(Kind::QuickActions, "", "", 48.0);
-            }
+            Tab::Overview => {}
             Tab::Dock => {
-                lay.push(Kind::Section("Kích thước & Giao diện".into()), "", "", 32.0);
-                lay.push(Kind::Slider(Field::IconSize), "Cỡ icon", "Kích thước mặc định của mỗi biểu tượng trên Dock", 62.0);
-                lay.push(Kind::Slider(Field::IconGap), "Khoảng cách giữa các icon", "", 58.0);
-                lay.push(Kind::Slider(Field::DockOpacity), "Độ đậm nền dock", "", 58.0);
-                lay.gap(12.0);
+                lay.section("Kích thước & Giao diện");
+                lay.card(
+                    Kind::Slider(Field::IconSize),
+                    Some(Field::IconSize.glyph()),
+                    "Cỡ icon",
+                    "Kích thước mặc định của mỗi biểu tượng trên Dock",
+                    64.0,
+                );
+                lay.card(
+                    Kind::Slider(Field::IconGap),
+                    Some(Field::IconGap.glyph()),
+                    "Khoảng cách giữa các icon",
+                    "Khoảng trống ngang giữa hai biểu tượng liền kề",
+                    62.0,
+                );
+                lay.card(
+                    Kind::Slider(Field::DockOpacity),
+                    Some(Field::DockOpacity.glyph()),
+                    "Độ đậm nền dock",
+                    "Điều chỉnh độ trong suốt của thanh nền Dock",
+                    62.0,
+                );
 
-                lay.push(Kind::Section("Thành phần".into()), "", "", 32.0);
-                lay.push(Kind::Toggle(Field::StartButton), "Nút Start", "Logo Windows ở đầu dock: bấm mở Start, chuột phải mở menu Win+X", 62.0);
-                lay.push(Kind::Toggle(Field::TrashButton), "Thùng rác", "Ở cuối dock: bấm để mở, thả file lên để chuyển vào thùng rác", 62.0);
-                lay.push(Kind::Toggle(Field::ShowRunning), "Hiện app đang chạy", "Hiển thị thêm những ứng dụng đang mở nhưng chưa ghim", 62.0);
-                lay.gap(12.0);
+                lay.section("Thành phần hiển thị");
+                lay.card(
+                    Kind::Toggle(Field::StartButton),
+                    Some(Field::StartButton.glyph()),
+                    "Nút Start",
+                    "Logo Windows ở đầu dock: bấm mở Start, chuột phải mở menu Win+X",
+                    64.0,
+                );
+                lay.card(
+                    Kind::Toggle(Field::TrashButton),
+                    Some(Field::TrashButton.glyph()),
+                    "Thùng rác",
+                    "Ở cuối dock: bấm để mở, kéo thả file vào để xóa",
+                    64.0,
+                );
+                lay.card(
+                    Kind::Toggle(Field::ShowRunning),
+                    Some(Field::ShowRunning.glyph()),
+                    "Hiện ứng dụng đang chạy",
+                    "Hiển thị thêm các cửa sổ đang mở chưa được ghim",
+                    64.0,
+                );
 
-                lay.push(Kind::Section("Hiệu ứng & Xem trước".into()), "", "", 32.0);
-                lay.push(Kind::Toggle(Field::Magnify), "Phóng to khi rê chuột", "Tắt để chỉ làm sáng ô icon như taskbar Windows 11", 62.0);
+                lay.section("Hiệu ứng & Xem trước");
+                lay.card(
+                    Kind::Toggle(Field::Magnify),
+                    Some(Field::Magnify.glyph()),
+                    "Phóng to khi rê chuột",
+                    "Tắt để chỉ làm sáng ô icon gọn như taskbar Windows 11",
+                    64.0,
+                );
                 if self.cfg.magnification > 1.001 {
-                    lay.push(Kind::Slider(Field::Magnification), "Mức phóng to", "", 58.0);
+                    lay.card(
+                        Kind::Slider(Field::Magnification),
+                        Some(Field::Magnification.glyph()),
+                        "Mức phóng to",
+                        "Tỉ lệ phóng đại tối đa khi di chuột qua biểu tượng",
+                        62.0,
+                    );
                 }
-                lay.push(Kind::Toggle(Field::Previews), "Xem trước cửa sổ", "Rê chuột lên icon để xem ảnh trực tiếp các cửa sổ đang mở", 62.0);
+                lay.card(
+                    Kind::Toggle(Field::Previews),
+                    Some(Field::Previews.glyph()),
+                    "Xem trước cửa sổ",
+                    "Rê chuột lên icon để xem ảnh trực tiếp các cửa sổ đang mở",
+                    64.0,
+                );
             }
             Tab::MenuBar => {
-                lay.push(Kind::Section("Giao diện & Đồng hồ".into()), "", "", 32.0);
-                lay.push(Kind::Slider(Field::MenubarHeight), "Chiều cao thanh", "", 58.0);
-                lay.push(Kind::Slider(Field::MenubarOpacity), "Độ đậm nền", "", 58.0);
-                lay.push(Kind::Choice(Field::DateFormat), "Định dạng ngày", "", 60.0);
-                lay.push(Kind::Choice(Field::TimeFormat), "Định dạng giờ", "", 60.0);
-                lay.gap(12.0);
+                lay.section("Thanh trên cùng & Đồng hồ");
+                lay.card(
+                    Kind::Slider(Field::MenubarHeight),
+                    Some(Field::MenubarHeight.glyph()),
+                    "Chiều cao thanh",
+                    "Độ cao của Menu bar ở cạnh trên màn hình",
+                    62.0,
+                );
+                lay.card(
+                    Kind::Slider(Field::MenubarOpacity),
+                    Some(Field::MenubarOpacity.glyph()),
+                    "Độ đậm nền",
+                    "Điều chỉnh độ trong suốt của nền Menu bar",
+                    62.0,
+                );
+                lay.card(
+                    Kind::Choice(Field::DateFormat),
+                    Some(Field::DateFormat.glyph()),
+                    "Định dạng ngày",
+                    "Cách hiển thị ngày ở góc phải Menu bar",
+                    62.0,
+                );
+                lay.card(
+                    Kind::Choice(Field::TimeFormat),
+                    Some(Field::TimeFormat.glyph()),
+                    "Định dạng giờ",
+                    "Cách hiển thị đồng hồ trên Menu bar",
+                    62.0,
+                );
 
-                lay.push(Kind::Section("Khay hệ thống".into()), "", "", 32.0);
-                lay.push(Kind::Toggle(Field::TrayHost), "Hiện icon khay hệ thống", "Đưa các icon khay (Zalo, Unikey, Drive…) lên Menu bar", 62.0);
+                lay.section("Khay hệ thống");
+                lay.card(
+                    Kind::Toggle(Field::TrayHost),
+                    Some(Field::TrayHost.glyph()),
+                    "Hiện icon khay hệ thống",
+                    "Đưa các icon khay (Zalo, Unikey, Drive…) lên Menu bar",
+                    64.0,
+                );
                 if !active {
-                    lay.push(
+                    lay.card(
                         Kind::Info("WinDock đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại WinDock.".into()),
+                        Some('\u{E946}'),
                         "",
                         "",
-                        50.0,
+                        54.0,
                     );
                 } else if !self.cfg.tray_host {
-                    lay.push(Kind::Info("Bật mục trên để chọn hiện hoặc ẩn từng icon khay.".into()), "", "", 48.0);
+                    lay.card(
+                        Kind::Info("Bật mục trên để chọn hiện hoặc ẩn từng icon khay.".into()),
+                        Some('\u{E946}'),
+                        "",
+                        "",
+                        52.0,
+                    );
                 } else if self.tray.is_empty() {
-                    lay.push(Kind::Info("Chưa ghi nhận icon khay nào trên Menu bar.".into()), "", "", 48.0);
+                    lay.card(
+                        Kind::Info("Chưa ghi nhận icon khay nào trên Menu bar.".into()),
+                        Some('\u{E946}'),
+                        "",
+                        "",
+                        52.0,
+                    );
                 } else {
                     for i in 0..self.tray.len() {
                         let (exe, tip, _) = &self.tray[i];
-                        lay.push(Kind::Tray(i), if tip.is_empty() { exe } else { tip }, exe, 54.0);
+                        lay.card(Kind::Tray(i), None, if tip.is_empty() { exe } else { tip }, exe, 58.0);
                     }
                 }
             }
             Tab::Pins => {
-                lay.push(Kind::Section(format!("Ứng dụng đã ghim ({})", self.pins.len())), "", "", 32.0);
+                lay.section(format!("Ứng dụng đã ghim ({})", self.pins.len()));
                 if self.pins.is_empty() {
-                    lay.push(
-                        Kind::Info("Chưa có app nào được ghim — chuột phải vào icon trên Dock rồi chọn \"Giữ trong Dock\".".into()),
+                    lay.card(
+                        Kind::Info("Chưa có ứng dụng nào được ghim — chuột phải vào icon trên Dock rồi chọn \"Giữ trong Dock\".".into()),
+                        Some('\u{E718}'),
                         "",
                         "",
-                        56.0,
+                        58.0,
                     );
                 } else {
                     for i in 0..self.pins.len() {
                         let (path, name, loc, _) = &self.pins[i];
                         let sub = pin_subtitle(path, loc.as_deref());
-                        lay.push(Kind::Pin(i), name, &sub, 56.0);
+                        lay.card(Kind::Pin(i), None, name, &sub, 60.0);
                     }
                 }
             }
             Tab::Displays => {
-                lay.push(Kind::Section(format!("Màn hình đang kết nối ({})", self.monitors.len())), "", "", 32.0);
+                lay.section(format!("Màn hình đang kết nối ({})", self.monitors.len()));
                 for i in 0..self.monitors.len() {
                     let m = &self.monitors[i];
                     let title = if m.primary {
@@ -659,35 +812,37 @@ impl Settings {
                         m.scale * 100.0,
                         m.device
                     );
-                    lay.push(Kind::MonitorInfo(i), &title, &sub, 58.0);
+                    lay.card(Kind::MonitorInfo(i), Some('\u{E7F4}'), &title, &sub, 62.0);
                 }
-                lay.gap(12.0);
 
-                lay.push(Kind::Section("Tuỳ chọn đa màn hình".into()), "", "", 32.0);
-                lay.push(
+                lay.section("Tuỳ chọn đa màn hình");
+                lay.card(
                     Kind::Toggle(Field::AllMonitors),
+                    Some(Field::AllMonitors.glyph()),
                     "Dock và Menu bar trên mọi màn hình",
                     "Tắt để chỉ hiển thị ở màn hình chính (đổi mục này sẽ tự khởi động lại WinDock)",
-                    64.0,
+                    66.0,
                 );
-                lay.push(
+                lay.card(
                     Kind::Toggle(Field::DockAllWindows),
-                    "Mỗi dock hiện app của mọi màn hình",
-                    "Tắt để mỗi dock chỉ hiện ứng dụng đang mở trên màn hình tương ứng",
-                    64.0,
+                    Some(Field::DockAllWindows.glyph()),
+                    "Mỗi dock hiện ứng dụng của mọi màn hình",
+                    "Tắt để mỗi dock chỉ hiện cửa sổ đang mở trên màn hình tương ứng",
+                    66.0,
                 );
                 if self.monitors.len() <= 1 {
-                    lay.push(
-                        Kind::Info("Hiện chỉ phát hiện 1 màn hình — cài đặt sẽ tự áp dụng ngay khi bạn cắm thêm màn hình phụ.".into()),
+                    lay.card(
+                        Kind::Info("Hiện chỉ phát hiện 1 màn hình — cài đặt sẽ tự áp dụng khi bạn cắm thêm màn hình phụ.".into()),
+                        Some('\u{E946}'),
                         "",
                         "",
-                        50.0,
+                        54.0,
                     );
                 }
             }
         }
 
-        self.content_h = lay.y + 20.0 * s;
+        self.content_h = lay.y + 24.0 * s;
         self.rows = lay.rows;
         self.clamp_scroll();
     }
@@ -710,416 +865,92 @@ impl Settings {
         let (sb_w, cx, cw) = pane_geometry(w as f32, s);
         let active = host::is_active();
         let elevated = elevation::is_elevated();
+        let accent = self.accent;
 
-        // 1) Content canvas background
-        gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, CANVAS_BG);
-
-        // 2) Scrollable content rows
-        let mut content_hots: Vec<Hot> = vec![];
-        let off = -self.scroll;
-        let fs = (13.5 * s).round();
-        let fs_sub = (11.5 * s).round();
-        let fs_sec = (12.5 * s).round();
-        let n = self.rows.len();
-
-        // Tab title header (scrolls cleanly with content)
-        let hy = 22.0 * s + off;
-        let title_fs = (21.0 * s).round();
-        gfx::draw_text(&mut pm, &fonts.bold, title_fs, cx, hy + title_fs, self.tab.title(), TEXT);
-        let sub_t = gfx::fit_text(&fonts.regular, fs_sub, self.tab.subtitle(), cw);
-        gfx::draw_text(&mut pm, &fonts.regular, fs_sub, cx, hy + title_fs + 20.0 * s, &sub_t, DIM);
+        // 1) Unified Windows 11 Mica-dark canvas (#202020) across the entire window
+        gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, BASE_BG);
 
         let hovered_content = match self.hover {
             Some(HoverTarget::Content(i)) => Some(i),
             _ => None,
         };
+        let mut content_hots: Vec<Hot> = vec![];
 
-        for ri in 0..n {
-            let (kind, label, sub, y0, rh) = {
-                let r = &self.rows[ri];
-                (r.kind.clone(), r.label.clone(), r.sub.clone(), r.y, r.h)
-            };
-            let y = y0 + off;
-            let in_card = !matches!(kind, Kind::Section(_) | Kind::QuickActions | Kind::HeroMaster);
-
-            if in_card {
-                let is_group_item = |k: &Kind| !matches!(k, Kind::Section(_) | Kind::QuickActions | Kind::HeroMaster);
-                let first = ri == 0 || !is_group_item(&self.rows[ri - 1].kind) || (y0 - (self.rows[ri - 1].y + self.rows[ri - 1].h)).abs() > 2.0 * s;
-                let last = ri + 1 >= n || !is_group_item(&self.rows[ri + 1].kind) || (self.rows[ri + 1].y - (y0 + rh)).abs() > 2.0 * s;
-                let r = 8.0 * s;
-                let top = if first { y } else { y - r };
-                let bot = if last { y + rh } else { y + rh + r };
-                if let Some(p) = gfx::rounded_rect(cx, top, cw, bot - top, r) {
-                    gfx::fill_path(&mut pm, &p, CARD_BG);
-                }
-                if !first {
-                    gfx::fill_rect(&mut pm, cx + 16.0 * s, y, cw - 32.0 * s, 1.0, DIVIDER);
-                }
-                if last {
-                    // Subtle outer outline around the whole card group
-                    let mut gi = ri;
-                    while gi > 0
-                        && is_group_item(&self.rows[gi - 1].kind)
-                        && (self.rows[gi].y - (self.rows[gi - 1].y + self.rows[gi - 1].h)).abs() <= 2.0 * s
-                    {
-                        gi -= 1;
-                    }
-                    let gy = self.rows[gi].y + off;
-                    let gh = (y0 + rh) - self.rows[gi].y;
-                    if let Some(p) = gfx::rounded_rect(cx + 0.5, gy + 0.5, cw - 1.0, gh - 1.0, r) {
-                        gfx::stroke_path(&mut pm, &p, CARD_BORDER, 1.0);
-                    }
-                }
-            }
-
-            let text_x = cx + 18.0 * s;
-            let mid = y + rh / 2.0;
-            let right = cx + cw - 18.0 * s;
-
-            let draw_label = |pm: &mut Pixmap, x: f32, max_w: f32| {
-                if sub.is_empty() {
-                    let t = gfx::fit_text(&fonts.regular, fs, &label, max_w);
-                    gfx::draw_text(pm, &fonts.regular, fs, x, mid + fs * 0.35, &t, TEXT);
-                } else {
-                    let t = gfx::fit_text(&fonts.regular, fs, &label, max_w);
-                    gfx::draw_text(pm, &fonts.regular, fs, x, mid - 3.0 * s, &t, TEXT);
-                    let t = gfx::fit_text(&fonts.regular, fs_sub, &sub, max_w);
-                    gfx::draw_text(pm, &fonts.regular, fs_sub, x, mid + fs_sub + 2.0 * s, &t, DIM);
-                }
-            };
-
-            match kind {
-                Kind::Section(title) => {
-                    gfx::draw_text(&mut pm, &fonts.bold, fs_sec, cx + 2.0 * s, y + rh - 9.0 * s, &title, DIM);
-                }
-                Kind::Info(msg) => {
-                    let t = gfx::fit_text(&fonts.regular, fs_sub, &msg, cw - 36.0 * s);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs_sub, text_x, mid + fs_sub * 0.35, &t, MUTED);
-                }
-                Kind::HeroMaster => {
-                    let hi_idx = content_hots.len();
-                    let hovered = hovered_content == Some(hi_idx);
-                    let bg = if active {
-                        if hovered { [44, 52, 52, 255] } else { [39, 47, 48, 255] }
-                    } else if hovered {
-                        [48, 48, 55, 255]
-                    } else {
-                        CARD_BG
-                    };
-                    let border = if active { [48, 209, 88, 90] } else { CARD_BORDER };
-                    if let Some(p) = gfx::rounded_rect(cx + 0.5, y + 0.5, cw - 1.0, rh - 1.0, 10.0 * s) {
-                        gfx::fill_path(&mut pm, &p, bg);
-                        gfx::stroke_path(&mut pm, &p, border, 1.0);
-                    }
-                    // Status dot + title
-                    let dot_col = if active { GREEN } else { [142, 142, 147, 255] };
-                    gfx::fill_circle(&mut pm, text_x + 5.0 * s, mid - 9.0 * s, 4.5 * s, dot_col);
-                    let title_f = (15.5 * s).round();
-                    gfx::draw_text(&mut pm, &fonts.bold, title_f, text_x + 18.0 * s, mid - 3.5 * s, &label, TEXT);
-                    let hsub = if active {
-                        "Dock và Menu bar đang bật — Tắt để quay về taskbar Explorer mặc định"
-                    } else {
-                        "Đang dùng taskbar Windows mặc định — Bật để hiển thị lại WinDock"
-                    };
-                    let t = gfx::fit_text(&fonts.regular, fs_sub, hsub, cw - 165.0 * s);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs_sub, text_x, mid + fs_sub + 5.0 * s, &t, DIM);
-
-                    // Prominent pill toggle
-                    draw_switch(&mut pm, right - 46.0 * s, mid, 46.0 * s, 24.0 * s, s, active, if active { GREEN } else { ACCENT });
-                    let st_lbl = if active { "Đang bật" } else { "Đang tắt" };
-                    let lw = gfx::text_width(&fonts.bold, fs_sub, st_lbl);
-                    gfx::draw_text(
-                        &mut pm,
-                        &fonts.bold,
-                        fs_sub,
-                        right - 56.0 * s - lw,
-                        mid + fs_sub * 0.35,
-                        st_lbl,
-                        if active { GREEN } else { DIM },
-                    );
-                    content_hots.push(Hot { rect: (cx, y0, cw, rh), act: Act::MasterToggle });
-                }
-                Kind::AutostartSeg => {
-                    let seg_w = (264.0 * s).min(cw * 0.48);
-                    draw_label(&mut pm, text_x, cw - seg_w - 48.0 * s);
-                    let sx = right - seg_w;
-                    let sh = 34.0 * s;
-                    let sy = mid - sh / 2.0;
-                    gfx::fill_rrect(&mut pm, sx, sy, seg_w, sh, 7.0 * s, SIDEBAR_BG);
-                    if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, seg_w - 1.0, sh - 1.0, 7.0 * s) {
-                        gfx::stroke_path(&mut pm, &p, CARD_BORDER, 1.0);
-                    }
-                    let opts = [
-                        (Autostart::Off, "Tắt"),
-                        (Autostart::Normal, "Thường"),
-                        (Autostart::Admin, "Quản trị"),
-                    ];
-                    let pad = 3.0 * s;
-                    let bw = (seg_w - 2.0 * pad) / 3.0;
-                    let bh = sh - 2.0 * pad;
-                    for (k, (mode, txt)) in opts.into_iter().enumerate() {
-                        let bx = sx + pad + k as f32 * bw;
-                        let by = sy + pad;
-                        let hi_idx = content_hots.len();
-                        let selected = self.autostart == mode;
-                        let hovered = hovered_content == Some(hi_idx);
-                        if selected {
-                            gfx::fill_rrect(&mut pm, bx, by, bw, bh, 5.0 * s, ACCENT);
-                        } else if hovered {
-                            gfx::fill_rrect(&mut pm, bx, by, bw, bh, 5.0 * s, CONTROL);
-                        }
-                        let font = if selected { &fonts.bold } else { &fonts.regular };
-                        let col = if selected { [14, 18, 24, 255] } else { TEXT };
-                        let tw = gfx::text_width(font, fs_sub, txt);
-                        gfx::draw_text(&mut pm, font, fs_sub, bx + (bw - tw) / 2.0, by + bh / 2.0 + fs_sub * 0.35, txt, col);
-                        content_hots.push(Hot { rect: (bx, by - off, bw, bh), act: Act::SetAutostart(mode) });
-                    }
-                }
-                Kind::Toggle(f) => {
-                    let hi_idx = content_hots.len();
-                    if hovered_content == Some(hi_idx) {
-                        gfx::fill_rect(&mut pm, cx + 1.0, y + 1.0, cw - 2.0, rh - 2.0, [255, 255, 255, 9]);
-                    }
-                    draw_label(&mut pm, text_x, cw - 124.0 * s);
-                    let on = self.toggle_value(f);
-                    draw_switch(&mut pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, ACCENT);
-                    let lbl = if on { "Bật" } else { "Tắt" };
-                    let lw = gfx::text_width(&fonts.regular, fs_sub, lbl);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs_sub, right - 52.0 * s - lw, mid + fs_sub * 0.35, lbl, DIM);
-                    content_hots.push(Hot { rect: (cx, y0, cw, rh), act: Act::Toggle(f) });
-                }
-                Kind::StartMenuToggle => {
-                    let hi_idx = content_hots.len();
-                    if hovered_content == Some(hi_idx) {
-                        gfx::fill_rect(&mut pm, cx + 1.0, y + 1.0, cw - 2.0, rh - 2.0, [255, 255, 255, 9]);
-                    }
-                    draw_label(&mut pm, text_x, cw - 124.0 * s);
-                    let on = self.start_menu_shortcut;
-                    draw_switch(&mut pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, ACCENT);
-                    let lbl = if on { "Đã tạo" } else { "Chưa có" };
-                    let lw = gfx::text_width(&fonts.regular, fs_sub, lbl);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs_sub, right - 52.0 * s - lw, mid + fs_sub * 0.35, lbl, DIM);
-                    content_hots.push(Hot { rect: (cx, y0, cw, rh), act: Act::ToggleStartMenu });
-                }
-                Kind::Slider(f) => {
-                    let track_w = (200.0 * s).min(cw * 0.36);
-                    draw_label(&mut pm, text_x, cw - track_w - 110.0 * s);
-                    let (lo, hi, _) = Self::range(f);
-                    let v = self.value(f);
-                    let tx = right - track_w;
-                    let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-                    let hi_idx = content_hots.len();
-                    let active_knob = self.slider == Some(f) || hovered_content == Some(hi_idx);
-                    gfx::fill_rrect(&mut pm, tx, mid - 2.0 * s, track_w, 4.0 * s, 2.0 * s, [255, 255, 255, 55]);
-                    gfx::fill_rrect(&mut pm, tx, mid - 2.0 * s, track_w * t, 4.0 * s, 2.0 * s, ACCENT);
-                    let kx = tx + track_w * t;
-                    gfx::fill_circle(&mut pm, kx, mid, if active_knob { 10.5 * s } else { 9.5 * s }, [66, 66, 74, 255]);
-                    gfx::fill_circle(&mut pm, kx, mid, if active_knob { 6.5 * s } else { 5.5 * s }, ACCENT);
-                    let vt = self.value_text(f);
-                    let vw = gfx::text_width(&fonts.regular, fs_sub, &vt);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs_sub, tx - 16.0 * s - vw, mid + fs_sub * 0.35, &vt, DIM);
-                    content_hots.push(Hot { rect: (tx - 12.0 * s, y0, track_w + 24.0 * s, rh), act: Act::Slider(f) });
-                }
-                Kind::Choice(f) => {
-                    let txt = self.choice_text(f);
-                    let bw = (gfx::text_width(&fonts.regular, fs_sub, &txt) + 44.0 * s).max(165.0 * s).min(cw * 0.50);
-                    draw_label(&mut pm, text_x, cw - bw - 48.0 * s);
-                    let (bx, bh) = (right - bw, 32.0 * s);
-                    let by = mid - bh / 2.0;
-                    let hi_idx = content_hots.len();
-                    let bg = if hovered_content == Some(hi_idx) { CONTROL_HOVER } else { CONTROL };
-                    gfx::fill_rrect(&mut pm, bx, by, bw, bh, 6.0 * s, bg);
-                    let t = gfx::fit_text(&fonts.regular, fs_sub, &txt, bw - 34.0 * s);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs_sub, bx + 12.0 * s, mid + fs_sub * 0.35, &t, TEXT);
-                    if let Some(icons) = &fonts.icons {
-                        gfx::draw_glyph_centered(&mut pm, icons, (10.0 * s).round(), '\u{E70D}', bx + bw - 14.0 * s, mid, DIM);
-                    }
-                    content_hots.push(Hot { rect: (bx, by - off, bw, bh), act: Act::Choice(f) });
-                }
-                Kind::Elevation => {
-                    let esub = if elevated {
-                        "Đang chạy quyền quản trị — nhận đủ icon khay của app quyền admin (PowerToys…)"
-                    } else {
-                        "Cần để nhận icon khay của app quyền admin như PowerToys"
-                    };
-                    let btn_txt = "Chạy lại với quyền quản trị";
-                    let bw = if elevated { 0.0 } else { gfx::text_width(&fonts.regular, fs_sub, btn_txt) + 26.0 * s };
-                    let tmax = cw - 36.0 * s - if elevated { 76.0 * s } else { bw + 20.0 * s };
-                    let t = gfx::fit_text(&fonts.regular, fs, &label, tmax);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs, text_x, mid - 3.0 * s, &t, TEXT);
-                    let t = gfx::fit_text(&fonts.regular, fs_sub, esub, tmax);
-                    gfx::draw_text(&mut pm, &fonts.regular, fs_sub, text_x, mid + fs_sub + 2.0 * s, &t, DIM);
-                    if elevated {
-                        let pill_w = 72.0 * s;
-                        let pill_h = 24.0 * s;
-                        gfx::fill_rrect(&mut pm, right - pill_w, mid - pill_h / 2.0, pill_w, pill_h, pill_h / 2.0, [48, 209, 88, 30]);
-                        let tw = gfx::text_width(&fonts.bold, fs_sub, "Admin");
-                        gfx::draw_text(&mut pm, &fonts.bold, fs_sub, right - pill_w + (pill_w - tw) / 2.0, mid + fs_sub * 0.35, "Admin", GREEN);
-                    } else {
-                        let (bx, bh) = (right - bw, 32.0 * s);
-                        let by = mid - bh / 2.0;
-                        let hi_idx = content_hots.len();
-                        let bg = if hovered_content == Some(hi_idx) { CONTROL_HOVER } else { CONTROL };
-                        gfx::fill_rrect(&mut pm, bx, by, bw, bh, 6.0 * s, bg);
-                        gfx::draw_text(&mut pm, &fonts.regular, fs_sub, bx + 13.0 * s, mid + fs_sub * 0.35, btn_txt, TEXT);
-                        content_hots.push(Hot { rect: (bx, by - off, bw, bh), act: Act::RunElevated });
-                    }
-                }
-                Kind::Tray(i) => {
-                    let hi_idx = content_hots.len();
-                    if hovered_content == Some(hi_idx) {
-                        gfx::fill_rect(&mut pm, cx + 1.0, y + 1.0, cw - 2.0, rh - 2.0, [255, 255, 255, 9]);
-                    }
-                    let (exe, _, icon) = &self.tray[i];
-                    let isz = (20.0 * s).round();
-                    if let Some(img) = icon {
-                        gfx::draw_image(&mut pm, img, text_x, mid - isz / 2.0, isz, 1.0);
-                    }
-                    draw_label(&mut pm, text_x + isz + 12.0 * s, cw - 130.0 * s);
-                    let on = !self.cfg.tray_hidden.iter().any(|h| h.eq_ignore_ascii_case(exe));
-                    draw_switch(&mut pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, ACCENT);
-                    content_hots.push(Hot { rect: (cx, y0, cw, rh), act: Act::TrayToggle(exe.clone()) });
-                }
-                Kind::Pin(i) => {
-                    let isz = (24.0 * s).round();
-                    if let Some(set) = &self.pins[i].3 {
-                        gfx::draw_image(&mut pm, set.best_for(isz), text_x, mid - isz / 2.0, isz, 1.0);
-                    }
-                    let has_loc = self.pins[i].2.is_some();
-                    let bs = 30.0 * s;
-                    let gap = 6.0 * s;
-                    let btn_count = if has_loc { 4 } else { 3 };
-                    draw_label(&mut pm, text_x + isz + 14.0 * s, cw - isz - 48.0 * s - btn_count as f32 * (bs + gap));
-
-                    let mut btns: Vec<(char, Act, bool, bool)> = vec![
-                        ('\u{E70E}', Act::PinMove(i, -1), i == 0, false),
-                        ('\u{E70D}', Act::PinMove(i, 1), i + 1 == self.pins.len(), false),
-                    ];
-                    if has_loc {
-                        btns.push(('\u{E8DA}', Act::PinOpenLocation(i), false, false));
-                    }
-                    btns.push(('\u{E711}', Act::PinRemove(i), false, true));
-
-                    let total_b = btns.len();
-                    for (k, (g, act, disabled, danger)) in btns.into_iter().enumerate() {
-                        let bx = right - bs * (total_b - k) as f32 - gap * (total_b - 1 - k) as f32;
-                        let by = mid - bs / 2.0;
-                        let hi_idx = content_hots.len();
-                        let hovered = !disabled && hovered_content == Some(hi_idx);
-                        let bg = if disabled {
-                            [255, 255, 255, 10]
-                        } else if hovered && danger {
-                            DANGER_HOVER
-                        } else if hovered {
-                            CONTROL_HOVER
-                        } else {
-                            CONTROL
-                        };
-                        gfx::fill_rrect(&mut pm, bx, by, bs, bs, 6.0 * s, bg);
-                        let col = if disabled { [255, 255, 255, 55] } else { TEXT };
-                        if let Some(icons) = &fonts.icons {
-                            gfx::draw_glyph_centered(&mut pm, icons, (11.5 * s).round(), g, bx + bs / 2.0, mid, col);
-                        }
-                        if !disabled {
-                            content_hots.push(Hot { rect: (bx, by - off, bs, bs), act });
-                        }
-                    }
-                }
-                Kind::MonitorInfo(_) => {
-                    if let Some(icons) = &fonts.icons {
-                        gfx::draw_glyph_centered(&mut pm, icons, (18.0 * s).round(), '\u{E7F4}', text_x + 10.0 * s, mid, ACCENT);
-                    }
-                    draw_label(&mut pm, text_x + 32.0 * s, cw - 60.0 * s);
-                }
-                Kind::QuickActions => {
-                    let mut bx = cx;
-                    for (txt, act) in [("Khởi động lại WinDock", Act::Restart), ("Mở file cấu hình", Act::OpenConfig)] {
-                        let bw = gfx::text_width(&fonts.regular, fs_sub, txt) + 28.0 * s;
-                        let (by, bh) = (y + 10.0 * s, 34.0 * s);
-                        let hi_idx = content_hots.len();
-                        let bg = if hovered_content == Some(hi_idx) { CONTROL_HOVER } else { CONTROL };
-                        gfx::fill_rrect(&mut pm, bx, by, bw, bh, 6.0 * s, bg);
-                        gfx::draw_text(&mut pm, &fonts.regular, fs_sub, bx + 14.0 * s, by + bh / 2.0 + fs_sub * 0.35, txt, TEXT);
-                        content_hots.push(Hot { rect: (bx, by - off, bw, bh), act });
-                        bx += bw + 10.0 * s;
-                    }
-                }
-            }
+        // 2) Right Content Area
+        if self.tab == Tab::Overview {
+            let total_h = self.render_home(&mut pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
+            self.content_h = total_h;
+            self.clamp_scroll();
+        } else {
+            self.render_detail_rows(&mut pm, cx, cw, accent, hovered_content, &mut content_hots);
         }
 
-        // Scrollbar on content pane right edge
+        // Subtle Windows 11 thin scrollbar on right edge
         if self.content_h > h as f32 {
             let frac = h as f32 / self.content_h;
-            let bar_h = (h as f32 * frac).max(32.0 * s);
+            let bar_h = (h as f32 * frac).max(34.0 * s);
             let bar_y = (self.scroll / (self.content_h - h as f32)) * (h as f32 - bar_h);
-            gfx::fill_rrect(&mut pm, w as f32 - 6.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, [255, 255, 255, 72]);
+            gfx::fill_rrect(&mut pm, w as f32 - 6.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, [255, 255, 255, 76]);
         }
 
-        // 3) Fixed Left Sidebar (drawn after content so it forms a clean visual boundary)
-        gfx::fill_rect(&mut pm, 0.0, 0.0, sb_w, h as f32, SIDEBAR_BG);
-        gfx::fill_rect(&mut pm, sb_w - 1.0, 0.0, 1.0, h as f32, DIVIDER);
+        // 3) Seamless Left NavigationView (exact #202020 base, no vertical divider line)
+        gfx::fill_rect(&mut pm, 0.0, 0.0, sb_w, h as f32, BASE_BG);
 
         let mut sidebar_hots: Vec<Hot> = vec![];
         let hovered_sidebar = match self.hover {
             Some(HoverTarget::Sidebar(i)) => Some(i),
             _ => None,
         };
+        let fs = (13.5 * s).round();
+        let fs_sub = (11.5 * s).round();
 
-        // Brand Header
-        let pad_x = 16.0 * s;
-        let isz = (34.0 * s).round();
-        gfx::draw_image(&mut pm, &self.brand_icon, pad_x, 18.0 * s, isz, 1.0);
-        let brand_fs = (16.0 * s).round();
-        gfx::draw_text(&mut pm, &fonts.bold, brand_fs, pad_x + isz + 10.0 * s, 34.0 * s, "WinDock", TEXT);
-        gfx::draw_text(&mut pm, &fonts.regular, (11.0 * s).round(), pad_x + isz + 10.0 * s, 49.0 * s, "v0.1.0", MUTED);
-
-        // Live Status Pill (+ Admin chip)
-        let pill_y = 64.0 * s;
-        let pill_h = 24.0 * s;
-        let (pill_bg, dot_col, st_txt, st_col) = if active {
-            ([48, 209, 88, 28], GREEN, "Đang hoạt động", GREEN)
-        } else {
-            ([255, 255, 255, 16], [142, 142, 147, 255], "Đang tạm tắt", DIM)
+        // App identity block (mirrors Windows 11 Settings profile header)
+        let pad_x = 18.0 * s;
+        let isz = (38.0 * s).round();
+        gfx::fill_circle(&mut pm, pad_x + isz / 2.0, 20.0 * s + isz / 2.0, isz / 2.0 + 2.0 * s, [255, 255, 255, 10]);
+        gfx::draw_image(&mut pm, &self.brand_icon, pad_x, 20.0 * s, isz, 1.0);
+        let brand_x = pad_x + isz + 12.0 * s;
+        let brand_max = (sb_w - brand_x - 12.0 * s).max(40.0 * s);
+        gfx::draw_text(&mut pm, &fonts.bold, (14.5 * s).round(), brand_x, 36.0 * s, "WinDock", TEXT);
+        let status_line = match (active, elevated) {
+            (true, true) => "Đang hoạt động · Admin",
+            (true, false) => "Đang hoạt động",
+            (false, true) => "Đang tạm tắt · Admin",
+            (false, false) => "Đang tạm tắt",
         };
-        let st_fs = (11.0 * s).round();
-        let pill_w = gfx::text_width(&fonts.bold, st_fs, st_txt) + 26.0 * s;
-        gfx::fill_rrect(&mut pm, pad_x, pill_y, pill_w, pill_h, pill_h / 2.0, pill_bg);
-        gfx::fill_circle(&mut pm, pad_x + 10.0 * s, pill_y + pill_h / 2.0, 3.2 * s, dot_col);
-        gfx::draw_text(&mut pm, &fonts.bold, st_fs, pad_x + 18.0 * s, pill_y + pill_h / 2.0 + st_fs * 0.35, st_txt, st_col);
+        let status_fit = gfx::fit_text(&fonts.regular, fs_sub, status_line, brand_max);
+        gfx::draw_text(&mut pm, &fonts.regular, fs_sub, brand_x, 53.0 * s, &status_fit, TEXT_MUTED);
 
-        if elevated {
-            let ax = pad_x + pill_w + 6.0 * s;
-            let aw = (sb_w - ax - 12.0 * s).min(48.0 * s);
-            if aw > 36.0 * s {
-                gfx::fill_rrect(&mut pm, ax, pill_y, aw, pill_h, pill_h / 2.0, [76, 194, 255, 28]);
-                let aw_t = gfx::text_width(&fonts.bold, st_fs, "Admin");
-                gfx::draw_text(&mut pm, &fonts.bold, st_fs, ax + (aw - aw_t) / 2.0, pill_y + pill_h / 2.0 + st_fs * 0.35, "Admin", ACCENT);
-            }
-        }
-
-        // Navigation Tabs
-        let mut ty = 104.0 * s;
+        // NavigationView items
+        let mut ty = 80.0 * s;
         let tab_h = 38.0 * s;
-        let tab_w = sb_w - 20.0 * s;
+        let tab_x = 12.0 * s;
+        let tab_w = sb_w - 24.0 * s;
         for tab in Tab::ALL {
             let hi_idx = sidebar_hots.len();
             let selected = self.tab == tab;
             let hovered = hovered_sidebar == Some(hi_idx);
             if selected {
-                gfx::fill_rrect(&mut pm, 10.0 * s, ty, tab_w, tab_h, 7.0 * s, [255, 255, 255, 22]);
-                gfx::fill_rrect(&mut pm, 10.0 * s, ty + 9.0 * s, 3.0 * s, tab_h - 18.0 * s, 1.5 * s, ACCENT);
+                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 5.0 * s, [255, 255, 255, 16]);
+                gfx::fill_rrect(&mut pm, tab_x, ty + (tab_h - 16.0 * s) / 2.0, 3.0 * s, 16.0 * s, 1.5 * s, accent);
             } else if hovered {
-                gfx::fill_rrect(&mut pm, 10.0 * s, ty, tab_w, tab_h, 7.0 * s, [255, 255, 255, 12]);
+                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 5.0 * s, [255, 255, 255, 10]);
             }
-            let ic_col = if selected { ACCENT } else { DIM };
             if let Some(icons) = &fonts.icons {
-                gfx::draw_glyph_centered(&mut pm, icons, (14.5 * s).round(), tab.glyph(), 30.0 * s, ty + tab_h / 2.0, ic_col);
+                gfx::draw_glyph_centered(
+                    &mut pm,
+                    icons,
+                    (15.0 * s).round(),
+                    tab.glyph(),
+                    tab_x + 20.0 * s,
+                    ty + tab_h / 2.0,
+                    tab.icon_tint(accent),
+                );
             }
             let font = if selected { &fonts.bold } else { &fonts.regular };
-            let tcol = if selected { TEXT } else { [255, 255, 255, 200] };
-            gfx::draw_text(&mut pm, font, fs, 48.0 * s, ty + tab_h / 2.0 + fs * 0.35, tab.title(), tcol);
+            let tcol = if selected { TEXT } else { [240, 240, 240, 255] };
+            gfx::draw_text(&mut pm, font, fs, tab_x + 40.0 * s, ty + tab_h / 2.0 + fs * 0.35, tab.title(), tcol);
 
-            // Subtle count badge for Pins and Displays
             let badge_count = match tab {
                 Tab::Pins if !self.pins.is_empty() => Some(self.pins.len()),
                 Tab::Displays if !self.monitors.is_empty() => Some(self.monitors.len()),
@@ -1127,41 +958,35 @@ impl Settings {
             };
             if let Some(cnt) = badge_count {
                 let ctxt = cnt.to_string();
-                let bw = (gfx::text_width(&fonts.regular, st_fs, &ctxt) + 12.0 * s).max(22.0 * s);
-                let bh = 18.0 * s;
-                let bx = 10.0 * s + tab_w - bw - 8.0 * s;
-                let by = ty + (tab_h - bh) / 2.0;
-                gfx::fill_rrect(&mut pm, bx, by, bw, bh, bh / 2.0, [255, 255, 255, 18]);
-                let tw = gfx::text_width(&fonts.regular, st_fs, &ctxt);
-                gfx::draw_text(&mut pm, &fonts.regular, st_fs, bx + (bw - tw) / 2.0, by + bh / 2.0 + st_fs * 0.35, &ctxt, DIM);
+                let tw = gfx::text_width(&fonts.regular, fs_sub, &ctxt);
+                gfx::draw_text(&mut pm, &fonts.regular, fs_sub, tab_x + tab_w - tw - 10.0 * s, ty + tab_h / 2.0 + fs_sub * 0.35, &ctxt, TEXT_MUTED);
             }
 
-            sidebar_hots.push(Hot { rect: (10.0 * s, ty, tab_w, tab_h), act: Act::SelectTab(tab) });
-            ty += tab_h + 5.0 * s;
+            sidebar_hots.push(Hot { rect: (tab_x, ty, tab_w, tab_h), act: Act::SelectTab(tab) });
+            ty += tab_h + 4.0 * s;
         }
 
-        // Sidebar Footer Utilities
+        // Bottom neutral utility links (no red danger highlight)
         let foot_h = 34.0 * s;
         let quit_y = h as f32 - 14.0 * s - foot_h;
         let cfg_y = quit_y - foot_h - 4.0 * s;
-        gfx::fill_rect(&mut pm, 14.0 * s, cfg_y - 10.0 * s, sb_w - 28.0 * s, 1.0, DIVIDER);
+        gfx::fill_rect(&mut pm, tab_x + 4.0 * s, cfg_y - 10.0 * s, tab_w - 8.0 * s, 1.0, DIVIDER);
 
-        for (y_pos, glyph, txt, act, danger) in [
-            (cfg_y, '\u{E8A5}', "Mở file cấu hình", Act::OpenConfig, false),
-            (quit_y, '\u{E7E8}', "Thoát hoàn toàn", Act::QuitApp, true),
+        for (y_pos, glyph, txt, act) in [
+            (cfg_y, '\u{E8A5}', "Mở file cấu hình", Act::OpenConfig),
+            (quit_y, '\u{E7E8}', "Thoát WinDock", Act::QuitApp),
         ] {
             let hi_idx = sidebar_hots.len();
             let hovered = hovered_sidebar == Some(hi_idx);
             if hovered {
-                let bg = if danger { DANGER_HOVER } else { [255, 255, 255, 16] };
-                gfx::fill_rrect(&mut pm, 10.0 * s, y_pos, tab_w, foot_h, 6.0 * s, bg);
+                gfx::fill_rrect(&mut pm, tab_x, y_pos, tab_w, foot_h, 5.0 * s, [255, 255, 255, 12]);
             }
-            let col = if hovered && danger { TEXT } else if danger { [255, 120, 110, 220] } else { DIM };
+            let col = if hovered { TEXT } else { TEXT_SEC };
             if let Some(icons) = &fonts.icons {
-                gfx::draw_glyph_centered(&mut pm, icons, (13.0 * s).round(), glyph, 28.0 * s, y_pos + foot_h / 2.0, col);
+                gfx::draw_glyph_centered(&mut pm, icons, (13.5 * s).round(), glyph, tab_x + 20.0 * s, y_pos + foot_h / 2.0, TEXT_MUTED);
             }
-            gfx::draw_text(&mut pm, &fonts.regular, fs_sub, 44.0 * s, y_pos + foot_h / 2.0 + fs_sub * 0.35, txt, col);
-            sidebar_hots.push(Hot { rect: (10.0 * s, y_pos, tab_w, foot_h), act });
+            gfx::draw_text(&mut pm, &fonts.regular, (12.5 * s).round(), tab_x + 40.0 * s, y_pos + foot_h / 2.0 + 12.5 * s * 0.35, txt, col);
+            sidebar_hots.push(Hot { rect: (tab_x, y_pos, tab_w, foot_h), act });
         }
 
         self.sidebar_hots = sidebar_hots;
@@ -1169,6 +994,525 @@ impl Settings {
         self.pm = Some(pm);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Windows 11 Settings Home (`Tổng quan`): top hero summary strip + 2-column Bento cards.
+    #[allow(clippy::too_many_arguments)]
+    fn render_home(
+        &self,
+        pm: &mut Pixmap,
+        cx: f32,
+        cw: f32,
+        active: bool,
+        elevated: bool,
+        accent: Rgba,
+        hovered_content: Option<usize>,
+        hots: &mut Vec<Hot>,
+    ) -> f32 {
+        let s = self.scale;
+        let fonts = gfx::fonts();
+        let off = -self.scroll;
+        let fs = (13.5 * s).round();
+        let fs_sub = (11.5 * s).round();
+        let card_title_fs = (16.5 * s).round();
+
+        // Page Title ("Tổng quan")
+        let title_fs = (26.0 * s).round();
+        let title_y0 = 20.0 * s;
+        gfx::draw_text(pm, &fonts.bold, title_fs, cx, title_y0 + off + title_fs, self.tab.title(), TEXT);
+
+        // ---- Top Hero Summary Strip (mirrors Windows 11 Settings Home header strip)
+        let hero_y0 = 68.0 * s;
+        let hero_h = 68.0 * s;
+        let hero_y = hero_y0 + off;
+        let thumb_w = 108.0 * s;
+        let thumb_h = 64.0 * s;
+        draw_desktop_preview(pm, cx, hero_y + 2.0 * s, thumb_w, thumb_h, s, active, accent);
+
+        let info_x = cx + thumb_w + 16.0 * s;
+        let cols = home_columns(cx, cw, s);
+        let info_max = if cols.two_col { (cols.right_x - info_x - 14.0 * s).max(120.0 * s) } else { (cw - thumb_w - 20.0 * s).max(120.0 * s) };
+        gfx::draw_text(pm, &fonts.bold, (16.5 * s).round(), info_x, hero_y + 20.0 * s, "WinDock", TEXT);
+        let hero_sub = if active {
+            "Đang hoạt động · Phiên bản 0.1.0"
+        } else {
+            "Đang tạm tắt · Taskbar Windows mặc định"
+        };
+        let hs_fit = gfx::fit_text(&fonts.regular, fs_sub, hero_sub, info_max);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, info_x, hero_y + 39.0 * s, &hs_fit, TEXT_SEC);
+
+        // Accent quick action link (like "Rename" link in Win11 Home)
+        let link_txt = if active { "Tạm tắt WinDock" } else { "Bật lại WinDock" };
+        let link_w = gfx::text_width(&fonts.regular, fs_sub, link_txt);
+        let link_idx = hots.len();
+        let link_hov = hovered_content == Some(link_idx);
+        let link_y = hero_y + 57.0 * s;
+        gfx::draw_text(pm, &fonts.regular, fs_sub, info_x, link_y, link_txt, accent);
+        if link_hov {
+            gfx::fill_rect(pm, info_x, link_y + 2.0 * s, link_w, 1.0 * s, accent);
+        }
+        hots.push(Hot { rect: (info_x - 2.0 * s, hero_y0 + 44.0 * s, link_w + 8.0 * s, 20.0 * s), act: Act::MasterToggle });
+
+        // Right-side compact status tiles (mirrors Wi-Fi & Windows Update tiles in Win11 Home)
+        if cols.two_col {
+            let tile_gap = 12.0 * s;
+            let tile_w = ((cols.right_w - tile_gap) / 2.0).floor();
+            let tile_h = 54.0 * s;
+            let tile_y0 = hero_y0 + 7.0 * s;
+            let tile_y = tile_y0 + off;
+
+            let tiles: [(char, &str, &str, bool, Option<Act>); 2] = [
+                (
+                    '\u{E7E8}',
+                    "Chế độ WinDock",
+                    if active { "Đang bật" } else { "Đang tắt" },
+                    active,
+                    Some(Act::MasterToggle),
+                ),
+                (
+                    '\u{EA18}',
+                    "Quyền quản trị",
+                    if elevated { "Đang chạy Admin" } else { "Nâng quyền Admin" },
+                    elevated,
+                    (!elevated).then_some(Act::RunElevated),
+                ),
+            ];
+            for (ti, (glyph, t_title, t_sub, lit, act)) in tiles.into_iter().enumerate() {
+                let tx = cols.right_x + ti as f32 * (tile_w + tile_gap);
+                let hi_idx = hots.len();
+                let hovered = act.is_some() && hovered_content == Some(hi_idx);
+                if hovered {
+                    gfx::fill_rrect(pm, tx, tile_y, tile_w, tile_h, 6.0 * s, [255, 255, 255, 10]);
+                }
+                if let Some(icons) = &fonts.icons {
+                    gfx::draw_glyph_centered(
+                        pm,
+                        icons,
+                        (18.0 * s).round(),
+                        glyph,
+                        tx + 18.0 * s,
+                        tile_y + tile_h / 2.0,
+                        if lit { accent } else { TEXT_MUTED },
+                    );
+                }
+                let ttx = tx + 36.0 * s;
+                let tmax = (tile_w - 42.0 * s).max(40.0 * s);
+                let tt = gfx::fit_text(&fonts.bold, (12.5 * s).round(), t_title, tmax);
+                let ts = gfx::fit_text(&fonts.regular, fs_sub, t_sub, tmax);
+                gfx::draw_text(pm, &fonts.bold, (12.5 * s).round(), ttx, tile_y + tile_h / 2.0 - 2.0 * s, &tt, TEXT);
+                gfx::draw_text(pm, &fonts.regular, fs_sub, ttx, tile_y + tile_h / 2.0 + 13.0 * s, &ts, TEXT_MUTED);
+                if let Some(a) = act {
+                    hots.push(Hot { rect: (tx, tile_y0, tile_w, tile_h), act: a });
+                }
+            }
+        }
+
+        // ---- Bento Grid Start
+        let grid_y0 = hero_y0 + hero_h + 18.0 * s;
+        let card_r = 8.0 * s;
+        let hdr_h = 68.0 * s;
+
+        // ==== LEFT COLUMN: Card 1 ("Cài đặt đề xuất") + Card 2 ("Tác vụ nhanh")
+        let mut ly0 = grid_y0;
+        let rec_row_h = 58.0 * s;
+        let rec_rows: [(char, &str, String, Tab); 4] = [
+            (
+                Tab::Dock.glyph(),
+                "Dock",
+                format!(
+                    "Cỡ icon {} px · {}",
+                    self.cfg.icon_size.round(),
+                    if self.cfg.magnification > 1.001 { "Phóng to Bật" } else { "Phóng to Tắt" }
+                ),
+                Tab::Dock,
+            ),
+            (
+                Tab::MenuBar.glyph(),
+                "Menu bar",
+                format!(
+                    "Cao {} px · Khay hệ thống {}",
+                    self.cfg.menubar_height.round(),
+                    if self.cfg.tray_host { "Bật" } else { "Tắt" }
+                ),
+                Tab::MenuBar,
+            ),
+            (Tab::Pins.glyph(), "App đã ghim", format!("{} ứng dụng đang ghim trên Dock", self.pins.len()), Tab::Pins),
+            (Tab::Displays.glyph(), "Màn hình", format!("{} màn hình đang kết nối", self.monitors.len()), Tab::Displays),
+        ];
+        let rec_h = hdr_h + rec_rows.len() as f32 * rec_row_h;
+        draw_card_box(pm, cols.left_x, ly0 + off, cols.left_w, rec_h, card_r);
+        gfx::draw_text(pm, &fonts.bold, card_title_fs, cols.left_x + 20.0 * s, ly0 + off + 30.0 * s, "Cài đặt đề xuất", TEXT);
+        let rec_sub = gfx::fit_text(&fonts.regular, fs_sub, "Truy cập nhanh các tùy chỉnh thường dùng", cols.left_w - 40.0 * s);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, cols.left_x + 20.0 * s, ly0 + off + 50.0 * s, &rec_sub, TEXT_MUTED);
+
+        for (i, (glyph, title, sub, target_tab)) in rec_rows.into_iter().enumerate() {
+            let ry0 = ly0 + hdr_h + i as f32 * rec_row_h;
+            let ry = ry0 + off;
+            let hi_idx = hots.len();
+            let hovered = hovered_content == Some(hi_idx);
+            let is_last = i == 3;
+            gfx::fill_rect(pm, cols.left_x + 1.0, ry, cols.left_w - 2.0, 1.0, DIVIDER);
+            if hovered {
+                if is_last {
+                    gfx::fill_rrect(pm, cols.left_x + 1.0, ry + 1.0, cols.left_w - 2.0, rec_row_h - 2.0, card_r - 1.0, CARD_HOVER);
+                    gfx::fill_rect(pm, cols.left_x + 1.0, ry + 1.0, cols.left_w - 2.0, card_r, CARD_HOVER);
+                } else {
+                    gfx::fill_rect(pm, cols.left_x + 1.0, ry + 1.0, cols.left_w - 2.0, rec_row_h - 1.0, CARD_HOVER);
+                }
+            }
+            let mid = ry + rec_row_h / 2.0;
+            if let Some(icons) = &fonts.icons {
+                gfx::draw_glyph_centered(pm, icons, (16.0 * s).round(), glyph, cols.left_x + 28.0 * s, mid, TEXT_SEC);
+                gfx::draw_glyph_centered(pm, icons, (11.0 * s).round(), '\u{E76C}', cols.left_x + cols.left_w - 22.0 * s, mid, TEXT_MUTED);
+            }
+            let tx = cols.left_x + 50.0 * s;
+            let tmax = (cols.left_w - 88.0 * s).max(60.0 * s);
+            let t1 = gfx::fit_text(&fonts.regular, fs, title, tmax);
+            let t2 = gfx::fit_text(&fonts.regular, fs_sub, &sub, tmax);
+            gfx::draw_text(pm, &fonts.regular, fs, tx, mid - 2.5 * s, &t1, TEXT);
+            gfx::draw_text(pm, &fonts.regular, fs_sub, tx, mid + fs_sub + 2.0 * s, &t2, TEXT_MUTED);
+            hots.push(Hot { rect: (cols.left_x, ry0, cols.left_w, rec_row_h), act: Act::SelectTab(target_tab) });
+        }
+        ly0 += rec_h + cols.gutter;
+
+        // Card 2: Quick Actions ("Tác vụ nhanh")
+        let qa_h = 114.0 * s;
+        draw_card_box(pm, cols.left_x, ly0 + off, cols.left_w, qa_h, card_r);
+        gfx::draw_text(pm, &fonts.bold, card_title_fs, cols.left_x + 20.0 * s, ly0 + off + 30.0 * s, "Tác vụ nhanh", TEXT);
+        let qa_sub = gfx::fit_text(&fonts.regular, fs_sub, "Khởi động lại dịch vụ hoặc mở file cấu hình", cols.left_w - 40.0 * s);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, cols.left_x + 20.0 * s, ly0 + off + 50.0 * s, &qa_sub, TEXT_MUTED);
+
+        let btn_y0 = ly0 + 66.0 * s;
+        let btn_y = btn_y0 + off;
+        let btn_h = 32.0 * s;
+        let mut bx = cols.left_x + 20.0 * s;
+        for (txt, act) in [("Khởi động lại WinDock", Act::Restart), ("Mở config.toml", Act::OpenConfig)] {
+            let bw = (gfx::text_width(&fonts.regular, fs_sub, txt) + 26.0 * s).min((cols.left_w - 50.0 * s) / 2.0);
+            let hi_idx = hots.len();
+            let hovered = hovered_content == Some(hi_idx);
+            draw_win11_button(pm, bx, btn_y, bw, btn_h, s, txt, hovered);
+            hots.push(Hot { rect: (bx, btn_y0, bw, btn_h), act });
+            bx += bw + 10.0 * s;
+        }
+        ly0 += qa_h;
+
+        // ==== RIGHT COLUMN: Card 3 ("Tích hợp Windows") + Card 4 ("Khởi động cùng Windows")
+        let mut ry_col = if cols.two_col { grid_y0 } else { ly0 + cols.gutter };
+        let int_row_h = 58.0 * s;
+        let int_rows: [(char, &str, &str, bool, Act); 4] = [
+            (
+                '\u{E7E8}',
+                "Chế độ WinDock",
+                if active { "Dock và Menu bar đang bật" } else { "Đang dùng taskbar gốc" },
+                active,
+                Act::MasterToggle,
+            ),
+            (
+                Field::HideTaskbar.glyph(),
+                "Ẩn taskbar gốc",
+                "Khôi phục ngay khi tạm tắt hoặc thoát",
+                self.cfg.hide_taskbar,
+                Act::Toggle(Field::HideTaskbar),
+            ),
+            (
+                Field::ReserveSpace.glyph(),
+                "Giữ chỗ trên màn hình",
+                "Cửa sổ phóng to không che Dock & Menu bar",
+                self.cfg.reserve_space,
+                Act::Toggle(Field::ReserveSpace),
+            ),
+            (
+                '\u{E8A7}',
+                "Lối tắt Start Menu",
+                "Tìm nhanh WinDock trong Start",
+                self.start_menu_shortcut,
+                Act::ToggleStartMenu,
+            ),
+        ];
+        let int_h = hdr_h + int_rows.len() as f32 * int_row_h;
+        draw_card_box(pm, cols.right_x, ry_col + off, cols.right_w, int_h, card_r);
+        gfx::draw_text(pm, &fonts.bold, card_title_fs, cols.right_x + 20.0 * s, ry_col + off + 30.0 * s, "Tích hợp Windows", TEXT);
+        let int_sub = gfx::fit_text(&fonts.regular, fs_sub, "Bật tắt WinDock, taskbar gốc và lối tắt hệ thống", cols.right_w - 40.0 * s);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, cols.right_x + 20.0 * s, ry_col + off + 50.0 * s, &int_sub, TEXT_MUTED);
+
+        for (i, (glyph, title, sub, on, act)) in int_rows.into_iter().enumerate() {
+            let r_y0 = ry_col + hdr_h + i as f32 * int_row_h;
+            let r_y = r_y0 + off;
+            let hi_idx = hots.len();
+            let hovered = hovered_content == Some(hi_idx);
+            let is_last = i == 3;
+            gfx::fill_rect(pm, cols.right_x + 1.0, r_y, cols.right_w - 2.0, 1.0, DIVIDER);
+            if hovered {
+                if is_last {
+                    gfx::fill_rrect(pm, cols.right_x + 1.0, r_y + 1.0, cols.right_w - 2.0, int_row_h - 2.0, card_r - 1.0, CARD_HOVER);
+                    gfx::fill_rect(pm, cols.right_x + 1.0, r_y + 1.0, cols.right_w - 2.0, card_r, CARD_HOVER);
+                } else {
+                    gfx::fill_rect(pm, cols.right_x + 1.0, r_y + 1.0, cols.right_w - 2.0, int_row_h - 1.0, CARD_HOVER);
+                }
+            }
+            let mid = r_y + int_row_h / 2.0;
+            if let Some(icons) = &fonts.icons {
+                gfx::draw_glyph_centered(pm, icons, (16.0 * s).round(), glyph, cols.right_x + 28.0 * s, mid, TEXT_SEC);
+            }
+            let tx = cols.right_x + 50.0 * s;
+            let right_edge = cols.right_x + cols.right_w - 18.0 * s;
+            let tmax = (cols.right_w - 144.0 * s).max(60.0 * s);
+            let t1 = gfx::fit_text(&fonts.regular, fs, title, tmax);
+            let t2 = gfx::fit_text(&fonts.regular, fs_sub, sub, tmax);
+            gfx::draw_text(pm, &fonts.regular, fs, tx, mid - 2.5 * s, &t1, TEXT);
+            gfx::draw_text(pm, &fonts.regular, fs_sub, tx, mid + fs_sub + 2.0 * s, &t2, TEXT_MUTED);
+
+            draw_win11_switch(pm, right_edge - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, accent);
+            let lbl = if on { "Bật" } else { "Tắt" };
+            let lw = gfx::text_width(&fonts.regular, fs_sub, lbl);
+            gfx::draw_text(pm, &fonts.regular, fs_sub, right_edge - 50.0 * s - lw, mid + fs_sub * 0.35, lbl, TEXT_SEC);
+            hots.push(Hot { rect: (cols.right_x, r_y0, cols.right_w, int_row_h), act });
+        }
+        ry_col += int_h + cols.gutter;
+
+        // Card 4: Autostart ("Khởi động cùng Windows")
+        let auto_h = 114.0 * s;
+        draw_card_box(pm, cols.right_x, ry_col + off, cols.right_w, auto_h, card_r);
+        gfx::draw_text(pm, &fonts.bold, card_title_fs, cols.right_x + 20.0 * s, ry_col + off + 30.0 * s, "Khởi động cùng Windows", TEXT);
+        let auto_sub = gfx::fit_text(&fonts.regular, fs_sub, autostart_desc(self.autostart), cols.right_w - 40.0 * s);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, cols.right_x + 20.0 * s, ry_col + off + 50.0 * s, &auto_sub, TEXT_MUTED);
+
+        let sx = cols.right_x + 20.0 * s;
+        let sw = cols.right_w - 40.0 * s;
+        let sy0 = ry_col + 66.0 * s;
+        let sy = sy0 + off;
+        let sh = 32.0 * s;
+        gfx::fill_rrect(pm, sx, sy, sw, sh, 5.0 * s, BASE_BG);
+        if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, 5.0 * s) {
+            gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
+        }
+        let opts = [(Autostart::Off, "Tắt"), (Autostart::Normal, "Thường"), (Autostart::Admin, "Quản trị")];
+        let pad = 3.0 * s;
+        let bw = (sw - 2.0 * pad) / 3.0;
+        let bh = sh - 2.0 * pad;
+        for (k, (mode, txt)) in opts.into_iter().enumerate() {
+            let bx = sx + pad + k as f32 * bw;
+            let by = sy + pad;
+            let hi_idx = hots.len();
+            let selected = self.autostart == mode;
+            let hovered = hovered_content == Some(hi_idx);
+            if selected {
+                gfx::fill_rrect(pm, bx, by, bw, bh, 4.0 * s, accent);
+            } else if hovered {
+                gfx::fill_rrect(pm, bx, by, bw, bh, 4.0 * s, CONTROL_BG);
+            }
+            let font = if selected { &fonts.bold } else { &fonts.regular };
+            let col = if selected { [16, 18, 22, 255] } else { TEXT_SEC };
+            let tw = gfx::text_width(font, fs_sub, txt);
+            gfx::draw_text(pm, font, fs_sub, bx + (bw - tw) / 2.0, by + bh / 2.0 + fs_sub * 0.35, txt, col);
+            hots.push(Hot { rect: (bx, sy0 + pad, bw, bh), act: Act::SetAutostart(mode) });
+        }
+        ry_col += auto_h;
+
+        ly0.max(ry_col) + 24.0 * s
+    }
+
+    /// Windows 11 detail tabs (`Dock`, `Menu bar`, `App đã ghim`, `Màn hình`):
+    /// individual `SettingsCard` rows with leading icons and 4px vertical spacing.
+    fn render_detail_rows(
+        &self,
+        pm: &mut Pixmap,
+        cx: f32,
+        cw: f32,
+        accent: Rgba,
+        hovered_content: Option<usize>,
+        hots: &mut Vec<Hot>,
+    ) {
+        let s = self.scale;
+        let fonts = gfx::fonts();
+        let off = -self.scroll;
+        let fs = (13.5 * s).round();
+        let fs_sub = (11.5 * s).round();
+        let fs_sec = (13.5 * s).round();
+
+        // Tab Header
+        let hy = 20.0 * s + off;
+        let title_fs = (26.0 * s).round();
+        gfx::draw_text(pm, &fonts.bold, title_fs, cx, hy + title_fs, self.tab.title(), TEXT);
+        let sub_t = gfx::fit_text(&fonts.regular, fs_sub, self.tab.subtitle(), cw);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, cx, hy + title_fs + 22.0 * s, &sub_t, TEXT_MUTED);
+
+        for row in &self.rows {
+            let y = row.y + off;
+            let rh = row.h;
+            let mid = y + rh / 2.0;
+            let right = cx + cw - 18.0 * s;
+
+            if let Kind::Section(title) = &row.kind {
+                gfx::draw_text(pm, &fonts.bold, fs_sec, cx + 2.0 * s, y + rh - 6.0 * s, title, TEXT);
+                continue;
+            }
+
+            let is_whole_clickable = matches!(row.kind, Kind::Toggle(_) | Kind::Tray(_));
+            let row_hot_idx = hots.len();
+            let row_hovered = is_whole_clickable && hovered_content == Some(row_hot_idx);
+
+            // Independent Windows 11 SettingsCard
+            let card_r = 6.0 * s;
+            let bg = if row_hovered { CARD_HOVER } else { CARD_BG };
+            if let Some(p) = gfx::rounded_rect(cx + 0.5, y + 0.5, cw - 1.0, rh - 1.0, card_r) {
+                gfx::fill_path(pm, &p, bg);
+                gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
+            }
+
+            // Leading icon (or custom app icon for Tray/Pin)
+            let mut text_x = cx + 18.0 * s;
+            if let Some(glyph) = row.icon {
+                if let Some(icons) = &fonts.icons {
+                    let ic_col = if matches!(row.kind, Kind::MonitorInfo(_)) { accent } else { TEXT_SEC };
+                    gfx::draw_glyph_centered(pm, icons, (17.0 * s).round(), glyph, cx + 28.0 * s, mid, ic_col);
+                }
+                text_x = cx + 52.0 * s;
+            }
+
+            let draw_label = |pm: &mut Pixmap, x: f32, max_w: f32| {
+                let max_w = max_w.max(40.0 * s);
+                if row.sub.is_empty() {
+                    let t = gfx::fit_text(&fonts.regular, fs, &row.label, max_w);
+                    gfx::draw_text(pm, &fonts.regular, fs, x, mid + fs * 0.35, &t, TEXT);
+                } else {
+                    let t = gfx::fit_text(&fonts.regular, fs, &row.label, max_w);
+                    gfx::draw_text(pm, &fonts.regular, fs, x, mid - 3.0 * s, &t, TEXT);
+                    let t = gfx::fit_text(&fonts.regular, fs_sub, &row.sub, max_w);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, x, mid + fs_sub + 2.5 * s, &t, TEXT_MUTED);
+                }
+            };
+
+            match &row.kind {
+                Kind::Section(_) => {}
+                Kind::Info(msg) => {
+                    let t = gfx::fit_text(&fonts.regular, fs_sub, msg, cw - (text_x - cx) - 18.0 * s);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, text_x, mid + fs_sub * 0.35, &t, TEXT_MUTED);
+                }
+                Kind::Toggle(f) => {
+                    let f = *f;
+                    draw_label(pm, text_x, right - text_x - 94.0 * s);
+                    let on = self.toggle_value(f);
+                    draw_win11_switch(pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, accent);
+                    let lbl = if on { "Bật" } else { "Tắt" };
+                    let lw = gfx::text_width(&fonts.regular, fs_sub, lbl);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, right - 50.0 * s - lw, mid + fs_sub * 0.35, lbl, TEXT_SEC);
+                    hots.push(Hot { rect: (cx, row.y, cw, rh), act: Act::Toggle(f) });
+                }
+                Kind::Slider(f) => {
+                    let f = *f;
+                    let track_w = (196.0 * s).min(cw * 0.34);
+                    draw_label(pm, text_x, right - text_x - track_w - 78.0 * s);
+                    let (lo, hi, _) = Self::range(f);
+                    let v = self.value(f);
+                    let tx = right - track_w;
+                    let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+                    let hi_idx = hots.len();
+                    let active_knob = self.slider == Some(f) || hovered_content == Some(hi_idx);
+                    gfx::fill_rrect(pm, tx, mid - 2.0 * s, track_w, 4.0 * s, 2.0 * s, [255, 255, 255, 58]);
+                    gfx::fill_rrect(pm, tx, mid - 2.0 * s, track_w * t, 4.0 * s, 2.0 * s, accent);
+                    let kx = tx + track_w * t;
+                    gfx::fill_circle(pm, kx, mid, 9.5 * s, [69, 69, 69, 255]);
+                    if let Some(p) = gfx::rounded_rect(kx - 9.5 * s, mid - 9.5 * s, 19.0 * s, 19.0 * s, 9.5 * s) {
+                        gfx::stroke_path(pm, &p, [255, 255, 255, 28], 1.0);
+                    }
+                    gfx::fill_circle(pm, kx, mid, if active_knob { 6.2 * s } else { 5.0 * s }, accent);
+                    let vt = self.value_text(f);
+                    let vw = gfx::text_width(&fonts.regular, fs_sub, &vt);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, tx - 16.0 * s - vw, mid + fs_sub * 0.35, &vt, TEXT_SEC);
+                    hots.push(Hot { rect: (tx - 12.0 * s, row.y, track_w + 24.0 * s, rh), act: Act::Slider(f) });
+                }
+                Kind::Choice(f) => {
+                    let f = *f;
+                    let txt = self.choice_text(f);
+                    let bw = (gfx::text_width(&fonts.regular, fs_sub, &txt) + 44.0 * s).max(165.0 * s).min(cw * 0.46);
+                    draw_label(pm, text_x, right - text_x - bw - 18.0 * s);
+                    let (bx, bh) = (right - bw, 32.0 * s);
+                    let by = mid - bh / 2.0;
+                    let hi_idx = hots.len();
+                    let hovered = hovered_content == Some(hi_idx);
+                    let bg = if hovered { CONTROL_HOVER } else { CONTROL_BG };
+                    if let Some(p) = gfx::rounded_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 4.0 * s) {
+                        gfx::fill_path(pm, &p, bg);
+                        gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
+                    }
+                    let t = gfx::fit_text(&fonts.regular, fs_sub, &txt, bw - 34.0 * s);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, bx + 12.0 * s, mid + fs_sub * 0.35, &t, TEXT);
+                    if let Some(icons) = &fonts.icons {
+                        gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), '\u{E70D}', bx + bw - 14.0 * s, mid, TEXT_SEC);
+                    }
+                    hots.push(Hot { rect: (bx, by - off, bw, bh), act: Act::Choice(f) });
+                }
+                Kind::Tray(i) => {
+                    let (exe, _, icon) = &self.tray[*i];
+                    let isz = (20.0 * s).round();
+                    if let Some(img) = icon {
+                        gfx::draw_image(pm, img, cx + 18.0 * s, mid - isz / 2.0, isz, 1.0);
+                    }
+                    let tx = cx + 18.0 * s + isz + 14.0 * s;
+                    draw_label(pm, tx, right - tx - 94.0 * s);
+                    let on = !self.cfg.tray_hidden.iter().any(|h| h.eq_ignore_ascii_case(exe));
+                    draw_win11_switch(pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, accent);
+                    let lbl = if on { "Bật" } else { "Tắt" };
+                    let lw = gfx::text_width(&fonts.regular, fs_sub, lbl);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, right - 50.0 * s - lw, mid + fs_sub * 0.35, lbl, TEXT_SEC);
+                    hots.push(Hot { rect: (cx, row.y, cw, rh), act: Act::TrayToggle(exe.clone()) });
+                }
+                Kind::Pin(i) => {
+                    let i = *i;
+                    let isz = (24.0 * s).round();
+                    if let Some(set) = &self.pins[i].3 {
+                        gfx::draw_image(pm, set.best_for(isz), cx + 18.0 * s, mid - isz / 2.0, isz, 1.0);
+                    }
+                    let has_loc = self.pins[i].2.is_some();
+                    let bs = 30.0 * s;
+                    let gap = 6.0 * s;
+                    let btn_count = if has_loc { 4 } else { 3 };
+                    let tx = cx + 18.0 * s + isz + 14.0 * s;
+                    draw_label(pm, tx, right - tx - btn_count as f32 * (bs + gap) - 10.0 * s);
+
+                    let mut btns: Vec<(char, Act, bool)> = vec![
+                        ('\u{E70E}', Act::PinMove(i, -1), i == 0),
+                        ('\u{E70D}', Act::PinMove(i, 1), i + 1 == self.pins.len()),
+                    ];
+                    if has_loc {
+                        btns.push(('\u{E8DA}', Act::PinOpenLocation(i), false));
+                    }
+                    btns.push(('\u{E711}', Act::PinRemove(i), false));
+
+                    let total_b = btns.len();
+                    for (k, (g, act, disabled)) in btns.into_iter().enumerate() {
+                        let bx = right - bs * (total_b - k) as f32 - gap * (total_b - 1 - k) as f32;
+                        let by = mid - bs / 2.0;
+                        let hi_idx = hots.len();
+                        let hovered = !disabled && hovered_content == Some(hi_idx);
+                        let bg = if disabled {
+                            [255, 255, 255, 8]
+                        } else if hovered {
+                            CONTROL_HOVER
+                        } else {
+                            CONTROL_BG
+                        };
+                        if let Some(p) = gfx::rounded_rect(bx + 0.5, by + 0.5, bs - 1.0, bs - 1.0, 4.0 * s) {
+                            gfx::fill_path(pm, &p, bg);
+                            if !disabled {
+                                gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
+                            }
+                        }
+                        let col = if disabled { [255, 255, 255, 50] } else { TEXT };
+                        if let Some(icons) = &fonts.icons {
+                            gfx::draw_glyph_centered(pm, icons, (11.5 * s).round(), g, bx + bs / 2.0, mid, col);
+                        }
+                        if !disabled {
+                            hots.push(Hot { rect: (bx, by - off, bs, bs), act });
+                        }
+                    }
+                }
+                Kind::MonitorInfo(_) => {
+                    draw_label(pm, text_x, right - text_x);
+                }
+            }
         }
     }
 
@@ -1246,16 +1590,101 @@ impl Settings {
     }
 }
 
-fn draw_switch(pm: &mut Pixmap, tx: f32, mid: f32, tw: f32, th: f32, s: f32, on: bool, accent: Rgba) {
+// ---------------------------------------------------------------- Win11 Fluent primitives
+
+fn draw_card_box(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r) {
+        gfx::fill_path(pm, &p, CARD_BG);
+        gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
+    }
+}
+
+fn draw_win11_button(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, label: &str, hovered: bool) {
+    let fonts = gfx::fonts();
+    let fs = (12.0 * s).round();
+    let bg = if hovered { CONTROL_HOVER } else { CONTROL_BG };
+    if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.0 * s) {
+        gfx::fill_path(pm, &p, bg);
+        gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
+    }
+    let t = gfx::fit_text(&fonts.regular, fs, label, (w - 16.0 * s).max(20.0 * s));
+    let tw = gfx::text_width(&fonts.regular, fs, &t);
+    gfx::draw_text(pm, &fonts.regular, fs, x + (w - tw) / 2.0, y + h / 2.0 + fs * 0.35, &t, TEXT);
+}
+
+/// Authentic Windows 11 ToggleSwitch: dark hollow pill with thin outline when OFF,
+/// filled with system accent + dark thumb when ON.
+fn draw_win11_switch(pm: &mut Pixmap, tx: f32, mid: f32, tw: f32, th: f32, s: f32, on: bool, accent: Rgba) {
     let ty = mid - th / 2.0;
     if on {
         gfx::fill_rrect(pm, tx, ty, tw, th, th / 2.0, accent);
-        gfx::fill_circle(pm, tx + tw - th / 2.0, mid, (th * 0.31).max(5.5 * s), [14, 18, 24, 255]);
+        gfx::fill_circle(pm, tx + tw - th / 2.0, mid, (th * 0.30).max(5.5 * s), [20, 20, 20, 255]);
     } else {
         if let Some(p) = gfx::rounded_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, th / 2.0) {
-            gfx::stroke_path(pm, &p, [255, 255, 255, 145], 1.1 * s);
+            gfx::fill_path(pm, &p, [30, 30, 30, 255]);
+            gfx::stroke_path(pm, &p, [158, 158, 158, 255], 1.1 * s);
         }
-        gfx::fill_circle(pm, tx + th / 2.0, mid, (th * 0.27).max(4.5 * s), [255, 255, 255, 195]);
+        gfx::fill_circle(pm, tx + th / 2.0, mid, (th * 0.28).max(5.0 * s), [204, 204, 204, 255]);
+    }
+}
+
+/// Stylized mini desktop preview thumbnail for the Windows 11 Home header strip.
+fn draw_desktop_preview(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, active: bool, accent: Rgba) {
+    let r = 6.0 * s;
+    let wall = if active { [26, 40, 58, 255] } else { [38, 38, 40, 255] };
+    gfx::fill_rrect(pm, x, y, w, h, r, wall);
+    // Subtle Fluent bloom inside thumbnail
+    let bloom = if active { [accent[0], accent[1], accent[2], 58] } else { [255, 255, 255, 16] };
+    gfx::fill_circle(pm, x + w * 0.68, y + h * 0.42, h * 0.42, bloom);
+    let bloom2 = if active { [110, 92, 230, 48] } else { [255, 255, 255, 10] };
+    gfx::fill_circle(pm, x + w * 0.32, y + h * 0.58, h * 0.34, bloom2);
+
+    if active {
+        // Slim top Menu Bar
+        gfx::fill_rrect(pm, x + 2.0 * s, y + 2.0 * s, w - 4.0 * s, 6.0 * s, 3.0 * s, [18, 20, 26, 225]);
+        gfx::fill_rrect(pm, x + 6.0 * s, y + 4.0 * s, 14.0 * s, 2.0 * s, 1.0 * s, [255, 255, 255, 190]);
+        gfx::fill_rrect(pm, x + w - 18.0 * s, y + 4.0 * s, 12.0 * s, 2.0 * s, 1.0 * s, [255, 255, 255, 170]);
+
+        // Floating bottom Dock pill with colorful mini app tiles
+        let dw = w * 0.72;
+        let dh = 13.0 * s;
+        let dx = x + (w - dw) / 2.0;
+        let dy = y + h - dh - 4.0 * s;
+        gfx::fill_rrect(pm, dx, dy, dw, dh, dh / 2.0, [22, 24, 30, 230]);
+        if let Some(p) = gfx::rounded_rect(dx, dy, dw, dh, dh / 2.0) {
+            gfx::stroke_path(pm, &p, [255, 255, 255, 34], 0.8);
+        }
+        let palette: [Rgba; 6] = [
+            accent,
+            [244, 196, 48, 255],
+            [72, 166, 255, 255],
+            [74, 206, 134, 255],
+            [242, 114, 92, 255],
+            [168, 134, 255, 255],
+        ];
+        let tile = 7.0 * s;
+        let gap = 3.5 * s;
+        let total = palette.len() as f32 * tile + (palette.len() - 1) as f32 * gap;
+        let mut ix = dx + (dw - total) / 2.0;
+        let iy = dy + (dh - tile) / 2.0;
+        for c in palette {
+            gfx::fill_rrect(pm, ix, iy, tile, tile, 2.0 * s, c);
+            ix += tile + gap;
+        }
+    } else {
+        // Standby: classic flat Windows taskbar along the bottom edge
+        let th = 10.0 * s;
+        gfx::fill_rect(pm, x + 1.0, y + h - th - 1.0, w - 2.0, th, [24, 24, 26, 235]);
+        let tile = 5.0 * s;
+        let mut ix = x + w / 2.0 - 15.0 * s;
+        for _ in 0..4 {
+            gfx::fill_rrect(pm, ix, y + h - th / 2.0 - tile / 2.0, tile, tile, 1.2 * s, [150, 150, 155, 220]);
+            ix += 8.0 * s;
+        }
+    }
+
+    if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r) {
+        gfx::stroke_path(pm, &p, [255, 255, 255, 36], 1.0);
     }
 }
 
@@ -1500,7 +1929,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let suggested = *(lp.0 as *const RECT);
             with(|s| {
                 s.scale = (dpi as f32 / 96.0).max(1.0);
-                s.brand_icon = app_icon::render_pixmap((36.0 * s.scale).round() as u32);
+                s.brand_icon = app_icon::render_pixmap((40.0 * s.scale).round() as u32);
                 s.load_lists();
                 s.build();
             });
@@ -1514,6 +1943,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             with(|s| s.render());
+            LRESULT(0)
+        }
+        WM_DWMCOLORIZATIONCOLORCHANGED | WM_SETTINGCHANGE => {
+            with(|s| {
+                s.accent = gfx::windows_accent();
+                s.render();
+            });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1703,5 +2139,22 @@ mod tests {
         assert_eq!(slider, None);
         assert!(!pending);
         assert!(!finish_slider_drag(&mut slider, &mut pending));
+    }
+
+    #[test]
+    fn home_columns_uses_two_columns_when_wide_and_stacks_when_narrow() {
+        let wide = home_columns(252.0, 680.0, 1.0);
+        assert!(wide.two_col);
+        assert_eq!(wide.left_x, 252.0);
+        assert!(wide.left_w >= 320.0);
+        assert!(wide.right_x > wide.left_x + wide.left_w);
+        assert_eq!(wide.left_w + wide.gutter + wide.right_w, 680.0);
+
+        let narrow = home_columns(252.0, 440.0, 1.0);
+        assert!(!narrow.two_col);
+        assert_eq!(narrow.left_x, 252.0);
+        assert_eq!(narrow.left_w, 440.0);
+        assert_eq!(narrow.right_x, 252.0);
+        assert_eq!(narrow.right_w, 440.0);
     }
 }

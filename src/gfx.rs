@@ -344,6 +344,43 @@ pub fn blit(hdc: HDC, pm: &Pixmap) {
     }
 }
 
+/// Lift a Windows colorization RGB into a legible dark-mode Fluent accent (similar to
+/// WinUI 3 `SystemAccentColorLight2`), falling back to Windows 11 default blue `#60CDFF`.
+pub fn dark_mode_accent(rgb: [u8; 3]) -> Rgba {
+    const FALLBACK: Rgba = [96, 205, 255, 255];
+    let [r, g, b] = rgb;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c < 24 || (max_c - min_c) < 12 {
+        return FALLBACK;
+    }
+    // Perceived luminance; if already bright enough on #2B2B2B keep close, else lift toward white.
+    let lum = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+    let target = 178.0f32;
+    if lum >= target {
+        return [r, g, b, 255];
+    }
+    let blend = ((target - lum) / (255.0 - lum)).clamp(0.0, 0.58);
+    let lift = |c: u8| (c as f32 + (255.0 - c as f32) * blend).round().clamp(0.0, 255.0) as u8;
+    [lift(r), lift(g), lift(b), 255]
+}
+
+/// Read the active Windows 11 DWM accent color adapted for dark-mode surfaces.
+pub fn windows_accent() -> Rgba {
+    use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
+    let mut color = 0u32;
+    let mut opaque = windows::core::BOOL(0);
+    unsafe {
+        if DwmGetColorizationColor(&mut color, &mut opaque).is_ok() {
+            let r = ((color >> 16) & 0xFF) as u8;
+            let g = ((color >> 8) & 0xFF) as u8;
+            let b = (color & 0xFF) as u8;
+            return dark_mode_accent([r, g, b]);
+        }
+    }
+    [96, 205, 255, 255]
+}
+
 /// Windows 11 look for a standalone app window: dark mode, rounded corners, custom caption color.
 pub fn style_app_window(hwnd: HWND, caption_rgb: [u8; 3]) {
     use windows::Win32::Graphics::Dwm::*;
@@ -370,5 +407,19 @@ pub fn style_popup(hwnd: HWND, border: Option<[u8; 3]>) {
             let c: u32 = r as u32 | (g as u32) << 8 | (b as u32) << 16;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &c as *const _ as *const _, 4);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_mode_accent_lifts_dark_colors_and_falls_back_for_neutral() {
+        assert_eq!(dark_mode_accent([0, 0, 0]), [96, 205, 255, 255]);
+        assert_eq!(dark_mode_accent([80, 80, 80]), [96, 205, 255, 255]);
+        let lifted = dark_mode_accent([0, 120, 212]); // classic Windows blue
+        assert!(lifted[2] > 212 && lifted[1] > 120);
+        assert_eq!(lifted[3], 255);
     }
 }
