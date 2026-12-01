@@ -25,6 +25,92 @@ const T_CLOCK: usize = 1;
 const T_TIP: usize = 2;
 const T_VOL_TIP: usize = 3;
 
+const BAR_EDGE_PAD: f32 = 6.0;
+const PILL_GAP: f32 = 1.0;
+const TEXT_PILL_PAD: f32 = 6.0;
+const LEFT_PILL_PAD: f32 = 7.0;
+const ICON_SLOT: f32 = 24.0;
+const TRAY_SLOT: f32 = 24.0;
+const OVERFLOW_SLOT: f32 = 22.0;
+const BATTERY_BODY_W: f32 = 22.0;
+const BATTERY_NUB_GAP: f32 = 1.0;
+const BATTERY_NUB_W: f32 = 1.8;
+const BATTERY_TOTAL_W: f32 = BATTERY_BODY_W + BATTERY_NUB_GAP + BATTERY_NUB_W;
+const BATTERY_TEXT_GAP: f32 = 4.5;
+
+#[derive(Debug, PartialEq)]
+struct RightLayout {
+    clock: (f32, f32),
+    battery: Option<(f32, f32)>,
+    network: Option<(f32, f32)>,
+    volume: Option<(f32, f32)>,
+    trays: Vec<(usize, f32, f32)>,
+    overflow: Option<(f32, f32)>,
+    right_start: f32,
+}
+
+fn layout_right_items(
+    w: f32,
+    s: f32,
+    left_end: f32,
+    clock_tw: f32,
+    battery_ptw: Option<f32>,
+    has_icons: bool,
+    tray_count: usize,
+    overflow_count: usize,
+) -> RightLayout {
+    let pill_gap = (PILL_GAP * s).round().max(1.0);
+    let text_pad = TEXT_PILL_PAD * s;
+    let mut rx = w - BAR_EDGE_PAD * s;
+
+    let clock_w = clock_tw + text_pad * 2.0;
+    let clock = (rx - clock_w, rx);
+    rx = clock.0 - pill_gap;
+
+    let battery = battery_ptw.map(|ptw| {
+        let total = ptw + BATTERY_TEXT_GAP * s + BATTERY_TOTAL_W * s;
+        let pill_w = total + text_pad * 2.0;
+        let range = (rx - pill_w, rx);
+        rx = range.0 - pill_gap;
+        range
+    });
+
+    let (network, volume) = if has_icons {
+        let slot = (ICON_SLOT * s).round();
+        let net = (rx - slot, rx);
+        rx = net.0 - pill_gap;
+        let vol = (rx - slot, rx);
+        rx = vol.0 - pill_gap;
+        (Some(net), Some(vol))
+    } else {
+        (None, None)
+    };
+
+    let tray_slot = (TRAY_SLOT * s).round();
+    let ov_w = (OVERFLOW_SLOT * s).round();
+    let overflow_reserve = if overflow_count > 0 { ov_w + pill_gap } else { 0.0 };
+    let mut trays = Vec::new();
+    for i in (0..tray_count).rev() {
+        if rx - tray_slot < left_end + 120.0 * s + overflow_reserve {
+            break;
+        }
+        let x0 = rx - tray_slot;
+        trays.push((i, x0, rx));
+        rx = x0 - pill_gap;
+    }
+
+    let overflow = if overflow_count > 0 && rx - ov_w >= left_end + 80.0 * s {
+        let x0 = rx - ov_w;
+        let range = (x0, rx);
+        rx = x0 - pill_gap;
+        Some(range)
+    } else {
+        None
+    };
+
+    RightLayout { clock, battery, network, volume, trays, overflow, right_start: rx + pill_gap }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Start,
@@ -137,7 +223,7 @@ fn clock_text(cfg: &Config) -> String {
         if d.is_empty() {
             t
         } else {
-            format!("{d}   {t}")
+            format!("{d}  {t}")
         }
     }
 }
@@ -225,99 +311,108 @@ impl MenuBar {
             hits.push((hit, a, b));
         };
 
+        let pill_gap = (PILL_GAP * s).round().max(1.0);
+        let text_pad = TEXT_PILL_PAD * s;
+        let left_pad = LEFT_PILL_PAD * s;
+
         // ---- left: Windows logo + active app
-        let mut x = 14.0 * s;
+        let mut x = BAR_EDGE_PAD * s;
         let logo = (13.0 * s).round();
-        region(pm, Hit::Start, x - 8.0 * s, x + logo + 8.0 * s);
+        let start_w = logo + left_pad * 2.0;
+        region(pm, Hit::Start, x, x + start_w);
+        let lx = x + left_pad;
         let q = ((logo - 1.5 * s) / 2.0).floor();
         let ly = ((hf - logo) / 2.0).round();
         for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            gfx::fill_rect(pm, x + dx * (logo - q), ly + dy * (logo - q), q, q, white);
+            gfx::fill_rect(pm, lx + dx * (logo - q), ly + dy * (logo - q), q, q, white);
         }
-        x += logo + 20.0 * s;
+        x += start_w + pill_gap;
         let name = gfx::fit_text(&fonts.bold, fs, &self.app_name, 260.0 * s);
         let tw = gfx::text_width(&fonts.bold, fs, &name);
-        region(pm, Hit::App, x - 9.0 * s, x + tw + 9.0 * s);
-        gfx::draw_text(pm, &fonts.bold, fs, x, base, &name, white);
-        x += tw + 22.0 * s;
+        let app_w = tw + left_pad * 2.0;
+        region(pm, Hit::App, x, x + app_w);
+        gfx::draw_text(pm, &fonts.bold, fs, x + left_pad, base, &name, white);
+        x += app_w + 8.0 * s;
         let left_end = x;
 
         // ---- right: clock, battery, network, volume, tray
-        let mut rx = w as f32 - 14.0 * s;
-        let tw = gfx::text_width(&fonts.regular, fs, &self.clock);
-        region(pm, Hit::Clock, rx - tw - 9.0 * s, rx + 9.0 * s);
-        gfx::draw_text(pm, &fonts.regular, fs, rx - tw, base, &self.clock, white);
-        rx -= tw + 24.0 * s;
-
-        if let Some((pct, ac)) = self.sys.battery {
+        let clock_tw = gfx::text_width(&fonts.regular, fs, &self.clock);
+        let pfs = (14.0 * s).round();
+        let bat_info = self.sys.battery.map(|(pct, ac)| {
             let txt = format!("{pct}%");
-            let pfs = (14.0 * s).round();
-            let pbase = (hf / 2.0 + pfs * 0.35).round();
             let ptw = gfx::text_width(&fonts.regular, pfs, &txt);
-            let bw = 25.0 * s;
-            let total = ptw + 6.0 * s + bw + 2.5 * s;
-            region(pm, Hit::Battery, rx - total - 8.0 * s, rx + 8.0 * s);
-            gfx::draw_text(pm, &fonts.regular, pfs, rx - total, pbase, &txt, white);
-            draw_battery(pm, rx - bw - 2.5 * s, hf / 2.0, s, pct, ac);
-            rx -= total + 20.0 * s;
+            (pct, ac, txt, ptw)
+        });
+        let layout = layout_right_items(
+            w as f32,
+            s,
+            left_end,
+            clock_tw,
+            bat_info.as_ref().map(|b| b.3),
+            fonts.icons.is_some(),
+            self.tray.len(),
+            self.overflow_count,
+        );
+
+        let (c0, c1) = layout.clock;
+        region(pm, Hit::Clock, c0, c1);
+        gfx::draw_text(pm, &fonts.regular, fs, c0 + text_pad, base, &self.clock, white);
+
+        if let (Some((b0, b1)), Some((pct, ac, txt, _))) = (layout.battery, bat_info) {
+            let pbase = (hf / 2.0 + pfs * 0.35).round();
+            region(pm, Hit::Battery, b0, b1);
+            gfx::draw_text(pm, &fonts.regular, pfs, b0 + text_pad, pbase, &txt, white);
+            draw_battery(pm, b1 - text_pad - BATTERY_TOTAL_W * s, hf / 2.0, s, pct, ac);
         }
 
         if let Some(icons) = &fonts.icons {
-            let slot = 24.0 * s;
             let gs = (15.0 * s).round();
-            let (glyph, col) = match self.sys.net {
-                Net::Wifi => ('\u{E701}', white),
-                Net::Ethernet => ('\u{E839}', white),
-                Net::None => ('\u{E701}', [255, 255, 255, 90]),
-            };
-            region(pm, Hit::Network, rx - slot, rx);
-            gfx::draw_glyph_centered(pm, icons, gs, glyph, rx - slot / 2.0, hf / 2.0, col);
-            rx -= slot + 6.0 * s;
-
-            let glyph = match self.sys.volume {
-                Some((_, true)) | Some((0.0, _)) => '\u{E74F}',
-                Some((v, _)) if v < 0.34 => '\u{E993}',
-                Some((v, _)) if v < 0.67 => '\u{E994}',
-                Some(_) => '\u{E995}',
-                None => '\u{E74F}',
-            };
-            region(pm, Hit::Volume, rx - slot, rx);
-            gfx::draw_glyph_centered(pm, icons, gs, glyph, rx - slot / 2.0, hf / 2.0, white);
-            rx -= slot + 14.0 * s;
+            if let Some((n0, n1)) = layout.network {
+                let (glyph, col) = match self.sys.net {
+                    Net::Wifi => ('\u{E701}', white),
+                    Net::Ethernet => ('\u{E839}', white),
+                    Net::None => ('\u{E701}', [255, 255, 255, 90]),
+                };
+                region(pm, Hit::Network, n0, n1);
+                gfx::draw_glyph_centered(pm, icons, gs, glyph, (n0 + n1) / 2.0, hf / 2.0, col);
+            }
+            if let Some((v0, v1)) = layout.volume {
+                let glyph = match self.sys.volume {
+                    Some((_, true)) | Some((0.0, _)) => '\u{E74F}',
+                    Some((v, _)) if v < 0.34 => '\u{E993}',
+                    Some((v, _)) if v < 0.67 => '\u{E994}',
+                    Some(_) => '\u{E995}',
+                    None => '\u{E74F}',
+                };
+                region(pm, Hit::Volume, v0, v1);
+                gfx::draw_glyph_centered(pm, icons, gs, glyph, (v0 + v1) / 2.0, hf / 2.0, white);
+            }
         }
 
         // tray icons, newest on the left
-        let slot = (24.0 * s).round();
         let isz = (16.0 * s).min(hf - 6.0 * s).round();
-        let overflow_reserve = if self.overflow_count > 0 { 26.0 * s } else { 0.0 };
-        for (i, (_, icon, _)) in self.tray.iter().enumerate().rev() {
-            if rx - slot < left_end + 120.0 * s + overflow_reserve {
-                break;
-            }
-            let x0 = rx - slot;
-            region(pm, Hit::Tray(i), x0, rx);
-            if let Some(img) = icon {
+        for (i, x0, x1) in layout.trays {
+            region(pm, Hit::Tray(i), x0, x1);
+            if let Some(img) = &self.tray[i].1 {
+                let slot = x1 - x0;
                 gfx::draw_image(pm, img, (x0 + (slot - isz) / 2.0).round(), ((hf - isz) / 2.0).round(), isz, 1.0);
             }
-            rx = x0;
         }
-        if self.overflow_count > 0 && rx - 22.0 * s >= left_end + 80.0 * s {
-            let ov_w = (22.0 * s).round();
-            let x0 = rx - ov_w;
+        if let Some((x0, x1)) = layout.overflow {
+            let ov_w = x1 - x0;
             let open = crate::tray_overflow::is_visible();
             if open {
                 gfx::fill_rrect(pm, x0, 3.0 * s, ov_w, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 48]);
             }
-            region(pm, Hit::TrayOverflow, x0, rx);
+            region(pm, Hit::TrayOverflow, x0, x1);
             if let Some(icons) = &fonts.icons {
                 let g = if open { '\u{E70E}' } else { '\u{E70D}' };
                 gfx::draw_glyph_centered(pm, icons, (10.5 * s).round(), g, x0 + ov_w / 2.0, hf / 2.0, white);
             }
-            rx = x0;
         }
 
         // ---- window title in the remaining space
-        let avail = rx - 24.0 * s - left_end;
+        let avail = layout.right_start - 16.0 * s - left_end;
         if avail > 40.0 * s && self.title != self.app_name {
             let t = gfx::fit_text(&fonts.regular, fs, &self.title, avail);
             gfx::draw_text(pm, &fonts.regular, fs, left_end, base, &t, dim);
@@ -342,13 +437,21 @@ impl MenuBar {
 }
 
 fn draw_battery(pm: &mut Pixmap, x: f32, cy: f32, s: f32, pct: u8, ac: bool) {
-    let bw = 22.0 * s;
+    let bw = BATTERY_BODY_W * s;
     let bh = 11.0 * s;
     let y = cy - bh / 2.0;
     if let Some(p) = gfx::rounded_rect(x, y, bw, bh, 3.0 * s) {
         gfx::stroke_path(pm, &p, [255, 255, 255, 190], 1.1 * s);
     }
-    gfx::fill_rrect(pm, x + bw + 1.0 * s, cy - 2.2 * s, 1.8 * s, 4.4 * s, 0.9 * s, [255, 255, 255, 190]);
+    gfx::fill_rrect(
+        pm,
+        x + bw + BATTERY_NUB_GAP * s,
+        cy - 2.2 * s,
+        BATTERY_NUB_W * s,
+        4.4 * s,
+        0.9 * s,
+        [255, 255, 255, 190],
+    );
     let inner = (bw - 4.0 * s) * pct as f32 / 100.0;
     let color = if pct <= 20 && !ac { [255, 69, 58, 255] } else { [255, 255, 255, 235] };
     gfx::fill_rrect(pm, x + 2.0 * s, y + 2.0 * s, inner.max(1.5 * s), bh - 4.0 * s, 1.5 * s, color);
@@ -1000,5 +1103,51 @@ mod tests {
             status_tooltip(Hit::Battery, &muted_ac, 0).as_deref(),
             Some("Pin: 100% — Đang cắm sạc")
         );
+    }
+
+    #[test]
+    fn clock_text_uses_compact_date_time_gap() {
+        let mut cfg = Config::default();
+        cfg.date_format = "ddd d MMM".into();
+        cfg.time_format = "HH:mm".into();
+        let text = clock_text(&cfg);
+        assert!(text.contains("  "), "expected double-space separator in {text:?}");
+        assert!(!text.contains("   "), "unexpected wide triple-space separator in {text:?}");
+    }
+
+    #[test]
+    fn right_layout_uses_uniform_pill_gaps_and_compact_rhythm() {
+        let layout = layout_right_items(1920.0, 1.0, 200.0, 110.0, Some(26.0), true, 2, 3);
+
+        // Rightmost pill aligns cleanly to edge margin
+        assert_eq!(layout.clock.1, 1920.0 - BAR_EDGE_PAD);
+
+        let bat = layout.battery.expect("battery pill");
+        let net = layout.network.expect("network pill");
+        let vol = layout.volume.expect("volume pill");
+        let ov = layout.overflow.expect("overflow pill");
+        assert_eq!(layout.trays.len(), 2);
+
+        // Every adjacent pill is separated by exactly PILL_GAP (no dead zones, no overlaps)
+        assert_eq!(layout.clock.0 - bat.1, PILL_GAP);
+        assert_eq!(bat.0 - net.1, PILL_GAP);
+        assert_eq!(net.0 - vol.1, PILL_GAP);
+        assert_eq!(vol.0 - layout.trays[0].2, PILL_GAP);
+        assert_eq!(layout.trays[0].1 - layout.trays[1].2, PILL_GAP);
+        assert_eq!(layout.trays[1].1 - ov.1, PILL_GAP);
+        assert_eq!(layout.right_start, ov.0);
+
+        // All icon pills share a uniform 25px center-to-center cadence at 1x
+        let net_cx = (net.0 + net.1) / 2.0;
+        let vol_cx = (vol.0 + vol.1) / 2.0;
+        let tray0_cx = (layout.trays[0].1 + layout.trays[0].2) / 2.0;
+        let tray1_cx = (layout.trays[1].1 + layout.trays[1].2) / 2.0;
+        assert_eq!(net_cx - vol_cx, ICON_SLOT + PILL_GAP);
+        assert_eq!(vol_cx - tray0_cx, ICON_SLOT + PILL_GAP);
+        assert_eq!(tray0_cx - tray1_cx, TRAY_SLOT + PILL_GAP);
+
+        // Visual gap between battery nub and clock text is compact (13px at 1x, down from 26.7px)
+        let bat_to_clock_visual = (layout.clock.0 + TEXT_PILL_PAD) - (bat.1 - TEXT_PILL_PAD);
+        assert_eq!(bat_to_clock_visual, TEXT_PILL_PAD * 2.0 + PILL_GAP);
     }
 }
