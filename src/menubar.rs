@@ -1,10 +1,11 @@
 //! The macOS-style menu bar at the top: active app, tray icons, status icons and clock.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
-use tiny_skia::{PathBuilder, Pixmap};
+use tiny_skia::{PathBuilder, Pixmap, PixmapMut};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
@@ -24,6 +25,8 @@ use crate::util::{self, *};
 const T_CLOCK: usize = 1;
 const T_TIP: usize = 2;
 const T_VOL_TIP: usize = 3;
+const T_TITLE_DEBOUNCE: usize = 4;
+const TITLE_DEBOUNCE_MS: u32 = 80;
 
 const BAR_EDGE_PAD: f32 = 6.0;
 const PILL_GAP: f32 = 1.0;
@@ -135,8 +138,11 @@ struct MenuBar {
     hits: Vec<(Hit, f32, f32)>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    captured: bool,
+    start_down: Option<(f32, f32, StartClickIntent)>,
     tray: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>,
     overflow_count: usize,
+    raw_fg_hwnd: HWND,
     fg_hwnd: HWND,
     app_name: String,
     title: String,
@@ -148,12 +154,21 @@ struct MenuBar {
 }
 
 static FG_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TITLE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Coalesced notification that the foreground window or its title changed.
+/// Coalesced notification that the foreground window changed.
 pub fn request_foreground() {
     if !FG_PENDING.swap(true, Ordering::AcqRel) {
         util::post(&MENUBAR_HWND, WM_APP_FOREGROUND);
+    }
+}
+
+/// Coalesced notification that only the foreground window's title changed (e.g. browser tab switch).
+/// Avoids re-running fullscreen checks and window metadata lookups.
+pub fn request_title_refresh() {
+    if !TITLE_PENDING.swap(true, Ordering::AcqRel) {
+        util::post(&MENUBAR_HWND, WM_APP_TITLE);
     }
 }
 
@@ -161,6 +176,15 @@ pub fn request_foreground() {
 pub fn request_tray_refresh() {
     if !TRAY_PENDING.swap(true, Ordering::AcqRel) {
         util::post(&MENUBAR_HWND, WM_APP_TRAY);
+    }
+}
+
+/// Leading + trailing debounce for high-frequency title updates (`EVENT_OBJECT_NAMECHANGE`).
+/// Runs immediately on the first change, then coalesces rapid bursts for `TITLE_DEBOUNCE_MS`.
+fn title_debounce_wait_ms(elapsed_ms: Option<u128>) -> u32 {
+    match elapsed_ms {
+        Some(ms) if ms < TITLE_DEBOUNCE_MS as u128 => (TITLE_DEBOUNCE_MS as u128 - ms).max(1) as u32,
+        _ => 0,
     }
 }
 
@@ -175,7 +199,17 @@ fn opt_rc_eq<T>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
 thread_local! {
     /// One menu bar per monitor; the first (primary) is the hub for app-wide messages.
     static BARS: RefCell<Vec<MenuBar>> = const { RefCell::new(Vec::new()) };
-    static CURRENT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static CURRENT: Cell<isize> = const { Cell::new(0) };
+    static LAST_TITLE_UPDATE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn perform_title_refresh_all() {
+    LAST_TITLE_UPDATE.with(|c| c.set(Some(Instant::now())));
+    with_all(|b| {
+        if b.update_title_only() {
+            b.render();
+        }
+    });
 }
 
 /// Run `f` on the current menu bar (the one handling a message, else the primary one).
@@ -259,6 +293,19 @@ impl MenuBar {
             if fg.is_invalid() || util::is_own_window(fg) {
                 return false;
             }
+            // Fast path when foreground HWND has not changed: skip class/exe/root lookups
+            // (still fall through for late-resolving UWP ApplicationFrameHost).
+            if fg == self.raw_fg_hwnd
+                && !self.app_name.is_empty()
+                && !self.app_name.eq_ignore_ascii_case("ApplicationFrameHost")
+            {
+                let title = if self.fg_hwnd.is_invalid() { String::new() } else { util::window_text(fg) };
+                if title != self.title {
+                    self.title = title;
+                    return true;
+                }
+                return false;
+            }
             let cls = util::class_name(fg);
             if matches!(
                 cls.as_str(),
@@ -282,11 +329,34 @@ impl MenuBar {
                 (root, apps::app_name(&meta), util::window_text(fg))
             };
             let changed = name != self.app_name || title != self.title;
+            self.raw_fg_hwnd = fg;
             self.fg_hwnd = fg_hwnd;
             self.app_name = name;
             self.title = title;
             changed
         }
+    }
+
+    /// Lightweight title-only update for `EVENT_OBJECT_NAMECHANGE` (never triggers fullscreen checks).
+    fn update_title_only(&mut self) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() || util::is_own_window(fg) {
+                return false;
+            }
+            if fg == self.raw_fg_hwnd
+                && !self.app_name.is_empty()
+                && !self.app_name.eq_ignore_ascii_case("ApplicationFrameHost")
+            {
+                let title = if self.fg_hwnd.is_invalid() { String::new() } else { util::window_text(fg) };
+                if title != self.title {
+                    self.title = title;
+                    return true;
+                }
+                return false;
+            }
+        }
+        self.update_foreground()
     }
 
     fn poll(&mut self) -> bool {
@@ -319,17 +389,11 @@ impl MenuBar {
         let white = [255, 255, 255, 255];
         let dim = [255, 255, 255, 165];
         let hover = self.hover;
-        let pm = self.canvas.begin(w, h);
+        let Some(mut pm) = self.canvas.begin(w, h) else { return };
+        let pm = &mut pm;
         gfx::fill_rect(pm, 0.0, 0.0, w as f32, hf, [20, 20, 24, self.cfg.menubar_opacity]);
         gfx::fill_rect(pm, 0.0, hf - 1.0, w as f32, 1.0, [255, 255, 255, 16]);
         let mut hits: Vec<(Hit, f32, f32)> = vec![];
-        let mut region = |pm: &mut Pixmap, hit: Hit, a: f32, b: f32| {
-            if hover == Some(hit) {
-                gfx::fill_rrect(pm, a, 3.0 * s, b - a, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 42]);
-            }
-            hits.push((hit, a, b));
-        };
-
         let pill_gap = (PILL_GAP * s).round().max(1.0);
         let text_pad = TEXT_PILL_PAD * s;
         let left_pad = LEFT_PILL_PAD * s;
@@ -338,7 +402,18 @@ impl MenuBar {
         let mut x = BAR_EDGE_PAD * s;
         let logo = (13.0 * s).round();
         let start_w = logo + left_pad * 2.0;
-        region(pm, Hit::Start, x, x + start_w);
+        if hover == Some(Hit::Start) {
+            gfx::fill_rrect(pm, x, 3.0 * s, start_w, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 42]);
+        }
+        // Extend hit box to x = 0 so the top-left screen corner (Fitts's Law) also clicks Start.
+        hits.push((Hit::Start, 0.0, x + start_w));
+
+        let mut region = |pm: &mut PixmapMut<'_>, hit: Hit, a: f32, b: f32| {
+            if hover == Some(hit) {
+                gfx::fill_rrect(pm, a, 3.0 * s, b - a, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 42]);
+            }
+            hits.push((hit, a, b));
+        };
         let lx = x + left_pad;
         let q = ((logo - 1.5 * s) / 2.0).floor();
         let ly = ((hf - logo) / 2.0).round();
@@ -455,7 +530,7 @@ impl MenuBar {
     }
 }
 
-fn draw_battery(pm: &mut Pixmap, x: f32, cy: f32, s: f32, pct: u8, ac: bool) {
+fn draw_battery<T: gfx::DrawTarget + ?Sized>(pm: &mut T, x: f32, cy: f32, s: f32, pct: u8, ac: bool) {
     let bw = BATTERY_BODY_W * s;
     let bh = 11.0 * s;
     let y = cy - bh / 2.0;
@@ -659,7 +734,7 @@ fn do_click(hit: Hit, kind: Click) {
             }
         }
         _ if matches!(kind, Click::Right) => bar_menu(),
-        Hit::Start => util::send_keys(&[VK_LWIN]),
+        Hit::Start => util::execute_start_click(StartClickIntent::Open),
         Hit::App => {
             tooltip::hide();
             app_window_menu();
@@ -673,6 +748,15 @@ fn do_click(hit: Hit, kind: Click) {
             util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x4E)]); // Win+N
         }
     }
+}
+
+/// Accept a Menu Bar Start click if released on Start OR after a slight downward/horizontal drift
+/// off the thin top strip while held under `SetCapture`.
+fn menubar_start_click_matches(hit_now: Option<Hit>, down: (f32, f32), up: (f32, f32), start_right: f32, bar_h: f32, scale: f32) -> bool {
+    if (up.1 - down.1).abs() > bar_h * 2.5 {
+        return false;
+    }
+    hit_now == Some(Hit::Start) || (up.0 >= -8.0 * scale && up.0 <= start_right + 24.0 * scale)
 }
 
 fn handle_lbutton_dblclk(pressed: &mut Option<Hit>, hit: Option<Hit>) -> Option<Hit> {
@@ -736,7 +820,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|b| {
                 b.tracking = false;
                 let had_hover = b.hover.take().is_some();
-                b.pressed = None;
+                if !b.captured {
+                    b.pressed = None;
+                }
                 if had_hover {
                     b.render();
                 }
@@ -744,9 +830,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tooltip::hide();
             LRESULT(0)
         }
+        WM_CAPTURECHANGED => {
+            with(|b| {
+                b.captured = false;
+                b.pressed = None;
+                b.start_down = None;
+            });
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-            let (x, _) = lparam_xy(lp);
-            with(|b| b.pressed = b.hit_at(x as f32));
+            let (x, y) = lparam_xy(lp);
+            let hit = with(|b| {
+                let h = b.hit_at(x as f32);
+                b.pressed = h;
+                h
+            })
+            .flatten();
+            if msg == WM_LBUTTONDOWN && hit.is_some() {
+                if hit == Some(Hit::Start) {
+                    let intent = util::capture_start_click_intent();
+                    with(|b| b.start_down = Some((x as f32, y as f32, intent)));
+                }
+                with(|b| b.captured = true);
+                SetCapture(hwnd);
+            }
             LRESULT(0)
         }
         WM_MBUTTONUP => {
@@ -770,30 +877,54 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let (x, _) = lparam_xy(lp);
-            let dbl = with(|b| {
+            let (x, y) = lparam_xy(lp);
+            let (dbl, preserved) = with(|b| {
                 let hit = b.hit_at(x as f32);
-                handle_lbutton_dblclk(&mut b.pressed, hit)
+                let dbl = handle_lbutton_dblclk(&mut b.pressed, hit);
+                (dbl, b.pressed)
             })
-            .flatten();
+            .unwrap_or((None, None));
             if let Some(h) = dbl {
                 do_click(h, Click::Double);
+            } else if preserved.is_some() {
+                if preserved == Some(Hit::Start) {
+                    let intent = util::capture_start_click_intent();
+                    with(|b| b.start_down = Some((x as f32, y as f32, intent)));
+                }
+                with(|b| b.captured = true);
+                SetCapture(hwnd);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            let (x, _) = lparam_xy(lp);
+            let (x, y) = lparam_xy(lp);
             let right = msg == WM_RBUTTONUP;
-            let hit = with(|b| {
+            let (was_captured, start_act, hit) = with(|b| {
+                let was_cap = std::mem::replace(&mut b.captured, false);
                 let h = b.hit_at(x as f32);
                 let p = b.pressed.take();
-                if h == p {
-                    h
-                } else {
-                    None
+                let sd = b.start_down.take();
+                if !right {
+                    if let Some((dx, dy, intent)) = sd {
+                        let start_right = b.hit_range(Hit::Start).map(|r| r.1).unwrap_or(36.0 * b.scale);
+                        let matched = menubar_start_click_matches(h, (dx, dy), (x as f32, y as f32), start_right, b.h as f32, b.scale);
+                        return (was_cap, Some((matched, intent)), None);
+                    }
                 }
+                let matched_hit = if h == p { h } else { None };
+                (was_cap, None, matched_hit)
             })
-            .flatten();
+            .unwrap_or((false, None, None));
+            if was_captured {
+                let _ = ReleaseCapture();
+            }
+            if let Some((matched, intent)) = start_act {
+                if matched {
+                    tooltip::hide();
+                    util::execute_start_click(intent);
+                }
+                return LRESULT(0);
+            }
             match hit {
                 Some(h) => do_click(h, if right { Click::Right } else { Click::Left }),
                 None if right => bar_menu(),
@@ -834,10 +965,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if a || c {
                             b.render();
                         }
-                        if b.clock_ticks % fg_every == 0 {
+                        if b.clock_ticks % (fg_every * 2) == 0 {
                             b.check_fullscreen();
                         }
                     });
+                }
+                T_TITLE_DEBOUNCE => {
+                    let _ = KillTimer(Some(hwnd), T_TITLE_DEBOUNCE);
+                    perform_title_refresh_all();
                 }
                 T_TIP => {
                     let _ = KillTimer(Some(hwnd), T_TIP);
@@ -937,12 +1072,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_FOREGROUND => {
             FG_PENDING.store(false, Ordering::Release);
+            let _ = KillTimer(Some(hwnd), T_TITLE_DEBOUNCE);
+            LAST_TITLE_UPDATE.with(|c| c.set(Some(Instant::now())));
             with_all(|b| {
                 b.check_fullscreen();
                 if b.update_foreground() {
                     b.render();
                 }
             });
+            LRESULT(0)
+        }
+        WM_APP_TITLE => {
+            TITLE_PENDING.store(false, Ordering::Release);
+            let elapsed = LAST_TITLE_UPDATE.with(|c| c.get().map(|t| t.elapsed().as_millis()));
+            let wait = title_debounce_wait_ms(elapsed);
+            if wait == 0 {
+                let _ = KillTimer(Some(hwnd), T_TITLE_DEBOUNCE);
+                perform_title_refresh_all();
+            } else {
+                SetTimer(Some(hwnd), T_TITLE_DEBOUNCE, wait, None);
+            }
             LRESULT(0)
         }
         WM_APP_APPBAR => {
@@ -1031,8 +1180,11 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             hits: vec![],
             hover: None,
             pressed: None,
+            captured: false,
+            start_down: None,
             tray: tray::visible(),
             overflow_count: tray::overflow().len(),
+            raw_fg_hwnd: HWND::default(),
             fg_hwnd: HWND::default(),
             app_name: "Desktop".into(),
             title: String::new(),
@@ -1093,6 +1245,16 @@ mod tests {
         let dbl = handle_lbutton_dblclk(&mut pressed, Some(Hit::Volume));
         assert_eq!(dbl, None);
         assert_eq!(pressed, Some(Hit::Volume));
+    }
+
+    #[test]
+    fn menubar_start_click_survives_slight_downward_drift_under_capture() {
+        // Clicking (39, 28) on 56px 2x Menu Bar and drifting down to y=70 still triggers Start
+        assert!(menubar_start_click_matches(None, (39.0, 28.0), (39.0, 70.0), 66.0, 56.0, 2.0));
+        assert!(menubar_start_click_matches(Some(Hit::Start), (10.0, 10.0), (20.0, 20.0), 66.0, 56.0, 2.0));
+        // Dragging far down or sideways cancels intentionally
+        assert!(!menubar_start_click_matches(None, (39.0, 28.0), (39.0, 220.0), 66.0, 56.0, 2.0));
+        assert!(!menubar_start_click_matches(None, (39.0, 28.0), (200.0, 28.0), 66.0, 56.0, 2.0));
     }
 
     #[test]
@@ -1194,5 +1356,14 @@ mod tests {
         // Visual gap between battery nub and clock text is compact (13px at 1x, down from 26.7px)
         let bat_to_clock_visual = (layout.clock.0 + TEXT_PILL_PAD) - (bat.1 - TEXT_PILL_PAD);
         assert_eq!(bat_to_clock_visual, TEXT_PILL_PAD * 2.0 + PILL_GAP);
+    }
+
+    #[test]
+    fn title_debounce_runs_first_update_immediately_and_coalesces_bursts() {
+        assert_eq!(title_debounce_wait_ms(None), 0);
+        assert_eq!(title_debounce_wait_ms(Some(0)), TITLE_DEBOUNCE_MS);
+        assert_eq!(title_debounce_wait_ms(Some(30)), TITLE_DEBOUNCE_MS - 30);
+        assert_eq!(title_debounce_wait_ms(Some(TITLE_DEBOUNCE_MS as u128)), 0);
+        assert_eq!(title_debounce_wait_ms(Some(500)), 0);
     }
 }

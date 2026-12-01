@@ -44,6 +44,7 @@ static WORKER_TID: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MERGE_ON_START: AtomicBool = AtomicBool::new(false);
 static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+static FG_IS_CABINET: AtomicBool = AtomicBool::new(false);
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 static CABINET_PID: AtomicU32 = AtomicU32::new(0);
 static SUPPRESSOR: OnceLock<Mutex<RecentSuppressor>> = OnceLock::new();
@@ -83,6 +84,12 @@ fn is_tracked_explorer_pid(pid: u32, shell_pid: u32, cabinet_pid: u32) -> bool {
         return true;
     }
     pid == shell_pid || pid == cabinet_pid
+}
+
+/// Only wake the Explorer STA worker on `EVENT_SYSTEM_FOREGROUND` when entering or leaving a
+/// `CabinetWClass` window (skipping all non-Explorer -> non-Explorer app switches).
+fn should_forward_fg_to_explorer_worker(is_cabinet: bool, was_cabinet: bool) -> bool {
+    is_cabinet || was_cabinet
 }
 
 fn refresh_shell_pid() -> u32 {
@@ -360,6 +367,7 @@ fn worker_main() {
             tr.reset(&snapshot_cabinet_tabs());
             let fg = GetForegroundWindow();
             tr.last_fg_cabinet = (!fg.is_invalid() && is_class_w(fg, CABINET_CLASS_W)).then_some(fg.0 as isize);
+            FG_IS_CABINET.store(tr.last_fg_cabinet.is_some(), Ordering::Release);
         }
 
         let hook_show = SetWinEventHook(
@@ -463,6 +471,7 @@ fn worker_main() {
             let _ = UnhookWinEvent(hook_name);
         }
         WORKER_TID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst).ok();
+        FG_IS_CABINET.store(false, Ordering::Release);
         WORKER_STATE.store(WORKER_STOPPED, Ordering::SeqCst);
         // If re-enabled while shutting down, spin up the replacement worker cleanly.
         if ENABLED.load(Ordering::SeqCst)
@@ -494,7 +503,12 @@ unsafe extern "system" fn win_event_cb(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
-        let _ = PostThreadMessageW(tid, WM_FG_CHANGED, WPARAM(hwnd.0 as usize), LPARAM(0));
+        let is_cab = is_class_w(hwnd, CABINET_CLASS_W);
+        let was_cab = FG_IS_CABINET.load(Ordering::Acquire);
+        if should_forward_fg_to_explorer_worker(is_cab, was_cab) {
+            FG_IS_CABINET.store(is_cab, Ordering::Release);
+            let _ = PostThreadMessageW(tid, WM_FG_CHANGED, WPARAM(hwnd.0 as usize), LPARAM(0));
+        }
         return;
     }
     if event == EVENT_OBJECT_NAMECHANGE {
@@ -1031,6 +1045,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
             let now = Instant::now();
             tr.admit(sec_raw, &snapshot_cabinet_tabs(), now);
             tr.last_fg_cabinet = Some(sec_raw);
+            FG_IS_CABINET.store(true, Ordering::Release);
         }
         return;
     };
@@ -1071,6 +1086,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
         tr.admit(primary_raw, &snapshot_cabinet_tabs(), now);
         tr.recent_loss.clear();
         tr.last_fg_cabinet = Some(primary_raw);
+        FG_IS_CABINET.store(true, Ordering::Release);
     }
 }
 
@@ -1191,5 +1207,13 @@ mod tests {
         assert!(!is_tracked_explorer_pid(5678, 1234, 0));
         // Separate folder process setting: cabinet PID also passes
         assert!(is_tracked_explorer_pid(5678, 1234, 5678));
+    }
+
+    #[test]
+    fn explorer_fg_filter_skips_non_explorer_to_non_explorer_switches() {
+        assert!(!should_forward_fg_to_explorer_worker(false, false));
+        assert!(should_forward_fg_to_explorer_worker(true, false));
+        assert!(should_forward_fg_to_explorer_worker(false, true));
+        assert!(should_forward_fg_to_explorer_worker(true, true));
     }
 }

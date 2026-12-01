@@ -31,6 +31,8 @@ const T_REFRESH: usize = 2;
 const T_TASKBAR: usize = 3;
 const T_PROGRESS: usize = 4;
 const T_DISPLAY: usize = 5;
+const T_REFRESH_DEBOUNCE: usize = 6;
+const REFRESH_DEBOUNCE_MS: u32 = 50;
 const ATTN_SECS: f32 = 1.5;
 
 struct Entry {
@@ -118,8 +120,10 @@ struct Dock {
     hovered: Option<usize>,
     pressed: Option<usize>,
     bounce: Vec<(String, Instant)>,
-    anim: bool,
+    /// Current `T_ANIM` timer interval in ms (0 = stopped, 16 = hover/drag 60 FPS, 33 = bounce 30 FPS).
+    anim_ms: u32,
     last_tick: Option<Instant>,
+    last_render: Option<Instant>,
     tracking: bool,
     fg: HWND,
     hidden: bool,
@@ -139,12 +143,13 @@ struct Dock {
     /// Start button (x, y, size) in the last layout, and its hover / pressed state.
     start_rect: Option<(f32, f32, f32)>,
     start_hover: bool,
-    start_pressed: bool,
+    /// Press origin + Start open/close intent captured on `WM_LBUTTONDOWN` (held under `SetCapture`).
+    start_down: Option<(f32, f32, StartClickIntent)>,
     /// Recycle Bin (x, y, size), the separator before it, its state and icon.
     trash_rect: Option<(f32, f32, f32)>,
     trash_sep: Option<f32>,
     trash_hover: bool,
-    trash_pressed: bool,
+    trash_down: Option<(f32, f32)>,
     trash_full: Option<bool>,
     trash_icon: Option<Rc<IconSet>>,
     /// Deferred icon re-extraction flag set during live slider preview drags.
@@ -159,6 +164,8 @@ thread_local! {
     static CURRENT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     /// Active WinEvent hooks installed while the dock is running (unhooked on destroy).
     static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
+    /// Timestamp of the last full `WM_APP_REFRESH` execution (for 50ms leading+trailing debounce).
+    static LAST_REFRESH: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
@@ -247,7 +254,7 @@ impl Dock {
         let sep = if self.sep_index().is_some() { self.sep_w } else { 0.0 };
         let base_total = n * self.base + (n - 1.0) * self.gap + 2.0 * self.hpad + sep + self.start_slot() + self.trash_slot();
         let mon_w = mon.right - mon.left;
-        let want = base_total + 3.2 * self.base * (self.maxs - 1.0) + 260.0 * s;
+        let want = base_total + 3.2 * self.base * (self.maxs - 1.0) + dock_side_pad(self.maxs, s);
         self.win_w = (want.ceil() as i32).min(mon_w);
         self.win_h = (label_room + self.mag_room + self.panel_h + self.bottom_margin).ceil() as i32;
         self.win_x = mon.left + (mon_w - self.win_w) / 2;
@@ -345,7 +352,10 @@ impl Dock {
 
     fn hit_trash(&self, x: f32) -> bool {
         let half = self.gap / 2.0;
-        self.trash_rect.map(|(tx, _, sz)| x >= tx - half && x < tx + sz + half).unwrap_or(false)
+        let right_edge = self.panel.0 + self.panel.2;
+        self.trash_rect
+            .map(|(tx, _, sz)| x >= tx - half && x <= right_edge.max(tx + sz + half))
+            .unwrap_or(false)
     }
 
     fn icon_px(&self) -> (i32, i32) {
@@ -381,7 +391,10 @@ impl Dock {
 
     fn hit_start(&self, x: f32) -> bool {
         let half = self.gap / 2.0;
-        self.start_rect.map(|(sx, _, sz)| x >= sx - half && x < sx + sz + half).unwrap_or(false)
+        let left_edge = self.panel.0;
+        self.start_rect
+            .map(|(sx, _, sz)| x >= left_edge.min(sx - half) && x < sx + sz + half)
+            .unwrap_or(false)
     }
 
     fn hit_x(&self, x: f32) -> Option<usize> {
@@ -398,7 +411,8 @@ impl Dock {
         let (w, h) = (self.win_w, self.win_h);
         let (px, py, pw, ph) = self.panel;
         let pin_mark = self.file_drag.as_ref().and_then(|f| f.pin_at).map(|_| self.pin_slot(self.mouse_x).1);
-        let pm = self.canvas.begin(w, h);
+        let Some(mut pm) = self.canvas.begin(w, h) else { return };
+        let pm = &mut pm;
 
         // Nearly invisible hit areas: keep the mouse "inside" while icons are magnified
         // and make the strip under the dock (screen edge) clickable.
@@ -419,9 +433,10 @@ impl Dock {
         }
         let icon_scale = self.cfg.icon_scale.clamp(0.65, 1.0);
         if let Some((sx, sy, sz)) = self.start_rect {
-            if self.start_hover || self.start_pressed {
+            let pressed = self.start_down.is_some();
+            if self.start_hover || pressed {
                 let (px_pad, py_pad) = (3.5 * s, 3.0 * s);
-                let a = if self.start_pressed { 26 } else { 40 };
+                let a = if pressed { 26 } else { 40 };
                 gfx::fill_rrect(pm, sx - px_pad, sy - py_pad, sz + 2.0 * px_pad, sz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             draw_start_logo(pm, sx, sy, sz, icon_scale);
@@ -430,9 +445,10 @@ impl Dock {
             let pad = 8.0 * s;
             gfx::fill_rect(pm, tsx, py + pad, (1.0 * s).max(1.0), ph - 2.0 * pad, [255, 255, 255, 70]);
             let target = self.file_drag.as_ref().map(|f| f.on_trash).unwrap_or(false);
-            if self.trash_hover || self.trash_pressed || target {
+            let pressed = self.trash_down.is_some();
+            if self.trash_hover || pressed || target {
                 let (px_pad, py_pad) = (3.5 * s, 3.0 * s);
-                let a = if self.trash_pressed { 26 } else { 40 };
+                let a = if pressed { 26 } else { 40 };
                 gfx::fill_rrect(pm, tx - px_pad, ty - py_pad, tsz + 2.0 * px_pad, tsz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
             }
             if let Some(set) = &self.trash_icon {
@@ -534,6 +550,7 @@ impl Dock {
             }
         }
         self.canvas.present(self.hwnd, self.win_x, self.win_y);
+        self.last_render = Some(Instant::now());
     }
 
     fn preview_target(&self, i: usize) -> Option<preview::Target> {
@@ -768,17 +785,29 @@ impl Dock {
         }
     }
 
-    fn ensure_anim(&mut self) {
-        if !self.anim {
-            self.anim = true;
-            unsafe {
-                SetTimer(Some(self.hwnd), T_ANIM, 15, None);
+    fn set_anim_rate(&mut self, ms: u32) {
+        if self.anim_ms == ms {
+            return;
+        }
+        self.anim_ms = ms;
+        unsafe {
+            if ms == 0 {
+                let _ = KillTimer(Some(self.hwnd), T_ANIM);
+                self.last_tick = None;
+            } else {
+                SetTimer(Some(self.hwnd), T_ANIM, ms, None);
             }
         }
     }
 
-    /// One animation frame. Returns whether the 15ms animation timer should keep running.
-    fn tick(&mut self) -> bool {
+    fn ensure_anim(&mut self) {
+        if self.anim_ms == 0 || self.anim_ms > 16 {
+            self.set_anim_rate(16);
+        }
+    }
+
+    /// One animation frame. Returns desired next timer interval in ms (0 = stop timer).
+    fn tick(&mut self) -> u32 {
         static FAKE_CURSOR: std::sync::OnceLock<Option<POINT>> = std::sync::OnceLock::new();
         let fake = *FAKE_CURSOR.get_or_init(|| {
             let s = std::env::var("WINDOCK_FAKE_CURSOR").ok()?;
@@ -815,12 +844,13 @@ impl Dock {
         self.start_hover = inside && self.hit_start(x);
         let trash_was = self.trash_hover;
         self.trash_hover = inside && self.hit_trash(x);
-        // stop bouncing once the app has a window (after at least one hop) or after 2 s
+        // Stop bouncing right after the first hop once the app window appears, or after 1.5s max.
         let entries = &self.entries;
+        let had_bounce = !self.bounce.is_empty() || !self.attn_bounce.is_empty();
         self.bounce.retain(|(k, t)| {
             let el = t.elapsed().as_secs_f32();
             let running = entries.iter().any(|e| &e.key == k && !e.windows.is_empty());
-            el < 2.0 && !(running && el > 0.5 && (el % 0.5) < 0.06)
+            should_keep_bounce(el, running)
         });
         self.attn_bounce.retain(|(_, t)| t.elapsed().as_secs_f32() < ATTN_SECS);
         if self.hovered != prev.2 {
@@ -835,24 +865,27 @@ impl Dock {
             || start_was != self.start_hover
             || trash_was != self.trash_hover
             || cursor_changed
+            || had_bounce
             || !self.bounce.is_empty()
             || !self.attn_bounce.is_empty();
         if changed {
             self.render();
         }
         self.file_drag_spring();
-        // Once hover settles at target (0 or 1), stop the 15ms timer; WM_MOUSEMOVE / WM_MOUSELEAVE
-        // will immediately wake us on the next pointer event without 67 Hz idle CPU wakeups.
+        // Once hover settles at target (0 or 1), stop the timer (0 Hz idle CPU);
+        // run smooth 60 FPS (16ms) for hover/drag, and lighter 30 FPS (33ms) for launch bounce.
         let hover_animating = (target - self.hover).abs() > 0.0;
-        let keep_running = hover_animating
-            || !self.bounce.is_empty()
-            || self.drag.is_some()
-            || !self.attn_bounce.is_empty()
-            || self.file_drag.is_some();
-        if !keep_running {
+        let next_ms = if hover_animating || self.drag.is_some() || self.file_drag.is_some() {
+            16
+        } else if !self.bounce.is_empty() || !self.attn_bounce.is_empty() {
+            33
+        } else {
+            0
+        };
+        if next_ms == 0 {
             self.last_tick = None;
         }
-        keep_running
+        next_ms
     }
 
     /// Re-enumerate windows and rebuild the entry list. Returns true when something changed.
@@ -877,7 +910,7 @@ impl Dock {
             .pins
             .iter()
             .map(|p| Entry {
-                key: format!("pin:{}", p.path.to_lowercase()),
+                key: p.key.clone(),
                 name: p.name.clone(),
                 pin: Some(p.path.clone()),
                 launch: Some(Launch::path(&p.path)),
@@ -1068,10 +1101,53 @@ fn icon_draw_rect(ix: f32, iy: f32, sz: f32, visual_scale: f32) -> (f32, f32, f3
     let scale = visual_scale.clamp(0.65, 1.0);
     let rsz = (sz * scale).round().max(12.0);
     let pad = ((sz - rsz) / 2.0).round();
-    (ix + pad, iy + pad, rsz)
+    ((ix + pad).round(), (iy + pad).round(), rsz)
 }
 
-fn draw_icon(pm: &mut tiny_skia::Pixmap, e: &Entry, ix: f32, iy: f32, sz: f32, opacity: f32) {
+/// Cap `WM_MOUSEMOVE` rendering to <=60 FPS so high-polling mice (250-1000 Hz) never trigger
+/// hundreds of full-Dock software renders per second, while keeping 0ms latency on hover entry.
+fn should_render_mousemove(anim_ms: u32, last_render_ms: Option<u128>) -> bool {
+    if anim_ms != 0 {
+        return false;
+    }
+    last_render_ms.map(|ms| ms >= 16).unwrap_or(true)
+}
+
+/// Keep launch bounce for up to 1.5s while the app starts, stopping cleanly as soon as the first
+/// hop finishes (>=0.5s) once the app's window is open (never missing a narrow phase window).
+fn should_keep_bounce(elapsed_secs: f32, running: bool) -> bool {
+    elapsed_secs < 1.5 && !(running && elapsed_secs >= 0.5)
+}
+
+/// Accept a Start/Trash button click if release stays near the press origin (surviving both
+/// magnification panel shifts and slight upward hand drift off the screen edge while captured).
+fn edge_button_click_matches(hit_now: bool, down: (f32, f32), up: (f32, f32), base: f32, panel_h: f32) -> bool {
+    if (up.1 - down.1).abs() > panel_h * 1.25 {
+        return false;
+    }
+    hit_now || (up.0 - down.0).abs() <= base * 0.90
+}
+
+/// Extra horizontal transparent padding on the Dock window: compact when magnification is off
+/// (saves ~15% DIB RAM and per-frame pixel bandwidth while keeping edge labels unclipped).
+fn dock_side_pad(maxs: f32, scale: f32) -> f32 {
+    if maxs <= 1.001 {
+        100.0 * scale
+    } else {
+        260.0 * scale
+    }
+}
+
+/// Leading+trailing debounce helper for `WM_APP_REFRESH`: returns `0` to run immediately (0ms
+/// first-event latency) or the remaining delay in ms when another refresh ran within 50ms.
+fn refresh_debounce_wait_ms(elapsed_ms: Option<u128>) -> u32 {
+    match elapsed_ms {
+        Some(ms) if ms < REFRESH_DEBOUNCE_MS as u128 => (REFRESH_DEBOUNCE_MS as u128 - ms).max(10) as u32,
+        _ => 0,
+    }
+}
+
+fn draw_icon<T: gfx::DrawTarget + ?Sized>(pm: &mut T, e: &Entry, ix: f32, iy: f32, sz: f32, opacity: f32) {
     match &e.icon {
         Some(set) => gfx::draw_image(pm, set.best_for(sz), ix, iy, sz, opacity),
         None => {
@@ -1086,7 +1162,7 @@ fn draw_icon(pm: &mut tiny_skia::Pixmap, e: &Entry, ix: f32, iy: f32, sz: f32, o
 }
 
 /// The Windows 11 logo: four blue squares, lighter towards the bottom right.
-fn draw_start_logo(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, sz: f32, icon_scale: f32) {
+fn draw_start_logo<T: gfx::DrawTarget + ?Sized>(pm: &mut T, x: f32, y: f32, sz: f32, icon_scale: f32) {
     let logo = (sz * (0.66 * (icon_scale.clamp(0.65, 1.0) / ICON_VISUAL_SCALE)).clamp(0.50, 0.78)).round();
     let gap = (logo * 0.07).max(1.0);
     let q = (logo - gap) / 2.0;
@@ -1099,7 +1175,7 @@ fn draw_start_logo(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, sz: f32, icon_sca
 }
 
 /// Taskbar progress (downloads, copies, installs…) as a bar across the bottom of the icon.
-fn draw_progress(pm: &mut tiny_skia::Pixmap, p: attention::Progress, ix: f32, iy: f32, sz: f32, s: f32) {
+fn draw_progress<T: gfx::DrawTarget + ?Sized>(pm: &mut T, p: attention::Progress, ix: f32, iy: f32, sz: f32, s: f32) {
     let bw = (sz * 0.8).round();
     let bh = (sz * 0.11).max(5.0 * s).round();
     let bx = (ix + (sz - bw) / 2.0).round();
@@ -1135,7 +1211,7 @@ fn progress_clock() -> f32 {
 }
 
 /// The app's overlay icon (unread count…) on the top-right corner of its dock icon.
-fn draw_badge(pm: &mut tiny_skia::Pixmap, badge: &tiny_skia::Pixmap, ix: f32, iy: f32, sz: f32, s: f32) {
+fn draw_badge<T: gfx::DrawTarget + ?Sized>(pm: &mut T, badge: &tiny_skia::Pixmap, ix: f32, iy: f32, sz: f32, s: f32) {
     let b = (sz * 0.42).max(16.0 * s).round();
     let bx = (ix + sz - b * 0.78).round();
     let by = (iy - b * 0.18).round();
@@ -1145,7 +1221,7 @@ fn draw_badge(pm: &mut tiny_skia::Pixmap, badge: &tiny_skia::Pixmap, ix: f32, iy
 }
 
 /// A name bubble centred on `cx`, just above `top`.
-fn draw_label(pm: &mut tiny_skia::Pixmap, s: f32, w: i32, cx: f32, top: f32, text: &str) {
+fn draw_label<T: gfx::DrawTarget + ?Sized>(pm: &mut T, s: f32, w: i32, cx: f32, top: f32, text: &str) {
     let fonts = gfx::fonts();
     let fs = 13.0 * s;
     let tw = gfx::text_width(&fonts.regular, fs, text);
@@ -1306,7 +1382,9 @@ fn bounce(key: String) {
     with(|d| {
         d.bounce.retain(|(k, _)| k != &key);
         d.bounce.push((key, Instant::now()));
-        d.ensure_anim();
+        if d.anim_ms == 0 {
+            d.set_anim_rate(33);
+        }
     });
 }
 
@@ -1677,6 +1755,29 @@ fn request_refresh() {
     }
 }
 
+fn perform_refresh_all() {
+    LAST_REFRESH.with(|c| c.set(Some(Instant::now())));
+    let wins = apps::list_windows();
+    let mut resized: Vec<HWND> = vec![];
+    with_all(|d| {
+        let old = (d.win_w, d.win_h);
+        if d.refresh_with(&wins) {
+            d.render();
+            if preview::is_visible() {
+                d.update_preview();
+            }
+        }
+        d.check_fullscreen();
+        if old != (d.win_w, d.win_h) {
+            resized.push(d.hwnd);
+        }
+    });
+    attention::prune();
+    for h in resized {
+        sync_appbar_of(h);
+    }
+}
+
 // ---------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1695,8 +1796,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = TrackMouseEvent(&mut tme);
                     d.tracking = true;
                 }
-                if d.tick() {
-                    d.ensure_anim();
+                let since_render = d.last_render.map(|t| t.elapsed().as_millis());
+                if should_render_mousemove(d.anim_ms, since_render) {
+                    let next_ms = d.tick();
+                    d.set_anim_rate(next_ms);
+                } else if d.anim_ms == 0 || d.anim_ms > 16 {
+                    // Coalesce high-polling mouse moves onto the next 16ms frame (<=60 FPS).
+                    d.set_anim_rate(16);
                 }
             });
             LRESULT(0)
@@ -1704,9 +1810,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             with(|d| {
                 d.tracking = false;
-                if d.tick() {
-                    d.ensure_anim();
-                }
+                let next_ms = d.tick();
+                d.set_anim_rate(next_ms);
             });
             LRESULT(0)
         }
@@ -1722,17 +1827,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !keep_preview {
                 preview::hide();
             }
-            with(|d| {
+            let hit_edge = with(|d| {
                 if d.hit_start(x as f32) {
-                    d.start_pressed = true;
-                    d.render();
-                    return;
+                    return Some(true);
                 }
                 if d.hit_trash(x as f32) {
-                    d.trash_pressed = true;
-                    d.render();
-                    return;
+                    return Some(false);
                 }
+                None
+            })
+            .flatten();
+            if let Some(is_start) = hit_edge {
+                if is_start {
+                    let intent = util::capture_start_click_intent();
+                    with(|d| {
+                        d.start_down = Some((x as f32, y as f32, intent));
+                        d.render();
+                    });
+                } else {
+                    with(|d| {
+                        d.trash_down = Some((x as f32, y as f32));
+                        d.render();
+                    });
+                }
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            with(|d| {
                 d.pressed = d.hit_x(x as f32);
                 if let Some(i) = d.pressed {
                     d.start_drag(i, x as f32, y as f32);
@@ -1743,28 +1864,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            // our own ReleaseCapture happens inside end_drag (state busy -> ignored here)
-            with(|d| d.cancel_drag());
+            // our own ReleaseCapture happens after taking start_down/trash_down/drag (ignored here)
+            with(|d| {
+                let had_edge = d.start_down.take().is_some() | d.trash_down.take().is_some();
+                d.cancel_drag();
+                if had_edge {
+                    d.render();
+                }
+            });
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, _) = lparam_xy(lp);
-            // Start button: open Start, like the Windows key
+            let (x, y) = lparam_xy(lp);
             let start = with(|d| {
-                let was_start = std::mem::take(&mut d.start_pressed);
-                if was_start {
-                    d.render();
+                let (dx, dy, intent) = d.start_down.take()?;
+                let matched = edge_button_click_matches(
+                    d.hit_start(x as f32),
+                    (dx, dy),
+                    (x as f32, y as f32),
+                    d.base,
+                    d.panel_h,
+                );
+                d.render();
+                Some((matched, intent))
+            })
+            .flatten();
+            if let Some((matched, intent)) = start {
+                let _ = ReleaseCapture();
+                if matched {
+                    util::execute_start_click(intent);
                 }
-                was_start && d.hit_start(x as f32)
-            });
-            if start == Some(true) {
-                util::send_keys(&[VK_LWIN]);
                 return LRESULT(0);
             }
-            let trash = with(|d| std::mem::take(&mut d.trash_pressed) && d.hit_trash(x as f32));
-            if trash == Some(true) {
-                crate::trash::open();
-                with(|d| d.render());
+            let trash = with(|d| {
+                let (dx, dy) = d.trash_down.take()?;
+                let matched = edge_button_click_matches(
+                    d.hit_trash(x as f32),
+                    (dx, dy),
+                    (x as f32, y as f32),
+                    d.base,
+                    d.panel_h,
+                );
+                d.render();
+                Some(matched)
+            })
+            .flatten();
+            if let Some(matched) = trash {
+                let _ = ReleaseCapture();
+                if matched {
+                    crate::trash::open();
+                }
                 return LRESULT(0);
             }
             if with(|d| d.end_drag()).flatten() == Some(true) {
@@ -1883,10 +2032,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             match wp.0 {
                 T_ANIM => {
-                    if let Some(false) = with(|d| d.tick()) {
-                        let _ = KillTimer(Some(hwnd), T_ANIM);
-                        with(|d| d.anim = false);
-                    }
+                    with(|d| {
+                        let next_ms = d.tick();
+                        d.set_anim_rate(next_ms);
+                    });
                 }
                 T_REFRESH => {
                     with(|d| {
@@ -1904,31 +2053,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(Some(hwnd), T_DISPLAY);
                     on_display_change();
                 }
+                T_REFRESH_DEBOUNCE => {
+                    let _ = KillTimer(Some(hwnd), T_REFRESH_DEBOUNCE);
+                    REFRESH_PENDING.store(false, Ordering::Release);
+                    perform_refresh_all();
+                }
                 _ => {}
             }
             LRESULT(0)
         }
         WM_APP_REFRESH => {
-            REFRESH_PENDING.store(false, Ordering::Release);
-            let wins = apps::list_windows();
-            let mut resized: Vec<HWND> = vec![];
-            with_all(|d| {
-                let old = (d.win_w, d.win_h);
-                if d.refresh_with(&wins) {
-                    d.render();
-                    if preview::is_visible() {
-                        d.update_preview();
-                    }
-                }
-                d.check_fullscreen();
-                if old != (d.win_w, d.win_h) {
-                    resized.push(d.hwnd);
-                }
-            });
-            attention::prune();
-            for h in resized {
-                sync_appbar_of(h);
+            let elapsed = LAST_REFRESH.with(|c| c.get().map(|t| t.elapsed().as_millis()));
+            let wait = refresh_debounce_wait_ms(elapsed);
+            if wait > 0 {
+                // Keep REFRESH_PENDING=true so further WinEvents in this burst don't even post.
+                SetTimer(Some(hwnd), T_REFRESH_DEBOUNCE, wait, None);
+                return LRESULT(0);
             }
+            let _ = KillTimer(Some(hwnd), T_REFRESH_DEBOUNCE);
+            REFRESH_PENDING.store(false, Ordering::Release);
+            perform_refresh_all();
             LRESULT(0)
         }
         WM_APP_FOREGROUND => {
@@ -2030,9 +2174,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     if event == EVENT_SYSTEM_FOREGROUND {
+        util::observe_start_window_event(hwnd, true, false);
+        util::notify_window_activity();
         request_foreground();
         crate::menubar::request_foreground();
-        request_refresh();
+        // Avoid full EnumWindows refresh on ordinary focus switches between already-known windows.
+        if !hwnd.is_invalid() {
+            let root = GetAncestor(hwnd, GA_ROOTOWNER);
+            let known = is_top_level_known(hwnd) || (!root.is_invalid() && is_top_level_known(root));
+            if !known {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let app_window = ex & WS_EX_APPWINDOW.0 != 0;
+                if app_window || (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0) {
+                    request_refresh();
+                }
+            }
+        }
         return;
     }
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
@@ -2040,9 +2197,12 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     }
     if event == EVENT_OBJECT_NAMECHANGE {
         if hwnd == GetForegroundWindow() {
-            crate::menubar::request_foreground();
+            crate::menubar::request_title_refresh();
         }
         return;
+    }
+    if event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_HIDE {
+        util::observe_start_window_event(hwnd, false, true);
     }
     // show / hide / destroy / (un)cloak of top-level windows
     if event == EVENT_OBJECT_DESTROY || GetAncestor(hwnd, GA_ROOT) == hwnd {
@@ -2050,12 +2210,18 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
             return;
         }
         // Skip tooltips, dropdown popups and non-activating overlays that cannot appear on the Dock.
-        if event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE {
+        if matches!(
+            event,
+            EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
+        ) {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let app_window = ex & WS_EX_APPWINDOW.0 != 0;
             if !app_window && (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0) && !is_top_level_known(hwnd) {
                 return;
             }
+        }
+        if event == EVENT_OBJECT_SHOW {
+            util::notify_window_activity();
         }
         request_refresh();
     }
@@ -2206,8 +2372,9 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             hovered: None,
             pressed: None,
             bounce: vec![],
-            anim: false,
+            anim_ms: 0,
             last_tick: None,
+            last_render: None,
             tracking: false,
             fg: HWND::default(),
             hidden: false,
@@ -2221,11 +2388,11 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             sep_x: None,
             start_rect: None,
             start_hover: false,
-            start_pressed: false,
+            start_down: None,
             trash_rect: None,
             trash_sep: None,
             trash_hover: false,
-            trash_pressed: false,
+            trash_down: None,
             trash_full: None,
             trash_icon: None,
             icons_need_reload: false,
@@ -2242,7 +2409,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             util::appbar_register(hwnd);
             sync_appbar_of(hwnd);
         }
-        SetTimer(Some(hwnd), T_REFRESH, 4000, None);
+        SetTimer(Some(hwnd), T_REFRESH, 10_000, None);
         if std::env::var_os("WINDOCK_FAKE_CURSOR").is_some() && primary {
             with_hwnd(hwnd, |d| d.ensure_anim());
         }
@@ -2335,5 +2502,53 @@ mod tests {
 
         let (_, _, csz) = icon_draw_rect(100.0, 20.0, 64.0, 0.72);
         assert!(csz < rsz && csz >= 44.0, "csz={csz}");
+    }
+
+    #[test]
+    fn mousemove_throttles_high_polling_mice_without_adding_first_frame_latency() {
+        // Fresh hover entry (no timer, no recent render) renders immediately
+        assert!(should_render_mousemove(0, None));
+        assert!(should_render_mousemove(0, Some(20)));
+        // High-polling mouse bursts (<16ms since last render) or active timer defer to T_ANIM
+        assert!(!should_render_mousemove(0, Some(2)));
+        assert!(!should_render_mousemove(16, Some(50)));
+        assert!(!should_render_mousemove(33, Some(50)));
+    }
+
+    #[test]
+    fn bounce_stops_reliably_after_first_hop_once_running() {
+        assert!(should_keep_bounce(0.2, false));
+        assert!(should_keep_bounce(0.2, true));
+        assert!(should_keep_bounce(0.9, false));
+        assert!(!should_keep_bounce(1.5, false));
+        // Even if startup lag skipped past 0.56s, stops immediately once running & >= 0.5s
+        assert!(!should_keep_bounce(0.58, true));
+    }
+
+    #[test]
+    fn edge_button_click_survives_magnification_shift_and_slight_upward_drift() {
+        // Panel shifted left by 30px during click so hit_now became false, cursor barely moved -> still clicks
+        assert!(edge_button_click_matches(false, (520.0, 1750.0), (522.0, 1750.0), 48.0, 90.0));
+        // Slight upward hand drift (60px above bottom pill) under mouse capture -> still clicks
+        assert!(edge_button_click_matches(true, (536.0, 1750.0), (536.0, 1690.0), 64.0, 90.0));
+        assert!(edge_button_click_matches(false, (536.0, 1750.0), (540.0, 1690.0), 64.0, 90.0));
+        // Dragging far sideways or far up into the screen cancels intentionally
+        assert!(!edge_button_click_matches(false, (520.0, 1750.0), (620.0, 1750.0), 48.0, 90.0));
+        assert!(!edge_button_click_matches(true, (536.0, 1750.0), (536.0, 1550.0), 64.0, 90.0));
+    }
+
+    #[test]
+    fn refresh_debounce_runs_first_event_immediately_and_coalesces_bursts() {
+        assert_eq!(refresh_debounce_wait_ms(None), 0);
+        assert_eq!(refresh_debounce_wait_ms(Some(50)), 0);
+        assert_eq!(refresh_debounce_wait_ms(Some(200)), 0);
+        assert_eq!(refresh_debounce_wait_ms(Some(10)), 40);
+        assert_eq!(refresh_debounce_wait_ms(Some(45)), 10);
+    }
+
+    #[test]
+    fn dock_side_pad_shrinks_when_magnification_is_disabled() {
+        assert_eq!(dock_side_pad(1.0, 2.0), 200.0);
+        assert_eq!(dock_side_pad(1.5, 2.0), 520.0);
     }
 }

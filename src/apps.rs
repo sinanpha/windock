@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 use tiny_skia::Pixmap;
 use windows::core::{Interface, BOOL, GUID, HSTRING, PWSTR};
@@ -67,10 +68,33 @@ impl IconSet {
     }
 }
 
+/// Process-wide HWND metadata cache shared between the UI thread and background helpers
+/// (e.g. `watch_and_focus_launched`), avoiding redundant `SHGetPropertyStoreForWindow` + `OpenProcess` calls.
+static META: OnceLock<Mutex<HashMap<isize, WinMeta>>> = OnceLock::new();
+
+fn meta_cache() -> &'static Mutex<HashMap<isize, WinMeta>> {
+    META.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 thread_local! {
-    static META: RefCell<HashMap<isize, WinMeta>> = RefCell::new(HashMap::new());
     static NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static SHELL_NAMES: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
     static ICONS: RefCell<HashMap<String, Rc<IconSet>>> = RefCell::new(HashMap::new());
+}
+
+fn cached_shell_display_name(path: &str) -> Option<String> {
+    if let Some(hit) = SHELL_NAMES.with(|c| c.borrow().get(path).cloned()) {
+        return hit;
+    }
+    let val = icons::shell_display_name(path);
+    SHELL_NAMES.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 128 {
+            map.clear();
+        }
+        map.insert(path.to_string(), val.clone());
+    });
+    val
 }
 
 /// Drop cached dock icon pixmaps (called when dock icon size / magnification / DPI changes).
@@ -106,12 +130,13 @@ fn is_app_window(h: HWND, own_pid: u32) -> bool {
         if ex & WS_EX_NOACTIVATE.0 != 0 && !app_window {
             return false;
         }
+        // Check cheap local window text length before making a cross-process DWM RPC.
+        if GetWindowTextLengthW(h) == 0 {
+            return false;
+        }
         let mut cloaked: u32 = 0;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
         if cloaked != 0 {
-            return false;
-        }
-        if GetWindowTextLengthW(h) == 0 {
             return false;
         }
         let mut pid = 0u32;
@@ -146,9 +171,9 @@ pub fn list_windows() -> Vec<HWND> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     // forget metadata of windows that are gone
-    META.with(|m| {
-        m.borrow_mut().retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
-    });
+    if let Ok(mut m) = meta_cache().lock() {
+        m.retain(|k, _| unsafe { IsWindow(Some(HWND(*k as *mut _))).as_bool() });
+    }
     ctx.v
 }
 
@@ -198,10 +223,12 @@ fn package_aumid(pid: u32) -> Option<String> {
 
 pub fn window_meta(h: HWND) -> WinMeta {
     let key = h.0 as isize;
-    if let Some(m) = META.with(|c| c.borrow().get(&key).cloned()) {
-        // UWP frames sometimes publish their AUMID late: retry until we have one.
-        if m.aumid.is_some() || m.class != "ApplicationFrameWindow" {
-            return m;
+    if let Ok(c) = meta_cache().lock() {
+        if let Some(m) = c.get(&key) {
+            // UWP frames sometimes publish their AUMID late: retry until we have one.
+            if m.aumid.is_some() || m.class != "ApplicationFrameWindow" {
+                return m.clone();
+            }
         }
     }
     let mut pid = 0u32;
@@ -212,11 +239,16 @@ pub fn window_meta(h: HWND) -> WinMeta {
     let exe = exe_for_pid(pid);
     let mut aumid = window_aumid(h).or_else(|| package_aumid(pid));
     // File Explorer windows publish no AppUserModelID, but its pinned shortcut has this one.
-    if aumid.is_none() && class == "CabinetWClass" && exe.to_lowercase().ends_with("\\explorer.exe") {
+    if aumid.is_none()
+        && class == "CabinetWClass"
+        && exe_basename(&exe).is_some_and(|f| f.eq_ignore_ascii_case("explorer.exe"))
+    {
         aumid = Some(EXPLORER_AUMID.into());
     }
     let m = WinMeta { pid, exe, aumid, class };
-    META.with(|c| c.borrow_mut().insert(key, m.clone()));
+    if let Ok(mut c) = meta_cache().lock() {
+        c.insert(key, m.clone());
+    }
     m
 }
 
@@ -300,7 +332,7 @@ pub fn app_name(meta: &WinMeta) -> String {
         name = Some(kind.display_name(&p));
     }
     if let (None, Some(a)) = (&name, &meta.aumid) {
-        name = icons::shell_display_name(&format!("shell:AppsFolder\\{a}"));
+        name = cached_shell_display_name(&format!("shell:AppsFolder\\{a}"));
         // a raw AUMID echoed back is not a useful name
         if name.as_deref() == Some(a.as_str()) {
             name = None;
@@ -345,7 +377,7 @@ pub fn launch_for(meta: &WinMeta) -> Option<Launch> {
     }
     if let Some(a) = &meta.aumid {
         let p = format!("shell:AppsFolder\\{a}");
-        if icons::shell_display_name(&p).is_some() {
+        if cached_shell_display_name(&p).is_some() {
             return Some(Launch::path(&p));
         }
     }
@@ -397,6 +429,8 @@ pub fn icon_for_window(h: HWND) -> Option<Rc<IconSet>> {
 #[derive(Clone, Debug)]
 pub struct Pin {
     pub path: String,
+    /// Precomputed `"pin:<lowercase path>"` grouping key to avoid per-refresh formatting.
+    pub key: String,
     pub name: String,
     pub aumid: Option<String>,
     pub target: Option<String>,
@@ -441,18 +475,24 @@ fn lnk_aumid(path: &str) -> Option<String> {
     }
 }
 
+fn exe_basename(path: &str) -> Option<&str> {
+    let f = path.rsplit(['\\', '/']).next()?;
+    (!f.is_empty()).then_some(f)
+}
+
 pub fn resolve_pin(path: &str) -> Pin {
     let lower = path.to_lowercase();
+    let key = format!("pin:{lower}");
     if lower.starts_with("shell:appsfolder\\") {
         let aumid = path[17..].to_string();
-        let name = icons::shell_display_name(path).unwrap_or_else(|| aumid.clone());
-        Pin { path: path.into(), name, aumid: Some(aumid), target: None }
+        let name = cached_shell_display_name(path).unwrap_or_else(|| aumid.clone());
+        Pin { path: path.into(), key, name, aumid: Some(aumid), target: None }
     } else if lower.ends_with(".lnk") {
         let (target, aumid) = lnk_target_and_aumid(path);
-        Pin { path: path.into(), name: exe_stem(path), aumid, target }
+        Pin { path: path.into(), key, name: exe_stem(path), aumid, target }
     } else {
         let name = file_description(path).unwrap_or_else(|| exe_stem(path));
-        Pin { path: path.into(), name, aumid: None, target: Some(path.into()) }
+        Pin { path: path.into(), key, name, aumid: None, target: Some(path.into()) }
     }
 }
 
@@ -470,16 +510,18 @@ impl Pin {
         !self.aumid_conflict(meta)
             && matches!(&self.target, Some(t) if !meta.exe.is_empty() && t.eq_ignore_ascii_case(&meta.exe))
     }
-    /// Same executable file name (e.g. a launcher stub vs. a versioned app folder).
+    /// Same executable file name (e.g. a launcher stub vs. a versioned app folder), zero-allocation.
     pub fn matches_exe_name(&self, meta: &WinMeta) -> bool {
-        if self.aumid_conflict(meta) {
+        if self.aumid_conflict(meta) || meta.exe.is_empty() {
             return false;
         }
-        let file = |p: &str| std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().to_lowercase());
-        match (&self.target, meta.exe.is_empty()) {
-            (Some(t), false) => {
-                let (a, b) = (file(t), file(&meta.exe));
-                a.is_some() && a == b && !matches!(a.as_deref(), Some("explorer.exe" | "applicationframehost.exe"))
+        match (&self.target, exe_basename(&meta.exe)) {
+            (Some(t), Some(b)) => {
+                exe_basename(t).is_some_and(|a| {
+                    a.eq_ignore_ascii_case(b)
+                        && !a.eq_ignore_ascii_case("explorer.exe")
+                        && !a.eq_ignore_ascii_case("applicationframehost.exe")
+                })
             }
             _ => false,
         }
@@ -495,7 +537,13 @@ mod tests {
     }
 
     fn pin(target: &str, aumid: Option<&str>) -> Pin {
-        Pin { path: "x.lnk".into(), name: "x".into(), aumid: aumid.map(str::to_string), target: Some(target.into()) }
+        Pin {
+            path: "x.lnk".into(),
+            key: "pin:x.lnk".into(),
+            name: "x".into(),
+            aumid: aumid.map(str::to_string),
+            target: Some(target.into()),
+        }
     }
 
     const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";

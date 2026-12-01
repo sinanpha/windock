@@ -34,6 +34,9 @@ const TRAY_SIGNATURE: i32 = 0x34753423;
 const T_PRUNE: usize = 1;
 const T_FIRST: usize = 2;
 const T_REBROADCAST: usize = 3;
+/// Cap stored tray icon bitmaps to 40x40 (crisp for 16px logical tray icons up to 250% DPI),
+/// avoiding oversized 128/256px tray bitmaps in RAM and expensive per-frame bicubic scaling.
+const MAX_TRAY_ICON_PX: u32 = 40;
 
 /// Ask every app to (re-)add its notification icons. Our own bars get the message too
 /// (synchronously, same thread) and must not treat it as an Explorer restart.
@@ -163,6 +166,22 @@ fn is_hidden_exe(exe: &str) -> bool {
     HIDDEN_EXES.with(|h| h.borrow().iter().any(|x| x.eq_ignore_ascii_case(exe)))
 }
 
+fn normalize_tray_pixmap(pm: Pixmap) -> Pixmap {
+    if pm.width() > MAX_TRAY_ICON_PX || pm.height() > MAX_TRAY_ICON_PX {
+        crate::gfx::downscale_pixmap(pm, MAX_TRAY_ICON_PX)
+    } else {
+        pm
+    }
+}
+
+fn pixmap_pixels_equal(a: Option<&Pixmap>, b: Option<&Pixmap>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.width() == y.width() && x.height() == y.height() && x.data() == y.data(),
+        _ => false,
+    }
+}
+
 fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
     ICONS.with(|cell| {
         let Ok(mut v) = cell.try_borrow_mut() else { return false };
@@ -226,13 +245,16 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
                     // For user-hidden tray apps, keep their first icon so Settings can display it,
                     // but skip repeated HICON GDI extraction on subsequent modify ticks.
                     if !hidden_by_user || t.icon.is_none() {
-                        t.icon = if nid.hicon != 0 {
-                            icons::hicon_to_pixmap(HICON(nid.hicon as usize as *mut _)).map(Rc::new)
+                        let next = if nid.hicon != 0 {
+                            icons::hicon_to_pixmap(HICON(nid.hicon as usize as *mut _)).map(normalize_tray_pixmap)
                         } else {
                             None
                         };
-                        if !hidden_by_user {
-                            visual_changed = true;
+                        if !pixmap_pixels_equal(t.icon.as_deref(), next.as_ref()) {
+                            t.icon = next.map(Rc::new);
+                            if !hidden_by_user {
+                                visual_changed = true;
+                            }
                         }
                     }
                 }
@@ -420,6 +442,15 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             LRESULT(0)
         }
+        WM_SYSCOMMAND | WM_COMMAND | WM_HOTKEY => {
+            // Forward SC_TASKLIST (Start menu) and shell hotkeys/commands to Explorer's real taskbar
+            // so WinDock's top-stacked Shell_TrayWnd never swallows Win-key or shell routing.
+            if let Some(real) = explorer_tray() {
+                let _ = PostMessageW(Some(real), msg, wp, lp);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -553,7 +584,7 @@ pub fn start(hidden_exes: &[String], overflow_exes: &[String]) {
         };
         FAKE_TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
         // When WinDock runs as administrator, normal apps must still be able to reach us.
-        crate::elevation::allow_messages(hwnd, &[WM_COPYDATA]);
+        crate::elevation::allow_messages(hwnd, &[WM_COPYDATA, WM_SYSCOMMAND, WM_COMMAND, WM_HOTKEY]);
         start_taskband(hwnd);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(Some(hwnd), T_PRUNE, 5000, None);
@@ -819,5 +850,26 @@ mod tests {
         assert_eq!(classify_exe("GoogleDriveFS.exe", &hidden, &overflow), TrayPlacement::Overflow);
         // Hidden takes priority over overflow
         assert_eq!(classify_exe("onedrive.exe", &hidden, &overflow), TrayPlacement::Hidden);
+    }
+
+    #[test]
+    fn tray_pixmap_dedupe_and_downscale_cap_oversized_icons() {
+        let mut a = Pixmap::new(32, 32).unwrap();
+        let mut b = Pixmap::new(32, 32).unwrap();
+        a.data_mut()[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        b.data_mut()[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        assert!(pixmap_pixels_equal(None, None));
+        assert!(pixmap_pixels_equal(Some(&a), Some(&b)));
+        assert!(!pixmap_pixels_equal(Some(&a), None));
+
+        b.data_mut()[0] = 99;
+        assert!(!pixmap_pixels_equal(Some(&a), Some(&b)));
+
+        let small = normalize_tray_pixmap(a);
+        assert_eq!((small.width(), small.height()), (32, 32));
+
+        let big = Pixmap::new(128, 128).unwrap();
+        let shrunk = normalize_tray_pixmap(big);
+        assert_eq!((shrunk.width(), shrunk.height()), (MAX_TRAY_ICON_PX, MAX_TRAY_ICON_PX));
     }
 }

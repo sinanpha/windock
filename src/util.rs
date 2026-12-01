@@ -1,10 +1,11 @@
 //! Small Win32 helpers shared by all modules.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -22,6 +23,7 @@ pub const WM_APP_SETTINGS: u32 = WM_APP + 6; // dock: open the settings window (
 pub const WM_APP_RELOAD: u32 = WM_APP + 7; // dock / menubar: config changed, re-read it
 pub const WM_APP_HOST_TRAY: u32 = WM_APP + 8; // host: standby Explorer tray icon callback
 pub const WM_APP_SYSINFO: u32 = WM_APP + 9; // menubar: audio/network status changed asynchronously
+pub const WM_APP_TITLE: u32 = WM_APP + 10; // menubar: active window title text changed (no fullscreen scan)
 
 pub static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static MENUBAR_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -156,14 +158,28 @@ pub fn class_name(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_LWIN | VK_RWIN | VK_APPS | VK_RMENU | VK_RCONTROL
+            | VK_INSERT | VK_DELETE | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+            | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_SNAPSHOT | VK_DIVIDE
+    )
+}
+
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+    let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -172,12 +188,270 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 }
 
 /// Press the keys in order, then release them in reverse order (e.g. Win+A).
-pub fn send_keys(vks: &[VIRTUAL_KEY]) {
+/// Returns the number of events inserted into the input stream (0 if blocked by UIPI).
+pub fn send_keys(vks: &[VIRTUAL_KEY]) -> u32 {
     let mut inputs: Vec<INPUT> = vks.iter().map(|&v| key_input(v, false)).collect();
     inputs.extend(vks.iter().rev().map(|&v| key_input(v, true)));
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) }
+}
+
+const CORE_WINDOW_CLASS_W: &[u16] = &[
+    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16,
+    b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16,
+    b'e' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'W' as u16,
+    b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+];
+
+fn is_class_utf16(h: HWND, want: &[u16]) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    n == want.len() && &buf[..n] == want
+}
+
+fn is_start_host_exe(exe_path: &str) -> bool {
+    let base = exe_file_name(exe_path);
+    base.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+        || base.eq_ignore_ascii_case("SearchHost.exe")
+}
+
+/// True when `h` is the visible, uncloaked Windows 11 Start / Search surface.
+unsafe fn is_visible_start_surface(h: HWND) -> bool {
+    if h.is_invalid() || !IsWindowVisible(h).as_bool() {
+        return false;
     }
+    let mut cloaked: u32 = 0;
+    if windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+        h,
+        windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        4,
+    )
+    .is_err()
+        || cloaked != 0
+    {
+        return false;
+    }
+    let mut r = RECT::default();
+    if GetWindowRect(h, &mut r).is_err() || r.right - r.left < 150 || r.bottom - r.top < 150 {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if pid == 0 {
+        return false;
+    }
+    is_start_host_exe(&crate::apps::exe_for_pid(pid))
+}
+
+/// Fast check for whether the Windows 11 Start / Search flyout is currently open on screen.
+pub fn is_start_menu_open() -> bool {
+    unsafe {
+        if is_visible_start_surface(GetForegroundWindow()) {
+            return true;
+        }
+        let mut after: Option<HWND> = None;
+        while let Ok(h) = FindWindowExW(None, after, w!("Windows.UI.Core.CoreWindow"), None) {
+            if h.is_invalid() {
+                break;
+            }
+            if is_visible_start_surface(h) {
+                return true;
+            }
+            after = Some(h);
+        }
+        false
+    }
+}
+
+static START_WAS_OPEN: AtomicBool = AtomicBool::new(false);
+static START_LAST_CLOSED: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static START_ACTION_BUSY: AtomicBool = AtomicBool::new(false);
+static START_ACTION_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn start_last_closed() -> &'static Mutex<Option<Instant>> {
+    START_LAST_CLOSED.get_or_init(|| Mutex::new(None))
+}
+
+/// Lightweight hook notification from `dock::win_event` whenever foreground or CoreWindow cloak
+/// state changes, so a Start-button click can tell if Windows' own click-outside hook just
+/// dismissed Start milliseconds before `WM_LBUTTONDOWN` reached our bar.
+pub fn observe_start_window_event(hwnd: HWND, foreground: bool, closing: bool) {
+    unsafe {
+        if foreground {
+            // Fast stack class check skips DWM RPC + OpenProcess on 99% of app focus switches.
+            let open = !hwnd.is_invalid()
+                && is_class_utf16(hwnd, CORE_WINDOW_CLASS_W)
+                && is_visible_start_surface(hwnd);
+            let prev = START_WAS_OPEN.swap(open, Ordering::AcqRel);
+            if prev && !open {
+                if let Ok(mut g) = start_last_closed().lock() {
+                    *g = Some(Instant::now());
+                }
+            }
+            return;
+        }
+        if closing && is_class_utf16(hwnd, CORE_WINDOW_CLASS_W) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && is_start_host_exe(&crate::apps::exe_for_pid(pid)) {
+                START_WAS_OPEN.store(false, Ordering::Release);
+                if let Ok(mut g) = start_last_closed().lock() {
+                    *g = Some(Instant::now());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartClickIntent {
+    Open,
+    Close,
+}
+
+/// Decide whether a Start button press should open or close Start:
+/// if Start is open right now, or closed within the last 80ms (i.e. Windows' own outside-click
+/// hook dismissed Start on this very mouse-down before our `WM_LBUTTONDOWN` ran), treat the click
+/// as closing Start so `WM_LBUTTONUP` never accidentally re-opens it.
+fn decide_start_click_action(open_now: bool, ms_since_closed: Option<u128>) -> StartClickIntent {
+    if open_now || ms_since_closed.is_some_and(|ms| ms <= 80) {
+        StartClickIntent::Close
+    } else {
+        StartClickIntent::Open
+    }
+}
+
+/// Capture whether clicking Start at `WM_LBUTTONDOWN` is meant to open or close the Start menu.
+pub fn capture_start_click_intent() -> StartClickIntent {
+    let open_now = is_start_menu_open();
+    let ms_since_closed = start_last_closed()
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|t| t.elapsed().as_millis()));
+    decide_start_click_action(open_now, ms_since_closed)
+}
+
+fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+fn any_mouse_button_down() -> bool {
+    is_vk_down(VK_LBUTTON) || is_vk_down(VK_RBUTTON) || is_vk_down(VK_MBUTTON)
+}
+
+fn wait_for_mouse_release(max_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    while is_vk_down(VK_LBUTTON) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_start_state(want_open: bool, max_ms: u64, my_gen: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    while Instant::now() < deadline {
+        if START_ACTION_GEN.load(Ordering::Acquire) != my_gen {
+            return true; // superseded by a newer Start click
+        }
+        if is_start_menu_open() == want_open {
+            return true;
+        }
+        if want_open && any_mouse_button_down() {
+            return true; // user clicked somewhere else: stop retrying
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    is_start_menu_open() == want_open
+}
+
+fn release_stuck_win_keys() {
+    let mut ups: Vec<INPUT> = Vec::new();
+    for vk in [VK_LWIN, VK_RWIN] {
+        if is_vk_down(vk) {
+            ups.push(key_input(vk, true));
+        }
+    }
+    if !ups.is_empty() {
+        unsafe {
+            SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Execute a captured Start-button click (`Open` or `Close`) reliably on Windows 11:
+/// - Serialized so rapid clicks never interleave `SendInput` events.
+/// - On `Close`: lets Windows' own mouse-down dismiss finish first so slow clicks never re-open Start.
+/// - On `Open`: sends an atomic `VK_LWIN` down+up pair, verifies `StartMenuExperienceHost` actually
+///   uncloaked, and automatically falls back to kernel `Ctrl+Esc` and Explorer `SC_TASKLIST` if a
+///   launching/focused app (e.g. Firefox right after Start -> Firefox) swallowed `VK_LWIN`.
+pub fn execute_start_click(intent: StartClickIntent) {
+    let my_gen = START_ACTION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if START_ACTION_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        struct BusyGuard;
+        impl Drop for BusyGuard {
+            fn drop(&mut self) {
+                START_ACTION_BUSY.store(false, Ordering::Release);
+            }
+        }
+        let _guard = BusyGuard;
+
+        wait_for_mouse_release(120);
+        if intent == StartClickIntent::Close {
+            std::thread::sleep(Duration::from_millis(50));
+            if !is_start_menu_open() {
+                return;
+            }
+            let _ = send_keys(&[VK_LWIN]);
+            if wait_for_start_state(false, 180, my_gen) {
+                return;
+            }
+            if is_start_menu_open() {
+                let _ = send_keys(&[VK_ESCAPE]);
+            }
+            return;
+        }
+
+        std::thread::sleep(Duration::from_millis(10));
+        if is_start_menu_open() {
+            return;
+        }
+        release_stuck_win_keys();
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+
+        // Attempt 1: single atomic VK_LWIN down+up (cannot be split by foreground transitions).
+        let sent_win = send_keys(&[VK_LWIN]);
+        if sent_win > 0 && wait_for_start_state(true, 260, my_gen) {
+            return;
+        }
+
+        // Attempt 2: kernel Ctrl+Esc hotkey (bypasses apps that drop standalone VK_LWIN key-up).
+        if START_ACTION_GEN.load(Ordering::Acquire) != my_gen || any_mouse_button_down() || is_start_menu_open() {
+            return;
+        }
+        let sent_ctrl_esc = send_keys(&[VK_CONTROL, VK_ESCAPE]);
+        if sent_ctrl_esc > 0 && wait_for_start_state(true, 260, my_gen) {
+            return;
+        }
+
+        // Attempt 3: direct SC_TASKLIST to Explorer's real Shell_TrayWnd (bypasses SendInput UIPI).
+        if START_ACTION_GEN.load(Ordering::Acquire) != my_gen || any_mouse_button_down() || is_start_menu_open() {
+            return;
+        }
+        if let Some(real) = crate::tray::explorer_tray() {
+            unsafe {
+                let _ = PostMessageW(Some(real), WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0));
+            }
+            let _ = wait_for_start_state(true, 180, my_gen);
+        }
+    });
 }
 
 // Windows of apps running as administrator (e.g. PowerToys) refuse ShowWindow / SetWindowPos
@@ -288,11 +562,28 @@ pub fn atomic_write(path: &std::path::Path, text: &str) {
 }
 
 static LAUNCH_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
+static WIN_ACTIVITY: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+fn win_activity() -> &'static (Mutex<u64>, Condvar) {
+    WIN_ACTIVITY.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// Signal any active `watch_and_focus_launched` watcher that a top-level window appeared or focused,
+/// avoiding tight 45ms `EnumWindows` + DWM polling loops while an app is cold-starting.
+pub fn notify_window_activity() {
+    let (lock, cv) = win_activity();
+    if let Ok(mut seq) = lock.lock() {
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+}
 
 /// Advance the dock interaction generation so any older pending launch watcher yields
 /// foreground priority to the most recently clicked / launched app.
 pub fn bump_launch_focus_gen() -> u64 {
-    LAUNCH_FOCUS_GEN.fetch_add(1, Ordering::AcqRel) + 1
+    let g = LAUNCH_FOCUS_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    notify_window_activity();
+    g
 }
 
 fn last_input_tick() -> u32 {
@@ -381,11 +672,40 @@ pub fn watch_and_focus_launched(
         let has_hint = !want_exe.is_empty() || !want_aumid.is_empty();
         let start = Instant::now();
         let deadline = start + Duration::from_millis(5500);
+        let min_scan_gap = Duration::from_millis(80);
+        let mut last_scan: Option<Instant> = None;
+        let mut last_seq = win_activity().0.lock().map(|g| *g).unwrap_or(0);
 
         while Instant::now() < deadline {
             if LAUNCH_FOCUS_GEN.load(Ordering::Acquire) != my_gen {
                 return;
             }
+            // Wait for WinEvent activity (or a relaxed 250ms fallback) instead of busy-polling
+            // EnumWindows + DwmGetWindowAttribute while heavy apps like Firefox cold-start.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_dur = remaining.min(Duration::from_millis(250));
+            let (lock, cv) = win_activity();
+            if let Ok(mut guard) = lock.lock() {
+                if *guard == last_seq {
+                    if let Ok((g, _)) = cv.wait_timeout(guard, wait_dur) {
+                        guard = g;
+                    } else {
+                        break;
+                    }
+                }
+                last_seq = *guard;
+            }
+            // Throttle scan bursts during heavy WinEvent storms (<=12.5 Hz max instead of 50-100 Hz).
+            if let Some(prev) = last_scan {
+                let since = prev.elapsed();
+                if since < min_scan_gap {
+                    std::thread::sleep((min_scan_gap - since).min(deadline.saturating_duration_since(Instant::now())));
+                }
+            }
+            if LAUNCH_FOCUS_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            last_scan = Some(Instant::now());
             let elapsed = start.elapsed();
             let allow_any_new = !has_hint || elapsed >= Duration::from_millis(1200);
             let mut found: Option<(HWND, bool)> = None;
@@ -442,14 +762,6 @@ pub fn watch_and_focus_launched(
                 }
                 return;
             }
-            let sleep_ms = if elapsed < Duration::from_secs(1) {
-                45
-            } else if elapsed < Duration::from_millis(2500) {
-                100
-            } else {
-                200
-            };
-            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
 }
@@ -536,7 +848,21 @@ pub fn cursor_pos() -> POINT {
     p
 }
 
-/// Is the foreground window a full-screen app (video, game, presentation) on the primary monitor?
+const FULLSCREEN_CACHE_MS: u128 = 80;
+
+thread_local! {
+    /// Short-lived per-monitor fullscreen cache shared by Dock and Menu Bar on the UI thread
+    /// so back-to-back `WM_APP_FOREGROUND` + `WM_APP_REFRESH` events run `EnumWindows` once instead of 3-4x.
+    static FS_CACHE: std::cell::RefCell<Vec<(RECT, bool, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn fullscreen_cache_lookup(entries: &[(RECT, bool, Instant)], mon: RECT, now: Instant) -> Option<bool> {
+    entries
+        .iter()
+        .find(|(r, _, _)| *r == mon)
+        .and_then(|(_, val, at)| (now.saturating_duration_since(*at).as_millis() <= FULLSCREEN_CACHE_MS).then_some(*val))
+}
+
 /// Is an app full screen on this monitor (video, game, presentation), or is the session
 /// locked? Looks at the top-most app window on the monitor, not just the foreground one:
 /// a video can stay full screen on one monitor while you work on another.
@@ -545,30 +871,48 @@ pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
     if *DUMP_ON.get_or_init(|| std::env::var_os("WINDOCK_DUMP").is_some()) {
         return false; // debug runs render even on the lock screen
     }
-    unsafe {
+    let now = Instant::now();
+    if let Some(hit) = FS_CACHE.with(|c| fullscreen_cache_lookup(&c.borrow(), *mon, now)) {
+        return hit;
+    }
+    let result = unsafe {
         use windows::Win32::UI::Shell::*;
         // locked / screen saver / user switching: get out of the way
         if let Ok(QUNS_NOT_PRESENT) = SHQueryUserNotificationState() {
-            return true;
-        }
-        struct Ctx {
-            mon: RECT,
-            result: Option<bool>,
-        }
-        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-            let ctx = &mut *(lp.0 as *mut Ctx);
-            match fullscreen_candidate(h, &ctx.mon) {
-                Some(covers) => {
-                    ctx.result = Some(covers);
-                    windows::core::BOOL(0) // stop: this is the top window on the monitor
-                }
-                None => windows::core::BOOL(1),
+            true
+        } else {
+            struct Ctx {
+                mon: RECT,
+                result: Option<bool>,
             }
+            unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+                let ctx = &mut *(lp.0 as *mut Ctx);
+                match fullscreen_candidate(h, &ctx.mon) {
+                    Some(covers) => {
+                        ctx.result = Some(covers);
+                        windows::core::BOOL(0) // stop: this is the top window on the monitor
+                    }
+                    None => windows::core::BOOL(1),
+                }
+            }
+            let mut ctx = Ctx { mon: *mon, result: None };
+            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+            ctx.result.unwrap_or(false)
         }
-        let mut ctx = Ctx { mon: *mon, result: None };
-        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-        ctx.result.unwrap_or(false)
-    }
+    };
+    FS_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(slot) = v.iter_mut().find(|(r, _, _)| *r == *mon) {
+            slot.1 = result;
+            slot.2 = now;
+        } else {
+            if v.len() >= 8 {
+                v.clear();
+            }
+            v.push((*mon, result, now));
+        }
+    });
+    result
 }
 
 /// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
@@ -700,5 +1044,40 @@ mod tests {
     fn exe_file_name_extracts_basename() {
         assert_eq!(exe_file_name(r"C:\Program Files\Mozilla Firefox\firefox.exe"), "firefox.exe");
         assert_eq!(exe_file_name("firefox.exe"), "firefox.exe");
+    }
+
+    #[test]
+    fn extended_virtual_keys_include_windows_keys() {
+        assert!(is_extended_vk(VK_LWIN));
+        assert!(is_extended_vk(VK_RWIN));
+        assert!(!is_extended_vk(VIRTUAL_KEY(0x41))); // 'A'
+    }
+
+    #[test]
+    fn start_click_intent_closes_when_open_or_just_dismissed_by_mousedown() {
+        assert_eq!(decide_start_click_action(true, None), StartClickIntent::Close);
+        assert_eq!(decide_start_click_action(false, Some(25)), StartClickIntent::Close);
+        assert_eq!(decide_start_click_action(false, Some(80)), StartClickIntent::Close);
+        // After launching an app from Start (>=250ms before user can move to Dock), opens normally
+        assert_eq!(decide_start_click_action(false, Some(250)), StartClickIntent::Open);
+        assert_eq!(decide_start_click_action(false, None), StartClickIntent::Open);
+    }
+
+    #[test]
+    fn start_host_exe_matches_start_and_search_hosts() {
+        assert!(is_start_host_exe(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));
+        assert!(is_start_host_exe(r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe"));
+        assert!(!is_start_host_exe(r"C:\Program Files\Mozilla Firefox\firefox.exe"));
+    }
+
+    #[test]
+    fn fullscreen_cache_hits_within_ttl_and_expires_after() {
+        let mon = RECT { left: 0, top: 0, right: 2880, bottom: 1800 };
+        let other = RECT { left: 2880, top: 0, right: 4800, bottom: 1080 };
+        let t0 = Instant::now();
+        let cache = vec![(mon, true, t0)];
+        assert_eq!(fullscreen_cache_lookup(&cache, mon, t0 + Duration::from_millis(30)), Some(true));
+        assert_eq!(fullscreen_cache_lookup(&cache, other, t0 + Duration::from_millis(30)), None);
+        assert_eq!(fullscreen_cache_lookup(&cache, mon, t0 + Duration::from_millis(120)), None);
     }
 }

@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 
 use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
-    Transform,
+    FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapMut, PixmapPaint, PixmapRef,
+    Rect, Stroke, Transform,
 };
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -43,6 +43,26 @@ fn load_font(names: &[&str]) -> Option<FontArc> {
 }
 
 pub type Rgba = [u8; 4];
+
+/// Common mutable rendering surface implemented by both heap `Pixmap` and single-buffer DIB `PixmapMut`.
+pub trait DrawTarget {
+    fn as_pixmap_mut(&mut self) -> PixmapMut<'_>;
+}
+
+impl DrawTarget for Pixmap {
+    #[inline]
+    fn as_pixmap_mut(&mut self) -> PixmapMut<'_> {
+        self.as_mut()
+    }
+}
+
+impl DrawTarget for PixmapMut<'_> {
+    #[inline]
+    fn as_pixmap_mut(&mut self) -> PixmapMut<'_> {
+        let (w, h) = (self.width(), self.height());
+        PixmapMut::from_bytes(self.data_mut(), w, h).expect("valid PixmapMut dimensions")
+    }
+}
 
 pub fn text_width(font: &FontArc, size: f32, text: &str) -> f32 {
     let sf = font.as_scaled(PxScale::from(size));
@@ -111,7 +131,8 @@ fn blend_px(data: &mut [u8], idx: usize, c: Rgba, cov: f32) {
 }
 
 /// Draw text with its baseline at `baseline`. Returns the x after the last glyph.
-pub fn draw_text(pm: &mut Pixmap, font: &FontArc, size: f32, x: f32, baseline: f32, text: &str, color: Rgba) -> f32 {
+pub fn draw_text<T: DrawTarget + ?Sized>(pm: &mut T, font: &FontArc, size: f32, x: f32, baseline: f32, text: &str, color: Rgba) -> f32 {
+    let mut pm = pm.as_pixmap_mut();
     let scale = PxScale::from(size);
     let sf = font.as_scaled(scale);
     let (w, h) = (pm.width() as i32, pm.height() as i32);
@@ -142,7 +163,8 @@ pub fn draw_text(pm: &mut Pixmap, font: &FontArc, size: f32, x: f32, baseline: f
 }
 
 /// Draw a single glyph (e.g. from the icon font) centred on (cx, cy).
-pub fn draw_glyph_centered(pm: &mut Pixmap, font: &FontArc, size: f32, ch: char, cx: f32, cy: f32, color: Rgba) {
+pub fn draw_glyph_centered<T: DrawTarget + ?Sized>(pm: &mut T, font: &FontArc, size: f32, ch: char, cx: f32, cy: f32, color: Rgba) {
+    let mut pm = pm.as_pixmap_mut();
     let scale = PxScale::from(size);
     let id = font.glyph_id(ch);
     let glyph = id.with_scale_and_position(scale, point(0.0, 0.0));
@@ -189,36 +211,36 @@ fn paint(c: Rgba) -> Paint<'static> {
     p
 }
 
-pub fn fill_path(pm: &mut Pixmap, path: &Path, c: Rgba) {
-    pm.fill_path(path, &paint(c), FillRule::Winding, Transform::identity(), None);
+pub fn fill_path<T: DrawTarget + ?Sized>(pm: &mut T, path: &Path, c: Rgba) {
+    pm.as_pixmap_mut().fill_path(path, &paint(c), FillRule::Winding, Transform::identity(), None);
 }
 
-pub fn stroke_path(pm: &mut Pixmap, path: &Path, c: Rgba, width: f32) {
+pub fn stroke_path<T: DrawTarget + ?Sized>(pm: &mut T, path: &Path, c: Rgba, width: f32) {
     let s = Stroke { width, ..Default::default() };
-    pm.stroke_path(path, &paint(c), &s, Transform::identity(), None);
+    pm.as_pixmap_mut().stroke_path(path, &paint(c), &s, Transform::identity(), None);
 }
 
-pub fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
+pub fn fill_rect<T: DrawTarget + ?Sized>(pm: &mut T, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
     if let Some(r) = Rect::from_xywh(x, y, w.max(0.0), h.max(0.0)) {
         let mut p = paint(c);
         p.anti_alias = false;
-        pm.fill_rect(r, &p, Transform::identity(), None);
+        pm.as_pixmap_mut().fill_rect(r, &p, Transform::identity(), None);
     }
 }
 
-pub fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+pub fn fill_rrect<T: DrawTarget + ?Sized>(pm: &mut T, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
     if let Some(p) = rounded_rect(x, y, w, h, r) {
         fill_path(pm, &p, c);
     }
 }
 
-pub fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, c: Rgba) {
+pub fn fill_circle<T: DrawTarget + ?Sized>(pm: &mut T, cx: f32, cy: f32, r: f32, c: Rgba) {
     if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
         fill_path(pm, &p, c);
     }
 }
 
-pub fn draw_image(pm: &mut Pixmap, img: &Pixmap, x: f32, y: f32, size: f32, opacity: f32) {
+pub fn draw_image<T: DrawTarget + ?Sized>(pm: &mut T, img: &Pixmap, x: f32, y: f32, size: f32, opacity: f32) {
     let w = img.width().max(1) as f32;
     let s = size / w;
     let exact_1to1 = (size - w).abs() <= 0.25
@@ -233,7 +255,7 @@ pub fn draw_image(pm: &mut Pixmap, img: &Pixmap, x: f32, y: f32, size: f32, opac
     };
     let t = Transform::from_row(s, 0.0, 0.0, s, x, y);
     let pp = PixmapPaint { opacity, quality, ..Default::default() };
-    pm.draw_pixmap(0, 0, img.as_ref(), &pp, t, None);
+    pm.as_pixmap_mut().draw_pixmap(0, 0, img.as_ref(), &pp, t, None);
 }
 
 /// High-quality downscale for oversized icon bitmaps (runs once at icon load time so per-frame
@@ -268,11 +290,14 @@ pub fn downscale_pixmap(img: Pixmap, target_px: u32) -> Pixmap {
     out
 }
 
-pub fn clear(pm: &mut Pixmap) {
-    pm.fill(Color::TRANSPARENT);
-}
-
 // ---------------------------------------------------------------- layered window surface
+
+/// Convert premultiplied RGBA pixels to BGRA in place (direct GDI DIB upload without a second buffer).
+fn swap_rgba_bgra_inplace(bytes: &mut [u8]) {
+    for px in bytes.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+}
 
 pub struct Surface {
     memdc: HDC,
@@ -309,22 +334,35 @@ impl Surface {
         }
     }
 
-    /// Copy an RGBA-premultiplied pixmap into the DIB (as BGRA) and push it to the layered window.
-    pub fn present(&mut self, hwnd: HWND, pm: &Pixmap, x: i32, y: i32) {
-        debug_assert!(pm.width() as i32 == self.w && pm.height() as i32 == self.h);
+    #[inline]
+    fn bytes_mut(&mut self) -> &mut [u8] {
         let n = (self.w * self.h * 4) as usize;
-        let src = pm.data();
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(self.bits, n);
-            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
+        unsafe { std::slice::from_raw_parts_mut(self.bits, n) }
+    }
+
+    /// Clear the DIB and borrow it directly as a `tiny-skia` `PixmapMut` (zero duplicate heap buffer).
+    fn begin_pixmap(&mut self) -> Option<PixmapMut<'_>> {
+        let (w, h) = (self.w as u32, self.h as u32);
+        let bytes = self.bytes_mut();
+        bytes.fill(0);
+        PixmapMut::from_bytes(bytes, w, h)
+    }
+
+    /// Swap the rendered RGBA DIB to BGRA in place and push it to the layered window.
+    fn present_inplace(&mut self, hwnd: HWND, x: i32, y: i32, dump_dir: Option<&str>) {
+        let (w, h) = (self.w, self.h);
+        if let Some(dir) = dump_dir {
+            let bytes = self.bytes_mut();
+            if let Some(pr) = PixmapRef::from_bytes(bytes, w as u32, h as u32) {
+                let name = crate::util::class_name(hwnd).replace('.', "_");
+                let _ = pr.to_owned().save_png(format!("{dir}/{name}@{x},{y}.png"));
             }
+        }
+        swap_rgba_bgra_inplace(self.bytes_mut());
+        unsafe {
             let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
             let pt = POINT { x, y };
-            let sz = SIZE { cx: self.w, cy: self.h };
+            let sz = SIZE { cx: w, cy: h };
             let src_pt = POINT { x: 0, y: 0 };
             let _ = UpdateLayeredWindow(
                 hwnd,
@@ -351,41 +389,33 @@ impl Drop for Surface {
     }
 }
 
-/// A pixmap + surface pair that is resized on demand.
+/// Single-buffer layered-window DIB surface resized on demand: renders directly into the GDI DIB
+/// via `PixmapMut`, cutting surface RAM in half and eliminating a full-frame heap-to-DIB memcpy.
 #[derive(Default)]
 pub struct Canvas {
-    pub pm: Option<Pixmap>,
     surface: Option<Surface>,
 }
 
 impl Canvas {
-    pub fn begin(&mut self, w: i32, h: i32) -> &mut Pixmap {
+    pub fn begin(&mut self, w: i32, h: i32) -> Option<PixmapMut<'_>> {
         let (w, h) = (w.max(1), h.max(1));
-        let ok = self.pm.as_ref().map(|p| p.width() as i32 == w && p.height() as i32 == h).unwrap_or(false);
+        let ok = self.surface.as_ref().map(|s| s.w == w && s.h == h).unwrap_or(false);
         if !ok {
-            self.pm = Pixmap::new(w as u32, h as u32);
             self.surface = Surface::new(w, h);
         }
-        let pm = self.pm.as_mut().unwrap();
-        clear(pm);
-        pm
+        self.surface.as_mut()?.begin_pixmap()
     }
 
     pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) {
         static DUMP_DIR: OnceLock<Option<String>> = OnceLock::new();
-        if let (Some(pm), Some(s)) = (self.pm.as_ref(), self.surface.as_mut()) {
-            s.present(hwnd, pm, x, y);
-            // Debug aid: WINDOCK_DUMP=<dir> saves every frame as <class>@x,y.png
-            if let Some(dir) = DUMP_DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()) {
-                let name = crate::util::class_name(hwnd).replace('.', "_");
-                let _ = pm.save_png(format!("{dir}/{name}@{x},{y}.png"));
-            }
+        if let Some(s) = self.surface.as_mut() {
+            let dump = DUMP_DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref();
+            s.present_inplace(hwnd, x, y, dump);
         }
     }
 
-    /// Release the offscreen Pixmap and GDI DIB surface (e.g. when a transient popup hides).
+    /// Release the GDI DIB surface (e.g. when a transient popup hides).
     pub fn release(&mut self) {
-        self.pm = None;
         self.surface = None;
     }
 }
@@ -545,5 +575,12 @@ mod tests {
         assert!(fitted.ends_with('…'));
         assert!(text_width(f, 15.0, &fitted) <= 120.0);
         assert_eq!(fit_text(f, 15.0, "Short", 500.0), "Short");
+    }
+
+    #[test]
+    fn swap_rgba_bgra_inplace_swaps_red_and_blue_preserving_green_and_alpha() {
+        let mut buf = [10, 20, 30, 200, 255, 128, 0, 255];
+        swap_rgba_bgra_inplace(&mut buf);
+        assert_eq!(buf, [30, 20, 10, 200, 0, 128, 255, 255]);
     }
 }

@@ -79,7 +79,8 @@ pub fn show(text: &str, x: i32, y: i32, scale: f32) {
         let hgt = (lines.len() as f32 * line_h + 12.0 * scale).ceil() as i32;
         let min_left = mon.left + 4;
         let left = (x - w / 2).clamp(min_left, (mon.right - w - 4).max(min_left));
-        let pm = canvas.begin(w, hgt);
+        let Some(mut pm) = canvas.begin(w, hgt) else { return };
+        let pm = &mut pm;
         if let Some(p) = gfx::rounded_rect(0.5, 0.5, w as f32 - 1.0, hgt as f32 - 1.0, 6.0 * scale) {
             gfx::fill_path(pm, &p, [40, 40, 44, 240]);
             gfx::stroke_path(pm, &p, [255, 255, 255, 45], 1.0);
