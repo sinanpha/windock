@@ -20,11 +20,13 @@ const T_POLL: usize = 1;
 const T_TIP: usize = 2;
 const MAX_COLS: usize = 5;
 
-const BG: Rgba = [42, 42, 48, 255];
-const HOVER: Rgba = [255, 255, 255, 26];
+const BG_FALLBACK: Rgba = [44, 44, 46, 255];
+const HOVER: Rgba = [255, 255, 255, 16];
+const HOVER_BORDER: Rgba = [255, 255, 255, 18];
 
 struct OverflowPopup {
     hwnd: HWND,
+    acrylic: bool,
     visible: bool,
     items: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>,
     anchor_x: i32,
@@ -103,10 +105,11 @@ fn ensure() {
         ) else {
             return;
         };
-        gfx::style_popup(hwnd, Some([72, 72, 78]));
+        let acrylic = gfx::style_popup_acrylic(hwnd, Some([56, 56, 60]));
         POPUP.with(|p| {
             *p.borrow_mut() = Some(OverflowPopup {
                 hwnd,
+                acrylic,
                 visible: false,
                 items: vec![],
                 anchor_x: 0,
@@ -250,12 +253,19 @@ impl OverflowPopup {
         }
         let Some(mut pm) = self.pm.take() else { return };
         let s = self.scale;
-        gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, BG);
+        if self.acrylic {
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+        } else {
+            gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, BG_FALLBACK);
+        }
         let isz = (18.0 * s).round();
         for (i, (_, icon, _)) in self.items.iter().enumerate() {
             let (cx, cy, cw, ch) = self.cell_rect(i);
             if self.hover == Some(i) {
-                gfx::fill_rrect(&mut pm, cx + 2.0 * s, cy + 2.0 * s, cw - 4.0 * s, ch - 4.0 * s, 5.0 * s, HOVER);
+                if let Some(p) = gfx::rounded_rect(cx + 2.0 * s, cy + 2.0 * s, cw - 4.0 * s, ch - 4.0 * s, 4.0 * s) {
+                    gfx::fill_path(&mut pm, &p, HOVER);
+                    gfx::stroke_path(&mut pm, &p, HOVER_BORDER, 1.0);
+                }
             }
             if let Some(img) = icon {
                 gfx::draw_image(
@@ -315,7 +325,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             POPUP.with(|p| {
                 if let Ok(g) = p.try_borrow() {
                     if let Some(pm) = g.as_ref().and_then(|x| x.pm.as_ref()) {
-                        gfx::blit(hdc, pm);
+                        gfx::blit_alpha(hdc, pm);
                     }
                 }
             });

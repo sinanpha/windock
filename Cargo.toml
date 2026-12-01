@@ -6,11 +6,11 @@ description = "macOS-style Dock + Menu Bar for Windows 11, written in Rust"
 
 [dependencies]
 tiny-skia = "0.11"
-ab_glyph = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 windows-core = "0.62"
+windows-numerics = "0.3"
 
 [dependencies.windows]
 version = "0.62"
@@ -18,6 +18,10 @@ features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",

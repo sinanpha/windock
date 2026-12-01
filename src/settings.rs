@@ -71,18 +71,23 @@ fn spawn_autostart_query(hwnd: HWND) {
     });
 }
 
-// Authentic Windows 11 Dark (Fluent / WinUI 3) palette
-const BASE_BG: Rgba = [32, 32, 32, 255]; // #202020 unified Mica-dark base
-const CARD_BG: Rgba = [43, 43, 43, 255]; // #2B2B2B LayerFillColorDefault
-const CARD_HOVER: Rgba = [50, 50, 50, 255]; // #323232 SubtleFillColorSecondary over card
-const CARD_BORDER: Rgba = [255, 255, 255, 14];
-const DIVIDER: Rgba = [255, 255, 255, 13];
-const CONTROL_BG: Rgba = [53, 53, 53, 255]; // #353535 ControlFillColorDefault
-const CONTROL_HOVER: Rgba = [62, 62, 62, 255]; // #3E3E3E ControlFillColorSecondary
-const CONTROL_BORDER: Rgba = [255, 255, 255, 22];
+// Authentic Windows 11 Dark (Fluent 2 / WinUI 3) translucent tokens over Mica Alt
+const BASE_BG_FALLBACK: Rgba = [32, 32, 32, 255]; // Opaque fallback on older Windows without Mica
+const LAYER_BG: Rgba = [28, 28, 28, 168]; // LayerOnMicaBaseAltFillColorDefault (matches Task Manager)
+const LAYER_BG_FALLBACK: Rgba = [39, 39, 39, 255];
+const LAYER_BORDER: Rgba = [255, 255, 255, 16];
+const CARD_BG: Rgba = [255, 255, 255, 13]; // CardBackgroundFillColorDefault
+const CARD_HOVER: Rgba = [255, 255, 255, 21]; // SubtleFillColorSecondary over card
+const CARD_BORDER: Rgba = [255, 255, 255, 15]; // CardStrokeColorDefault
+const DIVIDER: Rgba = [255, 255, 255, 16]; // DividerStrokeColorDefault
+const CONTROL_BG: Rgba = [255, 255, 255, 15]; // ControlFillColorDefault
+const CONTROL_HOVER: Rgba = [255, 255, 255, 23]; // ControlFillColorSecondary
+const CONTROL_BORDER: Rgba = [255, 255, 255, 20]; // ControlStrokeColorDefault
+const CONTROL_TOP_RIM: Rgba = [255, 255, 255, 30]; // ControlStrokeColorSecondary (top highlight)
+const SEGMENT_WELL: Rgba = [0, 0, 0, 56]; // Subtle recessed well over Mica layer
 const TEXT: Rgba = [255, 255, 255, 255];
-const TEXT_SEC: Rgba = [207, 207, 207, 255];
-const TEXT_MUTED: Rgba = [158, 158, 158, 255];
+const TEXT_SEC: Rgba = [255, 255, 255, 200]; // TextFillColorSecondary
+const TEXT_MUTED: Rgba = [255, 255, 255, 148]; // TextFillColorTertiary
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -127,16 +132,6 @@ impl Tab {
             Tab::MenuBar => '\u{E700}',
             Tab::Pins => '\u{E718}',
             Tab::Displays => '\u{E7F4}',
-        }
-    }
-
-    fn icon_tint(self, accent: Rgba) -> Rgba {
-        match self {
-            Tab::Overview => accent,
-            Tab::Dock => [96, 205, 255, 255],
-            Tab::MenuBar => [76, 194, 255, 255],
-            Tab::Pins => [154, 168, 255, 255],
-            Tab::Displays => [92, 214, 214, 255],
         }
     }
 }
@@ -255,6 +250,7 @@ struct HomeColumns {
 
 struct Settings {
     hwnd: HWND,
+    mica: bool,
     cfg: Config,
     tab: Tab,
     autostart: Autostart,
@@ -445,7 +441,7 @@ fn open_at(initial_tab: Option<Tab>) {
         ) else {
             return;
         };
-        gfx::style_app_window(hwnd, [BASE_BG[0], BASE_BG[1], BASE_BG[2]]);
+        let mica = gfx::style_app_window_mica(hwnd, [BASE_BG_FALLBACK[0], BASE_BG_FALLBACK[1], BASE_BG_FALLBACK[2]]);
         let hicon_big = app_icon::create_hicon((32.0 * scale).round() as u32);
         let hicon_small = app_icon::create_hicon((16.0 * scale).round() as u32);
         if let Some(ic) = hicon_big {
@@ -462,6 +458,7 @@ fn open_at(initial_tab: Option<Tab>) {
         };
         let mut s = Settings {
             hwnd,
+            mica,
             cfg: config::load(),
             tab: initial_tab.unwrap_or(Tab::Overview),
             autostart: elevation::autostart_fast(),
@@ -996,8 +993,34 @@ impl Settings {
         let elevated = elevation::is_elevated();
         let accent = self.accent;
 
-        // 1) Unified Windows 11 Mica-dark canvas (#202020) across the entire window
-        gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, BASE_BG);
+        // 1) Transparent Mica Alt base + Task Manager-style rounded top-left Layer pane
+        let mica = self.mica;
+        let paint_backdrop = |pm: &mut Pixmap| {
+            if mica {
+                pm.fill(tiny_skia::Color::TRANSPARENT);
+            } else {
+                gfx::fill_rect(pm, 0.0, 0.0, w as f32, h as f32, BASE_BG_FALLBACK);
+            }
+            let layer_bg = if mica { LAYER_BG } else { LAYER_BG_FALLBACK };
+            let r = 8.0 * s;
+            if let Some(p) = gfx::rounded_rect_corners(sb_w, 0.0, (w as f32 - sb_w).max(1.0), h as f32, r, 0.0, 0.0, 0.0) {
+                gfx::fill_path(pm, &p, layer_bg);
+            }
+            // Crisp 1px top + left Fluent layer stroke (extend right/bottom past clip so only top-left shows)
+            if let Some(p) = gfx::rounded_rect_corners(
+                sb_w + 0.5,
+                0.5,
+                (w as f32 - sb_w + 4.0).max(1.0),
+                h as f32 + 4.0,
+                r,
+                0.0,
+                0.0,
+                0.0,
+            ) {
+                gfx::stroke_path(pm, &p, LAYER_BORDER, 1.0);
+            }
+        };
+        paint_backdrop(&mut pm);
 
         let hovered_content = match self.hover {
             Some(HoverTarget::Content(i)) => Some(i),
@@ -1013,7 +1036,7 @@ impl Settings {
             self.clamp_scroll();
             if (self.scroll - old_scroll).abs() > 0.5 {
                 // Widening from 1-column to 2-column while scrolled down clamped scroll: re-render cleanly.
-                gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, BASE_BG);
+                paint_backdrop(&mut pm);
                 content_hots.clear();
                 let _ = self.render_home(&mut pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
             }
@@ -1026,12 +1049,10 @@ impl Settings {
             let frac = h as f32 / self.content_h;
             let bar_h = (h as f32 * frac).max(34.0 * s);
             let bar_y = (self.scroll / (self.content_h - h as f32)) * (h as f32 - bar_h);
-            gfx::fill_rrect(&mut pm, w as f32 - 6.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, [255, 255, 255, 76]);
+            gfx::fill_rrect(&mut pm, w as f32 - 6.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, [255, 255, 255, 84]);
         }
 
-        // 3) Seamless Left NavigationView (exact #202020 base, no vertical divider line)
-        gfx::fill_rect(&mut pm, 0.0, 0.0, sb_w, h as f32, BASE_BG);
-
+        // 3) Left NavigationView directly on transparent Windows 11 Mica Alt
         let mut sidebar_hots: Vec<Hot> = vec![];
         let hovered_sidebar = match self.hover {
             Some(HoverTarget::Sidebar(i)) => Some(i),
@@ -1041,13 +1062,13 @@ impl Settings {
         let fs_sub = (11.5 * s).round();
 
         // App identity block (mirrors Windows 11 Settings profile header)
-        let pad_x = 18.0 * s;
-        let isz = (38.0 * s).round();
-        gfx::fill_circle(&mut pm, pad_x + isz / 2.0, 20.0 * s + isz / 2.0, isz / 2.0 + 2.0 * s, [255, 255, 255, 10]);
-        gfx::draw_image(&mut pm, &self.brand_icon, pad_x, 20.0 * s, isz, 1.0);
+        let pad_x = 16.0 * s;
+        let isz = (36.0 * s).round();
+        gfx::fill_circle(&mut pm, pad_x + isz / 2.0, 18.0 * s + isz / 2.0, isz / 2.0 + 2.0 * s, [255, 255, 255, 12]);
+        gfx::draw_image(&mut pm, &self.brand_icon, pad_x, 18.0 * s, isz, 1.0);
         let brand_x = pad_x + isz + 12.0 * s;
         let brand_max = (sb_w - brand_x - 12.0 * s).max(40.0 * s);
-        gfx::draw_text(&mut pm, &fonts.bold, (14.5 * s).round(), brand_x, 36.0 * s, "WinDock", TEXT);
+        gfx::draw_text(&mut pm, &fonts.bold, (14.0 * s).round(), brand_x, 34.0 * s, "WinDock", TEXT);
         let status_line = match (active, elevated) {
             (true, true) => "Đang hoạt động · Admin",
             (true, false) => "Đang hoạt động",
@@ -1055,24 +1076,25 @@ impl Settings {
             (false, false) => "Đang tạm tắt",
         };
         let status_fit = gfx::fit_text(&fonts.regular, fs_sub, status_line, brand_max);
-        gfx::draw_text(&mut pm, &fonts.regular, fs_sub, brand_x, 53.0 * s, &status_fit, TEXT_MUTED);
+        gfx::draw_text(&mut pm, &fonts.regular, fs_sub, brand_x, 50.0 * s, &status_fit, TEXT_MUTED);
 
-        // NavigationView items
-        let mut ty = 80.0 * s;
+        // NavigationView items (Task Manager style: sleek monochrome icons + left accent pill)
+        let mut ty = 74.0 * s;
         let tab_h = 38.0 * s;
-        let tab_x = 12.0 * s;
-        let tab_w = sb_w - 24.0 * s;
+        let tab_x = 10.0 * s;
+        let tab_w = sb_w - 20.0 * s;
         for tab in Tab::ALL {
             let hi_idx = sidebar_hots.len();
             let selected = self.tab == tab;
             let hovered = hovered_sidebar == Some(hi_idx);
             if selected {
-                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 5.0 * s, [255, 255, 255, 16]);
+                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 4.0 * s, [255, 255, 255, 15]);
                 gfx::fill_rrect(&mut pm, tab_x, ty + (tab_h - 16.0 * s) / 2.0, 3.0 * s, 16.0 * s, 1.5 * s, accent);
             } else if hovered {
-                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 5.0 * s, [255, 255, 255, 10]);
+                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 4.0 * s, [255, 255, 255, 10]);
             }
             if let Some(icons) = &fonts.icons {
+                let ic_col = if selected { TEXT } else { TEXT_SEC };
                 gfx::draw_glyph_centered(
                     &mut pm,
                     icons,
@@ -1080,11 +1102,11 @@ impl Settings {
                     tab.glyph(),
                     tab_x + 20.0 * s,
                     ty + tab_h / 2.0,
-                    tab.icon_tint(accent),
+                    ic_col,
                 );
             }
             let font = if selected { &fonts.bold } else { &fonts.regular };
-            let tcol = if selected { TEXT } else { [240, 240, 240, 255] };
+            let tcol = if selected { TEXT } else { [255, 255, 255, 232] };
             gfx::draw_text(&mut pm, font, fs, tab_x + 40.0 * s, ty + tab_h / 2.0 + fs * 0.35, tab.title(), tcol);
 
             let badge_count = match tab {
@@ -1153,10 +1175,10 @@ impl Settings {
         let fs_sub = (11.5 * s).round();
         let card_title_fs = (16.5 * s).round();
 
-        // Page Title ("Tổng quan")
-        let title_fs = (26.0 * s).round();
+        // Page Title ("Tổng quan") — Segoe UI Variable Display SemiBold
+        let title_fs = (24.0 * s).round();
         let title_y0 = 20.0 * s;
-        gfx::draw_text(pm, &fonts.bold, title_fs, cx, title_y0 + off + title_fs, self.tab.title(), TEXT);
+        gfx::draw_text(pm, &fonts.display, title_fs, cx, title_y0 + off + title_fs, self.tab.title(), TEXT);
 
         // ---- Top Hero Summary Strip (mirrors Windows 11 Settings Home header strip)
         let hero_y0 = 68.0 * s;
@@ -1291,8 +1313,18 @@ impl Settings {
             gfx::fill_rect(pm, cols.left_x + 1.0, ry, cols.left_w - 2.0, 1.0, DIVIDER);
             if hovered {
                 if is_last {
-                    gfx::fill_rrect(pm, cols.left_x + 1.0, ry + 1.0, cols.left_w - 2.0, rec_row_h - 2.0, card_r - 1.0, CARD_HOVER);
-                    gfx::fill_rect(pm, cols.left_x + 1.0, ry + 1.0, cols.left_w - 2.0, card_r, CARD_HOVER);
+                    if let Some(p) = gfx::rounded_rect_corners(
+                        cols.left_x + 1.0,
+                        ry + 1.0,
+                        cols.left_w - 2.0,
+                        rec_row_h - 2.0,
+                        0.0,
+                        0.0,
+                        card_r - 1.0,
+                        card_r - 1.0,
+                    ) {
+                        gfx::fill_path(pm, &p, CARD_HOVER);
+                    }
                 } else {
                     gfx::fill_rect(pm, cols.left_x + 1.0, ry + 1.0, cols.left_w - 2.0, rec_row_h - 1.0, CARD_HOVER);
                 }
@@ -1397,8 +1429,18 @@ impl Settings {
             gfx::fill_rect(pm, cols.right_x + 1.0, r_y, cols.right_w - 2.0, 1.0, DIVIDER);
             if hovered {
                 if is_last {
-                    gfx::fill_rrect(pm, cols.right_x + 1.0, r_y + 1.0, cols.right_w - 2.0, int_row_h - 2.0, card_r - 1.0, CARD_HOVER);
-                    gfx::fill_rect(pm, cols.right_x + 1.0, r_y + 1.0, cols.right_w - 2.0, card_r, CARD_HOVER);
+                    if let Some(p) = gfx::rounded_rect_corners(
+                        cols.right_x + 1.0,
+                        r_y + 1.0,
+                        cols.right_w - 2.0,
+                        int_row_h - 2.0,
+                        0.0,
+                        0.0,
+                        card_r - 1.0,
+                        card_r - 1.0,
+                    ) {
+                        gfx::fill_path(pm, &p, CARD_HOVER);
+                    }
                 } else {
                     gfx::fill_rect(pm, cols.right_x + 1.0, r_y + 1.0, cols.right_w - 2.0, int_row_h - 1.0, CARD_HOVER);
                 }
@@ -1435,7 +1477,7 @@ impl Settings {
         let sy0 = ry_col + 66.0 * s;
         let sy = sy0 + off;
         let sh = 32.0 * s;
-        gfx::fill_rrect(pm, sx, sy, sw, sh, 5.0 * s, BASE_BG);
+        gfx::fill_rrect(pm, sx, sy, sw, sh, 5.0 * s, SEGMENT_WELL);
         if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, 5.0 * s) {
             gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
         }
@@ -1483,10 +1525,10 @@ impl Settings {
         let fs_sub = (11.5 * s).round();
         let fs_sec = (13.5 * s).round();
 
-        // Tab Header
+        // Tab Header — Segoe UI Variable Display SemiBold
         let hy = 20.0 * s + off;
-        let title_fs = (26.0 * s).round();
-        gfx::draw_text(pm, &fonts.bold, title_fs, cx, hy + title_fs, self.tab.title(), TEXT);
+        let title_fs = (24.0 * s).round();
+        gfx::draw_text(pm, &fonts.display, title_fs, cx, hy + title_fs, self.tab.title(), TEXT);
         let sub_t = gfx::fit_text(&fonts.regular, fs_sub, self.tab.subtitle(), cw);
         gfx::draw_text(pm, &fonts.regular, fs_sub, cx, hy + title_fs + 22.0 * s, &sub_t, TEXT_MUTED);
 
@@ -1619,7 +1661,7 @@ impl Settings {
                     let tx = cx + 18.0 * s + isz + 14.0 * s;
                     draw_label(pm, tx, sx - tx - 14.0 * s);
 
-                    gfx::fill_rrect(pm, sx, sy, seg_w, seg_h, 5.0 * s, BASE_BG);
+                    gfx::fill_rrect(pm, sx, sy, seg_w, seg_h, 5.0 * s, SEGMENT_WELL);
                     if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, seg_w - 1.0, seg_h - 1.0, 5.0 * s) {
                         gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
                     }
@@ -1821,24 +1863,26 @@ fn draw_win11_button(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, la
         gfx::fill_path(pm, &p, bg);
         gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
     }
+    // Signature WinUI 3 subtle top elevation specular highlight
+    gfx::fill_rect(pm, x + 4.0 * s, y + 0.5, (w - 8.0 * s).max(0.0), 1.0, CONTROL_TOP_RIM);
     let t = gfx::fit_text(&fonts.regular, fs, label, (w - 16.0 * s).max(20.0 * s));
     let tw = gfx::text_width(&fonts.regular, fs, &t);
     gfx::draw_text(pm, &fonts.regular, fs, x + (w - tw) / 2.0, y + h / 2.0 + fs * 0.35, &t, TEXT);
 }
 
-/// Authentic Windows 11 ToggleSwitch: dark hollow pill with thin outline when OFF,
+/// Authentic Windows 11 ToggleSwitch: translucent hollow pill with thin outline when OFF,
 /// filled with system accent + dark thumb when ON.
 fn draw_win11_switch(pm: &mut Pixmap, tx: f32, mid: f32, tw: f32, th: f32, s: f32, on: bool, accent: Rgba) {
     let ty = mid - th / 2.0;
     if on {
         gfx::fill_rrect(pm, tx, ty, tw, th, th / 2.0, accent);
-        gfx::fill_circle(pm, tx + tw - th / 2.0, mid, (th * 0.30).max(5.5 * s), [20, 20, 20, 255]);
+        gfx::fill_circle(pm, tx + tw - th / 2.0, mid, (th * 0.30).max(5.5 * s), [18, 18, 18, 255]);
     } else {
         if let Some(p) = gfx::rounded_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, th / 2.0) {
-            gfx::fill_path(pm, &p, [30, 30, 30, 255]);
-            gfx::stroke_path(pm, &p, [158, 158, 158, 255], 1.1 * s);
+            gfx::fill_path(pm, &p, [0, 0, 0, 36]);
+            gfx::stroke_path(pm, &p, [255, 255, 255, 145], 1.1 * s);
         }
-        gfx::fill_circle(pm, tx + th / 2.0, mid, (th * 0.28).max(5.0 * s), [204, 204, 204, 255]);
+        gfx::fill_circle(pm, tx + th / 2.0, mid, (th * 0.28).max(5.0 * s), [255, 255, 255, 200]);
     }
 }
 
@@ -2112,7 +2156,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             S.with(|c| {
                 if let Ok(g) = c.try_borrow() {
                     if let Some(pm) = g.as_ref().and_then(|s| s.pm.as_ref()) {
-                        gfx::blit(hdc, pm);
+                        gfx::blit_alpha(hdc, pm);
                     }
                 }
             });

@@ -82,6 +82,7 @@ struct Card {
 
 struct Preview {
     hwnd: HWND,
+    acrylic: bool,
     target: Option<Target>,
     pending: Option<Target>,
     visible: bool,
@@ -142,10 +143,11 @@ fn ensure() {
         ) else {
             return;
         };
-        gfx::style_popup(hwnd, Some([70, 70, 76]));
+        let acrylic = gfx::style_popup_acrylic(hwnd, Some([56, 56, 60]));
         PV.with(|p| {
             *p.borrow_mut() = Some(Preview {
                 hwnd,
+                acrylic,
                 target: None,
                 pending: None,
                 visible: false,
@@ -354,15 +356,19 @@ impl Preview {
         let s = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
         let k = self.k;
         let fonts = gfx::fonts();
-        gfx::fill_rect(pm, 0.0, 0.0, w as f32, h as f32, [32, 32, 36, 255]);
+        if self.acrylic {
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+        } else {
+            gfx::fill_rect(pm, 0.0, 0.0, w as f32, h as f32, [36, 36, 38, 255]);
+        }
         let icon = self.target.as_ref().and_then(|t| t.icon.clone());
         for (i, c) in self.cards.iter().enumerate() {
             let (x, y, cw, _ch) = c.rect;
             let hovered = self.hover == Some(i);
             if hovered {
-                gfx::fill_rrect(pm, x, y, c.rect.2, c.rect.3, 8.0 * s, [255, 255, 255, 24]);
-                if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, c.rect.2 - 1.0, c.rect.3 - 1.0, 8.0 * s) {
-                    gfx::stroke_path(pm, &p, [255, 255, 255, 28], 1.0);
+                gfx::fill_rrect(pm, x, y, c.rect.2, c.rect.3, 6.0 * s, [255, 255, 255, 16]);
+                if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, c.rect.2 - 1.0, c.rect.3 - 1.0, 6.0 * s) {
+                    gfx::stroke_path(pm, &p, [255, 255, 255, 22], 1.0);
                 }
             }
             let title_h = c.tbox.1 - y;
@@ -377,11 +383,12 @@ impl Preview {
             let tx = ix + isz + 8.0 * s;
             let max_w = (x + cw - (if hovered { close_w + 6.0 * s } else { 8.0 * s })) - tx;
             let t = gfx::fit_text(&fonts.regular, fs, &c.title, max_w);
-            gfx::draw_text(pm, &fonts.regular, fs, tx, y + title_h / 2.0 + fs * 0.36, &t, [255, 255, 255, 235]);
+            gfx::draw_text(pm, &fonts.regular, fs, tx, y + title_h / 2.0 + fs * 0.36, &t, [255, 255, 255, 245]);
             if hovered {
                 let (bx, by, bs) = close_rect(c, s);
                 if self.hover_close {
-                    gfx::fill_rrect(pm, bx, by, bs, bs, 5.0 * s, [255, 255, 255, 34]);
+                    // Authentic Windows 11 taskbar preview red close hover
+                    gfx::fill_rrect(pm, bx, by, bs, bs, 4.0 * s, [196, 43, 28, 225]);
                 }
                 if let Some(icons) = &fonts.icons {
                     gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), '\u{E8BB}', bx + bs / 2.0, by + bs / 2.0, [255, 255, 255, 255]);
@@ -605,7 +612,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PV.with(|p| {
                 if let Ok(g) = p.try_borrow() {
                     if let Some(pm) = g.as_ref().and_then(|p| p.pm.as_ref()) {
-                        gfx::blit(hdc, pm);
+                        gfx::blit_alpha(hdc, pm);
                     }
                 }
             });
