@@ -156,7 +156,10 @@ pub fn init(keep_tb: bool, start_standby: bool) {
             None,
         ) {
             HOST_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-            elevation::allow_messages(hwnd, &[WM_CLOSE, WM_APP_SETTINGS, crate::taskbar_created_msg()]);
+            elevation::allow_messages(
+                hwnd,
+                &[WM_CLOSE, WM_APP_SETTINGS, WM_APP_HOST_TRAY, crate::taskbar_created_msg()],
+            );
         }
     }
     if start_standby {
@@ -184,6 +187,7 @@ pub fn set_active(enable: bool) {
 
 /// Undo all WinDock system changes and destroy the host window on final process exit.
 pub fn shutdown() {
+    settings::close();
     remove_standby_tray();
     stop_bars();
     let hwnd = HWND(HOST_HWND.swap(0, Ordering::SeqCst) as *mut _);

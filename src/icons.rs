@@ -7,16 +7,42 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Render the icon of any shell path (exe, lnk, `shell:AppsFolder\<AUMID>`) at `size` px.
-pub fn shell_image(path: &str, size: i32) -> Option<Pixmap> {
+unsafe fn fetch_factory_image(f: &IShellItemImageFactory, size: i32) -> Option<Pixmap> {
+    let hbm = f
+        .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+        .ok()?;
+    let r = read_bitmap(hbm).and_then(|(buf, w, h)| to_pixmap(buf, w, h));
+    let _ = DeleteObject(hbm.into());
+    r
+}
+
+/// Fetch both resting (`small_px`) and magnified (`large_px`) dock icon pixmaps using a single
+/// `IShellItemImageFactory`, avoiding duplicate 256x256 extractions at >=125% DPI and downscaling
+/// oversized shell bitmaps once at load time.
+pub fn shell_icon_pair(path: &str, small_px: i32, large_px: i32) -> (Option<Pixmap>, Option<Pixmap>) {
+    let small_px = small_px.max(1);
+    let large_px = large_px.max(small_px);
     unsafe {
-        let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
-        let hbm = f
-            .GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
-            .ok()?;
-        let r = read_bitmap(hbm).and_then(|(buf, w, h)| to_pixmap(buf, w, h));
-        let _ = DeleteObject(hbm.into());
-        r
+        let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(&HSTRING::from(path), None) else {
+            return (None, None);
+        };
+        if (large_px - small_px).abs() <= 1 {
+            let pm = fetch_factory_image(&f, small_px).map(|p| crate::gfx::downscale_pixmap(p, small_px as u32));
+            return (pm, None);
+        }
+        // At 100% DPI (small <= 48), fetch small separately so dedicated pixel-hinted <=48px icons are preserved.
+        if small_px <= 48 && large_px > 48 {
+            let s = fetch_factory_image(&f, small_px).map(|p| crate::gfx::downscale_pixmap(p, small_px as u32));
+            let l = fetch_factory_image(&f, large_px).map(|p| crate::gfx::downscale_pixmap(p, large_px as u32));
+            return (s, l);
+        }
+        // At >=125% DPI (or both <=48), Shell returns the same bucket for both sizes: fetch once and derive both.
+        let Some(raw) = fetch_factory_image(&f, large_px) else {
+            return (None, None);
+        };
+        let l = crate::gfx::downscale_pixmap(raw, large_px as u32);
+        let s = crate::gfx::downscale_pixmap(l.clone(), small_px as u32);
+        (Some(s), Some(l))
     }
 }
 
@@ -116,9 +142,17 @@ pub fn hicon_to_pixmap(hicon: HICON) -> Option<Pixmap> {
 pub fn window_icon(h: HWND) -> Option<Pixmap> {
     unsafe {
         let mut res: usize = 0;
-        let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut res));
+        if !IsHungAppWindow(h).as_bool() {
+            let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 40, Some(&mut res));
+            if res == 0 {
+                let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_SMALL2 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 40, Some(&mut res));
+            }
+        }
         if res == 0 {
             res = GetClassLongPtrW(h, GCLP_HICON);
+        }
+        if res == 0 {
+            res = GetClassLongPtrW(h, GCLP_HICONSM);
         }
         if res == 0 {
             return None;

@@ -11,7 +11,7 @@
 //! still detach a window intentionally when needed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,14 +35,45 @@ const WM_FG_CHANGED: u32 = WM_APP + 53;
 const CMD_NEW_TAB: usize = 0xA21B;
 const TAB_LOSS_WINDOW: Duration = Duration::from_millis(1600);
 
+const WORKER_STOPPED: u8 = 0;
+const WORKER_STARTING: u8 = 1;
+const WORKER_RUNNING: u8 = 2;
+
+static WORKER_STATE: AtomicU8 = AtomicU8::new(WORKER_STOPPED);
 static WORKER_TID: AtomicU32 = AtomicU32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MERGE_ON_START: AtomicBool = AtomicBool::new(false);
+static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 static CABINET_PID: AtomicU32 = AtomicU32::new(0);
 static SUPPRESSOR: OnceLock<Mutex<RecentSuppressor>> = OnceLock::new();
 static DETACHED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 static TRACKER: OnceLock<Mutex<TabTracker>> = OnceLock::new();
+
+const CABINET_CLASS_W: &[u16] = &[
+    b'C' as u16, b'a' as u16, b'b' as u16, b'i' as u16, b'n' as u16, b'e' as u16, b't' as u16,
+    b'W' as u16, b'C' as u16, b'l' as u16, b'a' as u16, b's' as u16, b's' as u16,
+];
+const SHELL_TAB_CLASS_W: &[u16] = &[
+    b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'T' as u16, b'a' as u16,
+    b'b' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+    b'C' as u16, b'l' as u16, b'a' as u16, b's' as u16, b's' as u16,
+];
+
+/// Zero-allocation stack UTF-16 class name check for high-frequency WinEvent/Enum callbacks.
+fn is_class_w(h: HWND, want: &[u16]) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    n == want.len() && &buf[..n] == want
+}
+
+fn post_sync_tabs(tid: u32) {
+    if !SYNC_PENDING.swap(true, Ordering::AcqRel) {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 fn is_tracked_explorer_pid(pid: u32, shell_pid: u32, cabinet_pid: u32) -> bool {
     if pid == 0 {
@@ -91,28 +122,40 @@ struct TabTracker {
 }
 
 impl TabTracker {
+    /// Update tab lists and tab-loss timestamps ONLY for already-known cabinets (never silently
+    /// admitting newly spawned cabinets before `merge_window` has inspected them).
     fn sync(&mut self, cur: &HashMap<isize, Vec<isize>>, now: Instant) {
         self.recent_loss.retain(|k, t| cur.contains_key(k) && now.saturating_duration_since(*t) <= TAB_LOSS_WINDOW);
-        for (&cab, now_tabs) in cur {
-            if let Some(prev_tabs) = self.cabinets.get(&cab) {
+        self.cabinets.retain(|k, _| cur.contains_key(k));
+        for (&cab, prev_tabs) in &mut self.cabinets {
+            if let Some(now_tabs) = cur.get(&cab) {
                 if now_tabs.len() < prev_tabs.len() {
                     self.recent_loss.insert(cab, now);
                 }
+                *prev_tabs = now_tabs.clone();
             }
         }
-        self.cabinets.retain(|k, _| cur.contains_key(k));
-        for (&cab, now_tabs) in cur {
-            self.cabinets.insert(cab, now_tabs.clone());
+    }
+
+    /// Explicitly mark a kept cabinet (only window / detached / torn-out) as known and sync existing ones.
+    fn admit(&mut self, cab: isize, cur: &HashMap<isize, Vec<isize>>, now: Instant) {
+        self.sync(cur, now);
+        if let Some(tabs) = cur.get(&cab) {
+            self.cabinets.insert(cab, tabs.clone());
+        } else {
+            self.cabinets.entry(cab).or_default();
         }
     }
 
     fn on_foreground(&mut self, fg_cabinet: Option<isize>, cur: &HashMap<isize, Vec<isize>>, now: Instant) {
-        self.sync(cur, now);
-        self.last_fg_cabinet = fg_cabinet;
-        if fg_cabinet.is_none() {
+        if let Some(cab) = fg_cabinet {
+            self.admit(cab, cur, now);
+        } else {
+            self.sync(cur, now);
             // Focus left File Explorer (e.g. user clicked Desktop to open a folder): clear prior tab-close history.
             self.recent_loss.clear();
         }
+        self.last_fg_cabinet = fg_cabinet;
     }
 
     fn is_known(&self, cab: isize) -> bool {
@@ -242,17 +285,20 @@ pub fn set_enabled(on: bool, merge_existing: bool) {
         return;
     }
     ENABLED.store(true, Ordering::SeqCst);
-    let tid = WORKER_TID.load(Ordering::SeqCst);
-    if tid != 0 {
-        if merge_existing {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_MERGE_ALL, WPARAM(0), LPARAM(0));
-            }
-        }
+    if merge_existing {
+        MERGE_ON_START.store(true, Ordering::SeqCst);
+    }
+    if WORKER_STATE.compare_exchange(WORKER_STOPPED, WORKER_STARTING, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        std::thread::spawn(worker_main);
         return;
     }
-    MERGE_ON_START.store(merge_existing, Ordering::SeqCst);
-    std::thread::spawn(worker_main);
+    let tid = WORKER_TID.load(Ordering::SeqCst);
+    if tid != 0 && merge_existing {
+        MERGE_ON_START.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_MERGE_ALL, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 pub fn stop() {
@@ -285,12 +331,10 @@ pub fn merge_once_async() {
 // ---------------------------------------------------------------- STA worker thread
 
 fn snapshot_cabinet_tabs() -> HashMap<isize, Vec<isize>> {
-    let mut map = HashMap::new();
-    for (h, _, _) in enum_cabinets() {
-        let tabs: Vec<isize> = shell_tab_children(HWND(h as *mut _)).into_iter().map(|t| t.0 as isize).collect();
-        map.insert(h, tabs);
-    }
-    map
+    enum_cabinets_with_tabs()
+        .into_iter()
+        .map(|(h, _, tabs)| (h, tabs))
+        .collect()
 }
 
 fn worker_main() {
@@ -301,9 +345,11 @@ fn worker_main() {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
         WORKER_TID.store(tid, Ordering::SeqCst);
+        WORKER_STATE.store(WORKER_RUNNING, Ordering::SeqCst);
 
         if !ENABLED.load(Ordering::SeqCst) {
-            WORKER_TID.store(0, Ordering::SeqCst);
+            WORKER_TID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst).ok();
+            WORKER_STATE.store(WORKER_STOPPED, Ordering::SeqCst);
             CoUninitialize();
             return;
         }
@@ -313,7 +359,7 @@ fn worker_main() {
         if let Ok(mut tr) = tracker().lock() {
             tr.reset(&snapshot_cabinet_tabs());
             let fg = GetForegroundWindow();
-            tr.last_fg_cabinet = (util::class_name(fg) == "CabinetWClass").then_some(fg.0 as isize);
+            tr.last_fg_cabinet = (!fg.is_invalid() && is_class_w(fg, CABINET_CLASS_W)).then_some(fg.0 as isize);
         }
 
         let hook_show = SetWinEventHook(
@@ -361,6 +407,7 @@ fn worker_main() {
                     merge_all_existing();
                 }
                 WM_SYNC_TABS => {
+                    SYNC_PENDING.store(false, Ordering::Release);
                     let snap = snapshot_cabinet_tabs();
                     if let Ok(mut tr) = tracker().lock() {
                         tr.sync(&snap, Instant::now());
@@ -368,14 +415,24 @@ fn worker_main() {
                 }
                 WM_FG_CHANGED => {
                     let h = HWND(msg.wParam.0 as *mut _);
-                    let is_cab = !h.is_invalid() && util::class_name(h) == "CabinetWClass";
+                    let is_cab = !h.is_invalid() && is_class_w(h, CABINET_CLASS_W);
+                    if !is_cab {
+                        // Avoid full EnumWindows on every non-Explorer Alt+Tab; only sync when leaving Explorer.
+                        let leaving_explorer = tracker()
+                            .lock()
+                            .map(|tr| tr.last_fg_cabinet.is_some())
+                            .unwrap_or(false);
+                        if leaving_explorer {
+                            let snap = snapshot_cabinet_tabs();
+                            if let Ok(mut tr) = tracker().lock() {
+                                tr.on_foreground(None, &snap, Instant::now());
+                            }
+                        }
+                        continue;
+                    }
                     let snap = snapshot_cabinet_tabs();
                     let should_merge_new = if let Ok(mut tr) = tracker().lock() {
-                        let known = is_cab && tr.is_known(h.0 as isize);
-                        if !is_cab {
-                            tr.on_foreground(None, &snap, Instant::now());
-                            false
-                        } else if known {
+                        if tr.is_known(h.0 as isize) {
                             tr.on_foreground(Some(h.0 as isize), &snap, Instant::now());
                             false
                         } else {
@@ -406,6 +463,13 @@ fn worker_main() {
             let _ = UnhookWinEvent(hook_name);
         }
         WORKER_TID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst).ok();
+        WORKER_STATE.store(WORKER_STOPPED, Ordering::SeqCst);
+        // If re-enabled while shutting down, spin up the replacement worker cleanly.
+        if ENABLED.load(Ordering::SeqCst)
+            && WORKER_STATE.compare_exchange(WORKER_STOPPED, WORKER_STARTING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            std::thread::spawn(worker_main);
+        }
         CoUninitialize();
     }
 }
@@ -441,23 +505,23 @@ unsafe extern "system" fn win_event_cb(
         if !is_tracked_explorer_pid(pid, shell_pid, cab_pid) {
             return;
         }
-        if util::class_name(hwnd) == "CabinetWClass" {
+        if is_class_w(hwnd, CABINET_CLASS_W) {
             // Explorer updates the top-level window title whenever tabs are added/removed/torn out.
-            let _ = PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0));
+            post_sync_tabs(tid);
         }
         return;
     }
     if event == EVENT_OBJECT_SHOW {
-        let cls = util::class_name(hwnd);
-        if cls == "CabinetWClass" {
+        if is_class_w(hwnd, CABINET_CLASS_W) {
+            refresh_shell_pid();
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != 0 {
                 CABINET_PID.store(pid, Ordering::Relaxed);
             }
             let _ = PostThreadMessageW(tid, WM_MERGE_WINDOW, WPARAM(hwnd.0 as usize), LPARAM(0));
-        } else if cls == "ShellTabWindowClass" {
-            let _ = PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0));
+        } else if is_class_w(hwnd, SHELL_TAB_CLASS_W) {
+            post_sync_tabs(tid);
         }
     }
 }
@@ -485,21 +549,29 @@ fn is_key_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// Top-level `CabinetWClass` windows in Z-order: `(hwnd, is_minimized, tab_count)`.
-fn enum_cabinets() -> Vec<(isize, bool, usize)> {
+/// Top-level `CabinetWClass` windows in Z-order: `(hwnd, is_minimized, tab_child_hwnds)`.
+fn enum_cabinets_with_tabs() -> Vec<(isize, bool, Vec<isize>)> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let out = &mut *(lp.0 as *mut Vec<(isize, bool, usize)>);
-        if IsWindowVisible(h).as_bool() && util::class_name(h) == "CabinetWClass" {
-            let tabs = shell_tab_children(h).len();
+        let out = &mut *(lp.0 as *mut Vec<(isize, bool, Vec<isize>)>);
+        if IsWindowVisible(h).as_bool() && is_class_w(h, CABINET_CLASS_W) {
+            let tabs: Vec<isize> = shell_tab_children(h).into_iter().map(|t| t.0 as isize).collect();
             out.push((h.0 as isize, IsIconic(h).as_bool(), tabs));
         }
         windows::core::BOOL(1)
     }
-    let mut out: Vec<(isize, bool, usize)> = vec![];
+    let mut out: Vec<(isize, bool, Vec<isize>)> = vec![];
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut _ as isize));
     }
     out
+}
+
+/// Top-level `CabinetWClass` windows in Z-order: `(hwnd, is_minimized, tab_count)`.
+fn enum_cabinets() -> Vec<(isize, bool, usize)> {
+    enum_cabinets_with_tabs()
+        .into_iter()
+        .map(|(h, iconic, tabs)| (h, iconic, tabs.len()))
+        .collect()
 }
 
 /// Distinguish an active tab tear-out drag from a normal double-click on a Desktop folder
@@ -532,7 +604,7 @@ fn wait_is_tab_tear_drag(secondary: HWND) -> bool {
 fn shell_tab_children(cabinet: HWND) -> Vec<HWND> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
         let out = &mut *(lp.0 as *mut Vec<HWND>);
-        if util::class_name(h) == "ShellTabWindowClass" {
+        if is_class_w(h, SHELL_TAB_CLASS_W) {
             out.push(h);
         }
         windows::core::BOOL(1)
@@ -552,11 +624,13 @@ fn active_tab_child(cabinet: HWND) -> Option<HWND> {
         .or_else(|| tabs.first().copied())
 }
 
-/// Find the `IShellBrowser` for a given `CabinetWClass` window, optionally matching a specific
-/// `ShellTabWindowClass` child HWND.
-fn find_shell_browser(cabinet: HWND, tab_hwnd: Option<HWND>) -> Option<IShellBrowser> {
+fn open_shell_windows() -> Option<IShellWindows> {
+    unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok() }
+}
+
+/// Find the `IShellBrowser` for a given `CabinetWClass` window inside an existing `IShellWindows`.
+fn find_shell_browser_in(windows: &IShellWindows, cabinet: HWND, tab_hwnd: Option<HWND>) -> Option<IShellBrowser> {
     unsafe {
-        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
         let count = windows.Count().ok()?;
         let mut fallback: Option<IShellBrowser> = None;
         for i in 0..count {
@@ -599,6 +673,13 @@ fn find_shell_browser(cabinet: HWND, tab_hwnd: Option<HWND>) -> Option<IShellBro
     }
 }
 
+/// Find the `IShellBrowser` for a given `CabinetWClass` window, optionally matching a specific
+/// `ShellTabWindowClass` child HWND.
+fn find_shell_browser(cabinet: HWND, tab_hwnd: Option<HWND>) -> Option<IShellBrowser> {
+    let windows = open_shell_windows()?;
+    find_shell_browser_in(&windows, cabinet, tab_hwnd)
+}
+
 fn capture_browser_location(browser: &IShellBrowser) -> Option<CapturedLocation> {
     unsafe {
         let view: IShellView = browser.QueryActiveShellView().ok()?;
@@ -623,13 +704,19 @@ fn capture_browser_location(browser: &IShellBrowser) -> Option<CapturedLocation>
 
 fn wait_for_location(cabinet: HWND, timeout: Duration) -> Option<CapturedLocation> {
     let deadline = Instant::now() + timeout;
+    let mut shell_windows = open_shell_windows();
     loop {
         if unsafe { !IsWindow(Some(cabinet)).as_bool() } {
             return None;
         }
-        if let Some(browser) = find_shell_browser(cabinet, None) {
-            if let Some(loc) = capture_browser_location(&browser) {
-                return Some(loc);
+        if shell_windows.is_none() {
+            shell_windows = open_shell_windows();
+        }
+        if let Some(sw) = &shell_windows {
+            if let Some(browser) = find_shell_browser_in(sw, cabinet, None) {
+                if let Some(loc) = capture_browser_location(&browser) {
+                    return Some(loc);
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -656,11 +743,17 @@ fn wait_for_new_tab_child(primary: HWND, before: &[HWND], timeout: Duration) -> 
 
 fn wait_for_tab_browser(primary: HWND, tab_hwnd: HWND, timeout: Duration) -> Option<IShellBrowser> {
     let deadline = Instant::now() + timeout;
+    let mut shell_windows = open_shell_windows();
     loop {
-        if let Some(b) = find_shell_browser(primary, Some(tab_hwnd)) {
-            // Ensure its active shell view is ready before calling BrowseObject.
-            if unsafe { b.QueryActiveShellView().is_ok() } {
-                return Some(b);
+        if shell_windows.is_none() {
+            shell_windows = open_shell_windows();
+        }
+        if let Some(sw) = &shell_windows {
+            if let Some(b) = find_shell_browser_in(sw, primary, Some(tab_hwnd)) {
+                // Ensure its active shell view is ready before calling BrowseObject.
+                if unsafe { b.QueryActiveShellView().is_ok() } {
+                    return Some(b);
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -702,14 +795,15 @@ fn close_cabinet_completely(cabinet: HWND) {
 }
 
 fn primary_has_folder(primary: HWND, target: &OwnedPidl, check_all_tabs: bool) -> bool {
+    let Some(sw) = open_shell_windows() else { return false };
     if !check_all_tabs {
-        return find_shell_browser(primary, active_tab_child(primary))
+        return find_shell_browser_in(&sw, primary, active_tab_child(primary))
             .and_then(|b| capture_browser_location(&b))
             .map(|cur| unsafe { ILIsEqual(cur.folder.0 as *const _, target.0 as *const _).as_bool() })
             .unwrap_or(false);
     }
     for tab in shell_tab_children(primary) {
-        if let Some(cur) = find_shell_browser(primary, Some(tab)).and_then(|b| capture_browser_location(&b)) {
+        if let Some(cur) = find_shell_browser_in(&sw, primary, Some(tab)).and_then(|b| capture_browser_location(&b)) {
             if unsafe { ILIsEqual(cur.folder.0 as *const _, target.0 as *const _).as_bool() } {
                 return true;
             }
@@ -803,9 +897,10 @@ fn capture_all_tab_locations(cabinet: HWND) -> Option<Vec<CapturedLocation>> {
     if tabs.len() <= 1 {
         return wait_for_location(cabinet, Duration::from_millis(2500)).map(|loc| vec![loc]);
     }
+    let sw = open_shell_windows()?;
     let mut locs = Vec::with_capacity(tabs.len());
     for tab in tabs {
-        let browser = find_shell_browser(cabinet, Some(tab))?;
+        let browser = find_shell_browser_in(&sw, cabinet, Some(tab))?;
         let loc = capture_browser_location(&browser)?;
         locs.push(loc);
     }
@@ -870,7 +965,7 @@ fn check_and_mark_tear_out(sec_raw: isize) -> bool {
         mark_detached(sec_raw);
         mark_detached(src_cab);
         if let Ok(mut tr) = tracker().lock() {
-            tr.sync(&snap, now);
+            tr.admit(sec_raw, &snap, now);
             tr.recent_loss.remove(&src_cab);
         }
         return true;
@@ -882,7 +977,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
     if secondary.is_invalid() || unsafe { !IsWindow(Some(secondary)).as_bool() } {
         return;
     }
-    if util::class_name(secondary) != "CabinetWClass" {
+    if !is_class_w(secondary, CABINET_CLASS_W) {
         return;
     }
     let sec_raw = secondary.0 as isize;
@@ -903,14 +998,14 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
         if tabs > 1 {
             mark_detached(sec_raw);
             if let Ok(mut tr) = tracker().lock() {
-                tr.sync(&snapshot_cabinet_tabs(), now);
+                tr.admit(sec_raw, &snapshot_cabinet_tabs(), now);
             }
             return;
         }
         if is_key_down(VK_SHIFT) {
             mark_detached(sec_raw);
             if let Ok(mut tr) = tracker().lock() {
-                tr.sync(&snapshot_cabinet_tabs(), now);
+                tr.admit(sec_raw, &snapshot_cabinet_tabs(), now);
             }
             return;
         }
@@ -922,7 +1017,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
             if dragging {
                 mark_detached(sec_raw);
                 if let Ok(mut tr) = tracker().lock() {
-                    tr.sync(&snapshot_cabinet_tabs(), Instant::now());
+                    tr.admit(sec_raw, &snapshot_cabinet_tabs(), Instant::now());
                 }
             }
             return;
@@ -934,7 +1029,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
         // This is the only File Explorer window: remember it so later tab tear-outs can compare against it.
         if let Ok(mut tr) = tracker().lock() {
             let now = Instant::now();
-            tr.sync(&snapshot_cabinet_tabs(), now);
+            tr.admit(sec_raw, &snapshot_cabinet_tabs(), now);
             tr.last_fg_cabinet = Some(sec_raw);
         }
         return;
@@ -952,7 +1047,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
         if shell_tab_children(secondary).len() > 1 {
             mark_detached(sec_raw);
             if let Ok(mut tr) = tracker().lock() {
-                tr.sync(&snapshot_cabinet_tabs(), Instant::now());
+                tr.admit(sec_raw, &snapshot_cabinet_tabs(), Instant::now());
             }
             return;
         }
@@ -973,7 +1068,7 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
     }
     if let Ok(mut tr) = tracker().lock() {
         let now = Instant::now();
-        tr.sync(&snapshot_cabinet_tabs(), now);
+        tr.admit(primary_raw, &snapshot_cabinet_tabs(), now);
         tr.recent_loss.clear();
         tr.last_fg_cabinet = Some(primary_raw);
     }
@@ -1066,6 +1161,24 @@ mod tests {
         tr.on_foreground(None, &HashMap::from([(100, vec![1])]), t0 + Duration::from_millis(200));
         let desktop_open = HashMap::from([(100, vec![1]), (300, vec![88])]);
         assert_eq!(tr.detect_tear_out_source(&desktop_open, 300, t0 + Duration::from_millis(300)), None);
+    }
+
+    #[test]
+    fn tab_tracker_sync_does_not_admit_unmerged_new_cabinet() {
+        let t0 = Instant::now();
+        let mut tr = TabTracker::default();
+        tr.reset(&HashMap::from([(100, vec![1])]));
+        assert!(tr.is_known(100));
+
+        // A brand-new Explorer window 200 appears while a sync runs before merge_window(200)
+        let snap = HashMap::from([(100, vec![1, 2]), (200, vec![3])]);
+        tr.sync(&snap, t0 + Duration::from_millis(50));
+        assert!(tr.is_known(100));
+        assert!(!tr.is_known(200), "sync must not silently mark unmerged cabinet 200 as known");
+
+        // Explicitly admitting a kept window marks it known
+        tr.admit(200, &snap, t0 + Duration::from_millis(60));
+        assert!(tr.is_known(200));
     }
 
     #[test]

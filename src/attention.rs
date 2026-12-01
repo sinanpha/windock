@@ -21,18 +21,18 @@ fn key(h: HWND) -> isize {
     h.0 as isize
 }
 
-pub fn set_overlay(h: HWND, icon: Option<Pixmap>) {
+/// Returns true when the overlay actually changed (added, replaced, or removed).
+pub fn set_overlay(h: HWND, icon: Option<Pixmap>) -> bool {
     OVERLAYS.with(|o| {
         let mut o = o.borrow_mut();
         match icon {
             Some(p) => {
                 o.insert(key(h), Rc::new(p));
+                true
             }
-            None => {
-                o.remove(&key(h));
-            }
+            None => o.remove(&key(h)).is_some(),
         }
-    });
+    })
 }
 
 /// The badge to show for an app: the overlay of the first of its windows that has one.
@@ -90,27 +90,53 @@ thread_local! {
     static PROGRESS: RefCell<HashMap<isize, Progress>> = RefCell::new(HashMap::new());
 }
 
-pub fn set_progress_state(h: HWND, state: u32) {
+/// Minimum progress delta (1%) that warrants a Dock repaint during high-frequency copy/download bursts.
+const PROGRESS_REDRAW_EPS: f32 = 0.01;
+
+pub fn set_progress_state(h: HWND, state: u32) -> bool {
     PROGRESS.with(|p| {
         let mut p = p.borrow_mut();
         if state == TBPF_NOPROGRESS {
-            p.remove(&key(h));
+            p.remove(&key(h)).is_some()
+        } else if let Some(e) = p.get_mut(&key(h)) {
+            if e.state == state {
+                false
+            } else {
+                e.state = state;
+                true
+            }
         } else {
-            p.entry(key(h)).or_insert(Progress { state, value: 0.0 }).state = state;
+            p.insert(key(h), Progress { state, value: 0.0 });
+            true
         }
-    });
+    })
 }
 
-pub fn set_progress_value(h: HWND, raw: u32) {
+pub fn set_progress_value(h: HWND, raw: u32) -> bool {
+    let val = (raw as f32 / PROGRESS_MAX).clamp(0.0, 1.0);
     PROGRESS.with(|p| {
         let mut p = p.borrow_mut();
-        let e = p.entry(key(h)).or_insert(Progress { state: TBPF_NORMAL, value: 0.0 });
-        e.value = (raw as f32 / PROGRESS_MAX).clamp(0.0, 1.0);
-        // like the taskbar: a value turns "no progress" / "indeterminate" into a normal bar
-        if e.state == TBPF_NOPROGRESS || e.state == TBPF_INDETERMINATE {
-            e.state = TBPF_NORMAL;
+        match p.get_mut(&key(h)) {
+            Some(e) => {
+                let mut changed = false;
+                // like the taskbar: a value turns "no progress" / "indeterminate" into a normal bar
+                if e.state == TBPF_NOPROGRESS || e.state == TBPF_INDETERMINATE {
+                    e.state = TBPF_NORMAL;
+                    changed = true;
+                }
+                let boundary = (val == 0.0 || val == 1.0) && (val - e.value).abs() > f32::EPSILON;
+                if boundary || (val - e.value).abs() >= PROGRESS_REDRAW_EPS {
+                    e.value = val;
+                    changed = true;
+                }
+                changed
+            }
+            None => {
+                p.insert(key(h), Progress { state: TBPF_NORMAL, value: val });
+                true
+            }
         }
-    });
+    })
 }
 
 /// Progress of an app: that of the first of its windows that reports one.
@@ -154,5 +180,21 @@ mod tests {
         set_progress_state(h(2), TBPF_INDETERMINATE);
         set_progress_value(h(2), 100);
         assert_eq!(progress_for(&[h(2)]).unwrap().state, TBPF_NORMAL);
+    }
+
+    #[test]
+    fn progress_quantizes_tiny_deltas_and_deduplicates_state() {
+        assert!(set_progress_state(h(3), TBPF_NORMAL));
+        assert!(!set_progress_state(h(3), TBPF_NORMAL));
+        assert!(set_progress_value(h(3), 10_000)); // ~15.26%
+        // Tiny sub-1% step should not trigger a full dock redraw
+        assert!(!set_progress_value(h(3), 10_100));
+        // >=1% step should trigger redraw
+        assert!(set_progress_value(h(3), 11_000));
+        // Boundary 100% always triggers redraw
+        assert!(set_progress_value(h(3), 65_534));
+        assert!(!set_progress_value(h(3), 65_534));
+        assert!(set_progress_state(h(3), TBPF_NOPROGRESS));
+        assert!(!set_progress_state(h(3), TBPF_NOPROGRESS));
     }
 }

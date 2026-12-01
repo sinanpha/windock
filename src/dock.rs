@@ -44,6 +44,8 @@ struct Entry {
     aumid: Option<String>,
     windows: Vec<HWND>,
     icon: Option<Rc<IconSet>>,
+    /// Avoid retrying missing shell/window icons on every 4s refresh tick.
+    icon_tried: bool,
     /// A running app being dragged into the pinned area: laid out with the pinned apps.
     ghost_pin: bool,
 }
@@ -117,6 +119,7 @@ struct Dock {
     pressed: Option<usize>,
     bounce: Vec<(String, Instant)>,
     anim: bool,
+    last_tick: Option<Instant>,
     tracking: bool,
     fg: HWND,
     hidden: bool,
@@ -144,6 +147,8 @@ struct Dock {
     trash_pressed: bool,
     trash_full: Option<bool>,
     trash_icon: Option<Rc<IconSet>>,
+    /// Deferred icon re-extraction flag set during live slider preview drags.
+    icons_need_reload: bool,
 }
 
 thread_local! {
@@ -157,6 +162,21 @@ thread_local! {
 }
 
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+static FG_PENDING: AtomicBool = AtomicBool::new(false);
+static REDRAW_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Coalesced request to redraw all docks (used by high-frequency progress/attention updates).
+pub fn request_redraw() {
+    if !REDRAW_PENDING.swap(true, Ordering::AcqRel) {
+        util::post(&DOCK_HWND, WM_APP_REDRAW);
+    }
+}
+
+fn request_foreground() {
+    if !FG_PENDING.swap(true, Ordering::AcqRel) {
+        util::post(&DOCK_HWND, WM_APP_FOREGROUND);
+    }
+}
 
 /// Run `f` on the current dock (the one handling a message, else the primary one).
 /// Returns None if the state is busy (re-entrant call).
@@ -259,7 +279,8 @@ impl Dock {
         let sep = if sep_i.is_some() { self.sep_w } else { 0.0 };
         let nf = n.max(1) as f32;
         let st = self.start_slot();
-        let base_total = nf * self.base + (nf - 1.0) * self.gap + 2.0 * self.hpad + sep + st;
+        let tr = self.trash_slot();
+        let base_total = nf * self.base + (nf - 1.0) * self.gap + 2.0 * self.hpad + sep + st + tr;
         let mut centers = Vec::with_capacity(n);
         let mut x = (self.win_w as f32 - base_total) / 2.0 + self.hpad + st;
         for i in 0..n {
@@ -327,6 +348,21 @@ impl Dock {
         self.trash_rect.map(|(tx, _, sz)| x >= tx - half && x < tx + sz + half).unwrap_or(false)
     }
 
+    fn icon_px(&self) -> (i32, i32) {
+        let icon_scale = self.cfg.icon_scale.clamp(0.65, 1.0);
+        let small = (self.base * icon_scale).round().max(12.0) as i32;
+        let large = (self.base * self.maxs * icon_scale).round().max(small as f32) as i32;
+        (small, large)
+    }
+
+    fn invalidate_icons(&mut self) {
+        for e in &mut self.entries {
+            e.icon = None;
+            e.icon_tried = false;
+        }
+        self.trash_icon = None;
+    }
+
     /// Re-read whether the bin is empty and fetch the matching icon when that changed.
     fn refresh_trash(&mut self) -> bool {
         if !self.cfg.trash_button {
@@ -338,8 +374,7 @@ impl Dock {
             return false;
         }
         self.trash_full = Some(full);
-        let small = self.base.round() as i32;
-        let large = (self.base * self.maxs).round() as i32;
+        let (small, large) = self.icon_px();
         self.trash_icon = crate::trash::icon(small, large);
         true
     }
@@ -566,12 +601,13 @@ impl Dock {
             }
         };
         let fd = self.file_drag.get_or_insert(FileDrag { target: None, since: Instant::now(), sprung: false, pin_at: None, on_trash: false });
-        if fd.target != hit {
+        let target_changed = fd.target != hit;
+        if target_changed {
             fd.target = hit;
             fd.since = Instant::now();
             fd.sprung = false;
         }
-        let changed = fd.pin_at != pin_at || fd.on_trash != on_trash;
+        let changed = target_changed || fd.pin_at != pin_at || fd.on_trash != on_trash;
         fd.pin_at = pin_at;
         fd.on_trash = on_trash;
         if changed {
@@ -761,10 +797,15 @@ impl Dock {
         let target = if inside && mag_on { 1.0 } else { 0.0 };
         let prev = (self.hover, self.mouse_x, self.hovered, self.hovering);
         let moved = if self.drag.is_some() { self.drag_update(x, y) } else { false };
+        let dt = self.last_tick.map(|t| t.elapsed().as_secs_f32().clamp(0.001, 0.05)).unwrap_or(0.016);
+        self.last_tick = Some(Instant::now());
         self.hovering = inside;
-        self.hover += (target - self.hover) * 0.28;
-        if (target - self.hover).abs() < 0.01 {
-            self.hover = target;
+        if (target - self.hover).abs() > 0.0 {
+            let alpha = 1.0 - (-20.0 * dt).exp();
+            self.hover += (target - self.hover) * alpha;
+            if (target - self.hover).abs() < 0.01 {
+                self.hover = target;
+            }
         }
         if inside {
             self.mouse_x = x;
@@ -800,27 +841,38 @@ impl Dock {
             self.render();
         }
         self.file_drag_spring();
-        let need_hover_timer = inside && mag_on;
-        need_hover_timer
-            || self.hover > 0.0
+        // Once hover settles at target (0 or 1), stop the 15ms timer; WM_MOUSEMOVE / WM_MOUSELEAVE
+        // will immediately wake us on the next pointer event without 67 Hz idle CPU wakeups.
+        let hover_animating = (target - self.hover).abs() > 0.0;
+        let keep_running = hover_animating
             || !self.bounce.is_empty()
             || self.drag.is_some()
             || !self.attn_bounce.is_empty()
-            || self.file_drag.is_some()
+            || self.file_drag.is_some();
+        if !keep_running {
+            self.last_tick = None;
+        }
+        keep_running
     }
 
     /// Re-enumerate windows and rebuild the entry list. Returns true when something changed.
     fn refresh(&mut self) -> bool {
+        let wins = apps::list_windows();
+        let changed = self.refresh_with(&wins);
+        attention::prune();
+        changed
+    }
+
+    fn refresh_with(&mut self, all_wins: &[HWND]) -> bool {
         if self.drag.as_ref().map(|d| d.active).unwrap_or(false) {
             return false; // entries are being reordered by hand
         }
-        let mut wins = apps::list_windows();
+        let mut wins = all_wins.to_vec();
         if self.own_windows_only {
             // one dock per monitor: only the windows on this one
             wins.retain(|&h| util::monitor_of_window(h) == self.hmon);
         }
-        let small = self.base.round() as i32;
-        let large = (self.base * self.maxs).round() as i32;
+        let (small, large) = self.icon_px();
         let mut entries: Vec<Entry> = self
             .pins
             .iter()
@@ -833,6 +885,7 @@ impl Dock {
                 aumid: p.aumid.clone(),
                 windows: vec![],
                 icon: None,
+                icon_tried: false,
                 ghost_pin: false,
             })
             .collect();
@@ -859,15 +912,15 @@ impl Dock {
             }
             // reuse what we already know about this app
             let old = self.entries.iter().find(|e| e.key == key);
-            let (name, launch, icon) = match old {
-                Some(o) => (o.name.clone(), o.launch.clone(), o.icon.clone()),
+            let (name, launch, icon, icon_tried) = match old {
+                Some(o) => (o.name.clone(), o.launch.clone(), o.icon.clone(), o.icon_tried),
                 None => {
                     let launch = apps::launch_for(&m);
                     let icon = apps::icon_source(&m, launch.as_ref())
                         .and_then(|src| apps::icon_for(&src, small, large))
                         .or_else(|| (!m.exe.is_empty()).then(|| apps::icon_for(&m.exe, small, large)).flatten())
                         .or_else(|| apps::icon_for_window(h));
-                    (apps::app_name(&m), launch, icon)
+                    (apps::app_name(&m), launch, icon, true)
                 }
             };
             entries.push(Entry {
@@ -879,6 +932,7 @@ impl Dock {
                 aumid: m.aumid.clone(),
                 windows: vec![h],
                 icon,
+                icon_tried,
                 ghost_pin: false,
             });
         }
@@ -895,13 +949,20 @@ impl Dock {
                         e.exe = apps::window_meta(h).exe;
                     }
                 }
-                e.icon = self
-                    .entries
-                    .iter()
-                    .find(|o| o.key == e.key)
-                    .and_then(|o| o.icon.clone())
-                    .or_else(|| apps::icon_for(&self.pins[i].path, small, large))
-                    .or_else(|| e.windows.first().and_then(|&h| apps::icon_for_window(h)));
+                let prev = self.entries.iter().find(|o| o.key == e.key);
+                let prev_icon = prev.and_then(|o| o.icon.clone());
+                let prev_tried = prev.map(|o| o.icon_tried).unwrap_or(false);
+                if prev_icon.is_some() {
+                    e.icon = prev_icon;
+                    e.icon_tried = true;
+                } else if !prev_tried {
+                    e.icon = apps::icon_for(&self.pins[i].path, small, large)
+                        .or_else(|| e.windows.first().and_then(|&h| apps::icon_for_window(h)));
+                    // Only mark exhausted once we've either loaded an icon or had a running window to try.
+                    e.icon_tried = e.icon.is_some() || !e.windows.is_empty();
+                } else {
+                    e.icon_tried = true;
+                }
             }
         }
         let structure_changed = entries.len() != self.entries.len()
@@ -926,7 +987,6 @@ impl Dock {
                 }
             }
         }
-        attention::prune();
         if structure_changed {
             self.update_metrics();
         }
@@ -938,25 +998,29 @@ impl Dock {
     }
 
     /// Apply a new configuration (from the settings window).
-    fn reload(&mut self, cfg: Config) {
+    /// When `preview_only` is true (mid-slider drag), keep existing icon bitmaps so dragging
+    /// stays 60 FPS without shell COM churn; full icon reload happens once on mouse release.
+    fn reload(&mut self, cfg: Config, shared_wins: &[HWND], preview_only: bool) {
         if cfg.pinned != self.cfg.pinned {
             self.pins = cfg.pinned.iter().map(|p| apps::resolve_pin(p)).collect();
         }
-        let resize = cfg.icon_size != self.cfg.icon_size || cfg.magnification != self.cfg.magnification;
+        let resize = cfg.icon_size != self.cfg.icon_size
+            || cfg.magnification != self.cfg.magnification
+            || (cfg.icon_scale - self.cfg.icon_scale).abs() > 0.001;
         self.cfg = cfg;
         if !self.cfg.window_previews {
             preview::hide();
         }
         self.update_metrics();
-        if resize {
+        if !preview_only && (resize || self.icons_need_reload) {
+            self.icons_need_reload = false;
             // icons are rendered for the old sizes: fetch them again
-            for e in &mut self.entries {
-                e.icon = None;
-            }
-            self.trash_icon = None;
+            self.invalidate_icons();
             self.entries.retain(|e| e.pinned());
+        } else if preview_only && resize {
+            self.icons_need_reload = true;
         }
-        self.refresh();
+        self.refresh_with(shared_wins);
         self.update_metrics();
         self.render();
     }
@@ -979,6 +1043,12 @@ impl Dock {
             self.hidden = fs;
             if fs {
                 preview::hide();
+                if self.progress_anim {
+                    self.progress_anim = false;
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), T_PROGRESS);
+                    }
+                }
             }
             unsafe {
                 let _ = ShowWindow(self.hwnd, if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
@@ -1396,6 +1466,7 @@ fn browser_menu_info(d: &Dock, e: &Entry) -> Option<(browsers::Kind, String, Vec
 }
 
 struct MenuInfo {
+    key: String,
     launch: Option<Launch>,
     pinned: bool,
     windows: Vec<HWND>,
@@ -1414,6 +1485,7 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                 e.pin.clone().filter(|p| !p.to_lowercase().starts_with("shell:"))
             };
             Some(MenuInfo {
+                key: e.key.clone(),
                 launch: e.launch.clone(),
                 pinned: e.pinned(),
                 windows: e.windows.clone(),
@@ -1488,11 +1560,26 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
         None => items = crate::app_menu_items(),
     }
     let cmd = menu::show(hwnd, anchor, &items);
-    let i = idx.unwrap_or(0);
+    let resolve_idx = || {
+        let key = &info.as_ref()?.key;
+        with(|d| d.entries.iter().position(|e| &e.key == key)).flatten()
+    };
     match cmd {
-        1 => launch_entry(i),
-        2 => toggle_pin(i),
-        3 => close_app(i),
+        1 => {
+            if let Some(i) = resolve_idx() {
+                launch_entry(i);
+            }
+        }
+        2 => {
+            if let Some(i) = resolve_idx() {
+                toggle_pin(i);
+            }
+        }
+        3 => {
+            if let Some(i) = resolve_idx() {
+                close_app(i);
+            }
+        }
         4 => {
             if let Some(l) = info.as_ref().and_then(|m| m.launch.clone()) {
                 util::launch_verb("runas", &l.path, l.args.as_deref());
@@ -1558,13 +1645,29 @@ fn on_display_change() {
         return;
     }
     let mons = util::monitors();
+    let mut scale_changed = false;
     with_all(|d| {
+        let old_scale = d.scale;
         if let Some(m) = mons.iter().find(|m| m.device == d.device) {
             d.hmon = m.handle;
         }
         d.update_metrics();
-        d.render();
+        if (d.scale - old_scale).abs() > 0.001 {
+            scale_changed = true;
+        }
     });
+    if scale_changed {
+        apps::clear_icon_cache();
+        let wins = apps::list_windows();
+        with_all(|d| {
+            d.invalidate_icons();
+            d.refresh_with(&wins);
+            d.render();
+        });
+        attention::prune();
+    } else {
+        with_all(|d| d.render());
+    }
     sync_appbar_all();
 }
 
@@ -1592,9 +1695,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = TrackMouseEvent(&mut tme);
                     d.tracking = true;
                 }
-                if d.anim || d.maxs > 1.001 || d.drag.is_some() {
-                    d.ensure_anim();
-                } else if d.tick() {
+                if d.tick() {
                     d.ensure_anim();
                 }
             });
@@ -1650,9 +1751,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (x, _) = lparam_xy(lp);
             // Start button: open Start, like the Windows key
             let start = with(|d| {
-                let hit = std::mem::take(&mut d.start_pressed) && d.hit_start(x as f32);
-                d.render();
-                hit
+                let was_start = std::mem::take(&mut d.start_pressed);
+                if was_start {
+                    d.render();
+                }
+                was_start && d.hit_start(x as f32)
             });
             if start == Some(true) {
                 util::send_keys(&[VK_LWIN]);
@@ -1728,6 +1831,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_REDRAW => {
+            REDRAW_PENDING.store(false, Ordering::Release);
             with_all(|d| d.render());
             LRESULT(0)
         }
@@ -1736,27 +1840,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_RELOAD => {
-            // settings changed config.toml: apply it to every dock
+            // settings changed config.toml: apply it to every dock (wp.0 == 1 => live slider preview)
+            let preview_only = wp.0 != 0;
             let cfg = config::load();
             let layout_changed = with(|d| d.cfg.all_monitors != cfg.all_monitors || d.cfg.dock_all_windows != cfg.dock_all_windows);
             if layout_changed == Some(true) {
                 crate::restart(); // docks are added / removed: rebuild them all
                 return LRESULT(0);
             }
+            let resized_icons = with(|d| {
+                d.icons_need_reload
+                    || d.cfg.icon_size != cfg.icon_size
+                    || d.cfg.magnification != cfg.magnification
+                    || (d.cfg.icon_scale - cfg.icon_scale).abs() > 0.001
+            })
+            .unwrap_or(false);
+            if !preview_only && resized_icons {
+                apps::clear_icon_cache();
+            }
+            let wins = apps::list_windows();
             let mut changes: Vec<(HWND, bool, bool)> = vec![];
             with_all(|d| {
                 let old = d.cfg.reserve_space;
-                d.reload(cfg.clone());
+                d.reload(cfg.clone(), &wins, preview_only);
                 changes.push((d.hwnd, old, d.cfg.reserve_space));
             });
-            for (h, old, new) in changes {
-                match (old, new) {
-                    (false, true) => {
-                        util::appbar_register(h);
-                        sync_appbar_of(h);
+            attention::prune();
+            if !preview_only {
+                for (h, old, new) in changes {
+                    match (old, new) {
+                        (false, true) => {
+                            util::appbar_register(h);
+                            sync_appbar_of(h);
+                        }
+                        (true, false) => util::appbar_remove(h),
+                        _ => sync_appbar_of(h),
                     }
-                    (true, false) => util::appbar_remove(h),
-                    _ => sync_appbar_of(h),
                 }
             }
             LRESULT(0)
@@ -1791,10 +1910,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_REFRESH => {
             REFRESH_PENDING.store(false, Ordering::Release);
+            let wins = apps::list_windows();
             let mut resized: Vec<HWND> = vec![];
             with_all(|d| {
                 let old = (d.win_w, d.win_h);
-                if d.refresh() {
+                if d.refresh_with(&wins) {
                     d.render();
                     if preview::is_visible() {
                         d.update_preview();
@@ -1805,12 +1925,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     resized.push(d.hwnd);
                 }
             });
+            attention::prune();
             for h in resized {
                 sync_appbar_of(h);
             }
             LRESULT(0)
         }
         WM_APP_FOREGROUND => {
+            FG_PENDING.store(false, Ordering::Release);
             let fg = GetForegroundWindow();
             // the user looked at the window that was asking for attention
             let seen = attention::clear_flash(fg) | attention::clear_flash(GetAncestor(fg, GA_ROOTOWNER));
@@ -1823,9 +1945,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 d.check_fullscreen();
+                let old_active = d.entries.iter().position(|e| e.windows.contains(&d.fg));
+                let new_active = d.entries.iter().position(|e| e.windows.contains(&fg));
                 if fg != d.fg || seen {
                     d.fg = fg;
-                    d.render();
+                    if seen || old_active != new_active {
+                        d.render();
+                    }
                 }
             });
             LRESULT(0)
@@ -1844,10 +1970,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DPICHANGED => {
+            let mut scale_changed = false;
             with(|d| {
+                let old_scale = d.scale;
                 d.update_metrics();
-                d.render();
+                if (d.scale - old_scale).abs() > 0.001 {
+                    scale_changed = true;
+                }
             });
+            if scale_changed {
+                apps::clear_icon_cache();
+                with(|d| {
+                    d.invalidate_icons();
+                    d.refresh();
+                    d.render();
+                });
+            } else {
+                with(|d| d.render());
+            }
             sync_appbar();
             LRESULT(0)
         }
@@ -1890,7 +2030,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     if event == EVENT_SYSTEM_FOREGROUND {
-        util::post(&DOCK_HWND, WM_APP_FOREGROUND);
+        request_foreground();
         crate::menubar::request_foreground();
         request_refresh();
         return;
@@ -2067,6 +2207,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             pressed: None,
             bounce: vec![],
             anim: false,
+            last_tick: None,
             tracking: false,
             fg: HWND::default(),
             hidden: false,
@@ -2087,6 +2228,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             trash_pressed: false,
             trash_full: None,
             trash_icon: None,
+            icons_need_reload: false,
         };
         DOCKS.with(|d| d.borrow_mut().push(dock));
         with_hwnd(hwnd, |d| {

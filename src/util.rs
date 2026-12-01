@@ -21,6 +21,7 @@ pub const WM_APP_REDRAW: u32 = WM_APP + 5; // dock: repaint only
 pub const WM_APP_SETTINGS: u32 = WM_APP + 6; // dock: open the settings window (from `windock --settings`)
 pub const WM_APP_RELOAD: u32 = WM_APP + 7; // dock / menubar: config changed, re-read it
 pub const WM_APP_HOST_TRAY: u32 = WM_APP + 8; // host: standby Explorer tray icon callback
+pub const WM_APP_SYSINFO: u32 = WM_APP + 9; // menubar: audio/network status changed asynchronously
 
 pub static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static MENUBAR_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -254,13 +255,36 @@ pub fn close_window(h: HWND) {
 pub fn focus_window(h: HWND) {
     unsafe {
         restore_window(h);
-        if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
+        let ok = SetForegroundWindow(h).as_bool();
+        let fg = GetForegroundWindow();
+        let already_active = fg == h || GetAncestor(fg, GA_ROOTOWNER) == h;
+        if !ok || !already_active {
             // Classic workaround for the foreground lock: a synthetic ALT tap.
             let inputs = [key_input(VK_MENU, false), key_input(VK_MENU, true)];
             SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
             let _ = SetForegroundWindow(h);
         }
     }
+}
+
+/// Write `text` to `path` atomically via a sibling temp file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
+/// so interrupted writes cannot truncate `config.toml` or `window_state.toml`.
+pub fn atomic_write(path: &std::path::Path, text: &str) {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, text).is_ok() {
+        let src = wide(&tmp.to_string_lossy());
+        let dst = wide(&path.to_string_lossy());
+        let ok = unsafe {
+            MoveFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                .is_ok()
+        };
+        if ok {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let _ = std::fs::write(path, text);
 }
 
 static LAUNCH_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
@@ -331,7 +355,25 @@ pub fn watch_and_focus_launched(
                 crate::window_state::end_launch(&self.0);
             }
         }
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                }
+            }
+        }
         let _grace = GraceGuard(entry_key);
+        let com_ok = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+            .is_ok()
+        };
+        let _com = ComGuard(com_ok);
 
         let existing_set: HashSet<isize> = existing.into_iter().collect();
         let want_exe = exe_file_name(&expected_exe).to_lowercase();
@@ -344,8 +386,9 @@ pub fn watch_and_focus_launched(
             if LAUNCH_FOCUS_GEN.load(Ordering::Acquire) != my_gen {
                 return;
             }
-            let allow_any_new = !has_hint || start.elapsed() >= Duration::from_millis(350);
-            let mut found: Option<HWND> = None;
+            let elapsed = start.elapsed();
+            let allow_any_new = !has_hint || elapsed >= Duration::from_millis(1200);
+            let mut found: Option<(HWND, bool)> = None;
             for h in crate::apps::list_windows() {
                 let raw = h.0 as isize;
                 if existing_set.contains(&raw) || is_own_window(h) {
@@ -357,16 +400,16 @@ pub fn watch_and_focus_launched(
                     let aumid_ok = !want_aumid.is_empty()
                         && meta.aumid.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&want_aumid));
                     if exe_ok || aumid_ok {
-                        found = Some(h);
+                        found = Some((h, true));
                         break;
                     }
                 }
                 if allow_any_new && found.is_none() {
-                    found = Some(h);
+                    found = Some((h, !has_hint));
                 }
             }
 
-            if let Some(target) = found {
+            if let Some((target, exact_match)) = found {
                 for attempt in 0..2 {
                     if attempt == 1 {
                         std::thread::sleep(Duration::from_millis(160));
@@ -375,7 +418,9 @@ pub fn watch_and_focus_launched(
                     if cur_gen != my_gen || unsafe { !IsWindow(Some(target)).as_bool() } {
                         return;
                     }
-                    if restore_maximized
+                    // Never force-maximize an unrelated fallback window when hints did not match.
+                    if exact_match
+                        && restore_maximized
                         && crate::window_state::has_maximize_box(target)
                         && unsafe { !IsZoomed(target).as_bool() }
                     {
@@ -397,7 +442,14 @@ pub fn watch_and_focus_launched(
                 }
                 return;
             }
-            std::thread::sleep(Duration::from_millis(45));
+            let sleep_ms = if elapsed < Duration::from_secs(1) {
+                45
+            } else if elapsed < Duration::from_millis(2500) {
+                100
+            } else {
+                200
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
 }
@@ -422,7 +474,7 @@ pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
     }
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::*;
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let p = wide(&path);
         let a = args.as_deref().map(wide);
@@ -435,6 +487,9 @@ pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
             PCWSTR::null(),
             crate::elevation::launch_show_cmd(),
         );
+        if com_ok {
+            CoUninitialize();
+        }
     });
 }
 
@@ -519,11 +574,23 @@ pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
 /// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
 /// Some(covers) = the first real window on the monitor, and whether it covers it all.
 unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
-    if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || is_own_window(h) {
+    if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
         return None;
     }
     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
     if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+        return None;
+    }
+    // Cheap local geometry filter before cross-process DWM and class-name queries.
+    let mut r = RECT::default();
+    GetWindowRect(h, &mut r).ok()?;
+    let intersects = r.left < mon.right && r.right > mon.left && r.top < mon.bottom && r.bottom > mon.top;
+    if !intersects || r.right - r.left < 2 || r.bottom - r.top < 2 {
+        return None;
+    }
+    let covers = r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom;
+    // small always-on-top overlays (widgets, mini players) don't decide anything
+    if !covers && ex & WS_EX_TOPMOST.0 != 0 {
         return None;
     }
     let mut cloaked: u32 = 0;
@@ -540,17 +607,6 @@ unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "IslandWindow")
         || cls.starts_with("WinDock.")
     {
-        return None;
-    }
-    let mut r = RECT::default();
-    GetWindowRect(h, &mut r).ok()?;
-    let intersects = r.left < mon.right && r.right > mon.left && r.top < mon.bottom && r.bottom > mon.top;
-    if !intersects || r.right - r.left < 2 || r.bottom - r.top < 2 {
-        return None;
-    }
-    let covers = r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom;
-    // small always-on-top overlays (widgets, mini players) don't decide anything
-    if !covers && ex & WS_EX_TOPMOST.0 != 0 {
         return None;
     }
     Some(covers)

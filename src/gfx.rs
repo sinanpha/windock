@@ -219,10 +219,53 @@ pub fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, c: Rgba) {
 }
 
 pub fn draw_image(pm: &mut Pixmap, img: &Pixmap, x: f32, y: f32, size: f32, opacity: f32) {
-    let s = size / img.width().max(1) as f32;
+    let w = img.width().max(1) as f32;
+    let s = size / w;
+    let exact_1to1 = (size - w).abs() <= 0.25
+        && (x - x.round()).abs() < 0.01
+        && (y - y.round()).abs() < 0.01;
+    let quality = if exact_1to1 {
+        FilterQuality::Nearest
+    } else if s >= 0.5 {
+        FilterQuality::Bilinear
+    } else {
+        FilterQuality::Bicubic
+    };
     let t = Transform::from_row(s, 0.0, 0.0, s, x, y);
-    let pp = PixmapPaint { opacity, quality: FilterQuality::Bicubic, ..Default::default() };
+    let pp = PixmapPaint { opacity, quality, ..Default::default() };
     pm.draw_pixmap(0, 0, img.as_ref(), &pp, t, None);
+}
+
+/// High-quality downscale for oversized icon bitmaps (runs once at icon load time so per-frame
+/// rendering can blit 1:1 or gently bilinear-scale instead of 4x4 bicubic from 256px).
+pub fn downscale_pixmap(img: Pixmap, target_px: u32) -> Pixmap {
+    let target = target_px.max(1);
+    let w = img.width();
+    let h = img.height();
+    if w <= target && h <= target {
+        return img;
+    }
+    // Two-step halving avoids aliasing when shrinking by more than 2x (e.g. 256 -> 40).
+    let mut cur = img;
+    while cur.width() > target * 2 && cur.height() > target * 2 {
+        let nw = (cur.width() / 2).max(target);
+        let nh = (cur.height() / 2).max(target);
+        let Some(mut step) = Pixmap::new(nw, nh) else { break };
+        let sx = nw as f32 / cur.width() as f32;
+        let sy = nh as f32 / cur.height() as f32;
+        let pp = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+        step.draw_pixmap(0, 0, cur.as_ref(), &pp, Transform::from_scale(sx, sy), None);
+        cur = step;
+    }
+    let scale = (target as f32 / cur.width().max(1) as f32).min(target as f32 / cur.height().max(1) as f32);
+    let nw = ((cur.width() as f32 * scale).round() as u32).max(1);
+    let nh = ((cur.height() as f32 * scale).round() as u32).max(1);
+    let Some(mut out) = Pixmap::new(nw, nh) else { return cur };
+    let sx = nw as f32 / cur.width().max(1) as f32;
+    let sy = nh as f32 / cur.height().max(1) as f32;
+    let pp = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
+    out.draw_pixmap(0, 0, cur.as_ref(), &pp, Transform::from_scale(sx, sy), None);
+    out
 }
 
 pub fn clear(pm: &mut Pixmap) {
@@ -257,7 +300,10 @@ impl Surface {
                 ..Default::default()
             };
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let hbm = CreateDIBSection(Some(memdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let Ok(hbm) = CreateDIBSection(Some(memdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(memdc);
+                return None;
+            };
             let old = SelectObject(memdc, hbm.into());
             Some(Surface { memdc, hbm, old, bits: bits as *mut u8, w, h })
         }
@@ -336,15 +382,31 @@ impl Canvas {
             }
         }
     }
+
+    /// Release the offscreen Pixmap and GDI DIB surface (e.g. when a transient popup hides).
+    pub fn release(&mut self) {
+        self.pm = None;
+        self.surface = None;
+    }
 }
 
 // ---------------------------------------------------------------- normal (non-layered) windows
 
+thread_local! {
+    static BGRA_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drop the reusable BGRA staging buffer after transient windows (Settings, Preview, Menu) close
+/// so peak window sizes (up to 33 MB on 4K) are not permanently retained in RAM.
+pub fn release_blit_scratch() {
+    BGRA_SCRATCH.with(|cell| {
+        let mut bgra = cell.borrow_mut();
+        *bgra = Vec::new();
+    });
+}
+
 /// Paint an opaque pixmap onto a window DC (used in WM_PAINT of normal windows).
 pub fn blit(hdc: HDC, pm: &Pixmap) {
-    thread_local! {
-        static BGRA_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let len = (w * h * 4) as usize;
     BGRA_SCRATCH.with(|cell| {
@@ -368,6 +430,11 @@ pub fn blit(hdc: HDC, pm: &Pixmap) {
         };
         unsafe {
             SetDIBitsToDevice(hdc, 0, 0, w as u32, h as u32, 0, 0, 0, h as u32, bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS);
+        }
+        // Release excess capacity if the window shrank significantly (e.g. un-maximizing Settings).
+        let cap_floor = len.max(512 * 1024);
+        if bgra.capacity() > cap_floor * 2 {
+            bgra.shrink_to(cap_floor);
         }
     });
 }
@@ -456,7 +523,18 @@ mod tests {
         assert_eq!(text_gamma(0.0), 0.0);
         assert_eq!(text_gamma(1.0), 1.0);
         let mid = text_gamma(0.5);
-        assert!((mid - 0.5f32.powf(0.85)).abs() < 0.01);
+        assert!((mid - 0.5_f32.powf(0.85)).abs() < 0.01);
+    }
+
+    #[test]
+    fn downscale_pixmap_shrinks_oversized_and_preserves_small() {
+        let big = Pixmap::new(256, 256).unwrap();
+        let shrunk = downscale_pixmap(big, 40);
+        assert_eq!((shrunk.width(), shrunk.height()), (40, 40));
+
+        let exact = Pixmap::new(48, 48).unwrap();
+        let kept = downscale_pixmap(exact, 48);
+        assert_eq!((kept.width(), kept.height()), (48, 48));
     }
 
     #[test]

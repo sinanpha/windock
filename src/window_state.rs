@@ -92,7 +92,7 @@ impl Store {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(path, text);
+            crate::util::atomic_write(path, &text);
         }
     }
 }
@@ -184,7 +184,7 @@ pub fn was_maximized(key: &str) -> bool {
 
 pub fn begin_launch(key: &str) {
     if let Ok(mut s) = store().lock() {
-        s.begin_launch(key, Instant::now(), Duration::from_millis(3000));
+        s.begin_launch(key, Instant::now(), Duration::from_millis(6000));
     }
 }
 

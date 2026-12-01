@@ -260,6 +260,15 @@ fn task_exists() -> bool {
         .unwrap_or(false)
 }
 
+/// Fast, non-blocking initial autostart estimate (registry only; avoids spawning `schtasks.exe` on the UI thread).
+pub fn autostart_fast() -> Autostart {
+    if run_key_set() {
+        Autostart::Normal
+    } else {
+        Autostart::Off
+    }
+}
+
 pub fn autostart() -> Autostart {
     if task_exists() {
         Autostart::Admin

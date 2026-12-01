@@ -5,8 +5,12 @@
 //! browser's base id ("Chrome"), the others "<base>.UserData.<ProfileDirWithoutSpaces>"
 //! (e.g. "Chrome.UserData.Profile8"). Profile names and avatars live in "User Data".
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
+use serde::Deserialize;
 use windows::core::{Interface, HSTRING};
 use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
@@ -29,7 +33,24 @@ pub struct Profile {
     pub name: String,
 }
 
+#[derive(Clone)]
+struct CachedProfiles {
+    modified: Option<SystemTime>,
+    len: u64,
+    profiles: Vec<Profile>,
+}
+
+static PROFILE_CACHE: Mutex<[Option<CachedProfiles>; 3]> = Mutex::new([None, None, None]);
+
 impl Kind {
+    fn cache_slot(self) -> usize {
+        match self {
+            Kind::Chrome => 0,
+            Kind::Edge => 1,
+            Kind::Brave => 2,
+        }
+    }
+
     pub fn from_exe(exe: &str) -> Option<Kind> {
         let f = Path::new(exe).file_name()?.to_string_lossy().to_lowercase();
         match f.as_str() {
@@ -73,16 +94,41 @@ impl Kind {
         }
     }
 
-    /// All profiles, in the order the browser shows them.
+    /// All profiles, in the order the browser shows them (cached by `Local State` mtime + length).
     pub fn profiles(self) -> Vec<Profile> {
-        let Ok(text) = std::fs::read_to_string(self.user_data().join("Local State")) else { return vec![] };
-        parse_profiles(&text)
-    }
-
-    /// The profile a window belongs to, from the window's AppUserModelID.
-    pub fn profile_for_aumid(self, aumid: &str) -> Option<Profile> {
-        let dir_key = profile_key_from_aumid(self.base_aumid(), aumid)?;
-        self.profiles().into_iter().find(|p| p.dir.replace(' ', "").eq_ignore_ascii_case(&dir_key))
+        let path = self.user_data().join("Local State");
+        let slot = self.cache_slot();
+        let meta = std::fs::metadata(&path).ok();
+        let sig = meta.as_ref().map(|m| (m.modified().ok(), m.len()));
+        if let Ok(cache) = PROFILE_CACHE.lock() {
+            if let Some(entry) = &cache[slot] {
+                if let Some((modified, len)) = sig {
+                    if entry.modified == modified && entry.len == len {
+                        return entry.profiles.clone();
+                    }
+                }
+            }
+        }
+        let Some((modified, len)) = sig else {
+            if let Ok(mut cache) = PROFILE_CACHE.lock() {
+                cache[slot] = None;
+            }
+            return vec![];
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            // Browser may transiently lock Local State while saving; keep last known profiles.
+            if let Ok(cache) = PROFILE_CACHE.lock() {
+                if let Some(entry) = &cache[slot] {
+                    return entry.profiles.clone();
+                }
+            }
+            return vec![];
+        };
+        let profiles = parse_profiles(&text);
+        if let Ok(mut cache) = PROFILE_CACHE.lock() {
+            cache[slot] = Some(CachedProfiles { modified, len, profiles: profiles.clone() });
+        }
+        profiles
     }
 
     pub fn profile_aumid(self, dir: &str) -> String {
@@ -126,22 +172,36 @@ pub fn profile_key_from_aumid(base: &str, aumid: &str) -> Option<String> {
     None
 }
 
+#[derive(Deserialize)]
+struct LocalState {
+    #[serde(default)]
+    profile: LocalStateProfile,
+}
+
+#[derive(Default, Deserialize)]
+struct LocalStateProfile {
+    #[serde(default)]
+    info_cache: HashMap<String, ProfileInfo>,
+    #[serde(default)]
+    profiles_order: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ProfileInfo {
+    name: Option<String>,
+}
+
 fn parse_profiles(local_state: &str) -> Vec<Profile> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(local_state) else { return vec![] };
-    let Some(cache) = v.pointer("/profile/info_cache").and_then(|c| c.as_object()) else { return vec![] };
-    let mut out: Vec<Profile> = cache
-        .iter()
+    let Ok(v) = serde_json::from_str::<LocalState>(local_state) else { return vec![] };
+    let LocalStateProfile { info_cache, profiles_order } = v.profile;
+    let mut out: Vec<Profile> = info_cache
+        .into_iter()
         .map(|(dir, info)| Profile {
-            dir: dir.clone(),
-            name: info.get("name").and_then(|n| n.as_str()).unwrap_or(dir).to_string(),
+            name: info.name.unwrap_or_else(|| dir.clone()),
+            dir,
         })
         .collect();
-    let order: Vec<String> = v
-        .pointer("/profile/profiles_order")
-        .and_then(|o| o.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    out.sort_by_key(|p| (order.iter().position(|d| d == &p.dir).unwrap_or(usize::MAX), p.dir.clone()));
+    out.sort_by_key(|p| (profiles_order.iter().position(|d| d == &p.dir).unwrap_or(usize::MAX), p.dir.clone()));
     out
 }
 
@@ -215,7 +275,7 @@ mod tests {
 
     #[test]
     fn parses_local_state() {
-        let js = r#"{"profile":{"info_cache":{"Default":{"name":"Nam"},"Profile 8":{"name":"Alpha"},"Profile 9":{"name":"Xiom"}},
+        let js = r#"{"variations_seed":"huge_ignored_blob","metrics":{"client_id":123},"profile":{"info_cache":{"Default":{"name":"Nam","extra":[1,2,3]},"Profile 8":{"name":"Alpha"},"Profile 9":{"name":"Xiom"}},
                      "profiles_order":["Profile 9","Default","Profile 8"]}}"#;
         let p = parse_profiles(js);
         let names: Vec<&str> = p.iter().map(|x| x.name.as_str()).collect();

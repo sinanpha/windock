@@ -11,6 +11,7 @@
 //! `IDropTargetHelper`, and performs "open with" launches.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use windows::core::{implement, Interface, Ref, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -44,12 +45,20 @@ struct DockDrop {
     helper: Option<IDropTargetHelper>,
     data: RefCell<Option<IDataObject>>,
     files: RefCell<Vec<String>>,
+    last_hint: RefCell<Option<Hint>>,
 }
 
 pub fn register(hwnd: HWND) {
     unsafe {
         let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
-        let target: IDropTarget = DockDrop { hwnd, helper, data: RefCell::new(None), files: RefCell::new(vec![]) }.into();
+        let target: IDropTarget = DockDrop {
+            hwnd,
+            helper,
+            data: RefCell::new(None),
+            files: RefCell::new(vec![]),
+            last_hint: RefCell::new(None),
+        }
+        .into();
         let _ = RegisterDragDrop(hwnd, &target);
     }
 }
@@ -112,9 +121,10 @@ fn set_description(data: &IDataObject, hint: &Hint) {
         }
         std::ptr::write_unaligned(p, d);
         let _ = GlobalUnlock(hg);
-        let cf = RegisterClipboardFormatW(windows::core::w!("DropDescription"));
+        static CF_DROP_DESC: OnceLock<u16> = OnceLock::new();
+        let cf = *CF_DROP_DESC.get_or_init(|| RegisterClipboardFormatW(windows::core::w!("DropDescription")) as u16);
         let fmt = FORMATETC {
-            cfFormat: cf as u16,
+            cfFormat: cf,
             ptd: std::ptr::null_mut(),
             dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
@@ -140,10 +150,16 @@ fn effect_for(hint: &Hint) -> DROPEFFECT {
 
 impl DockDrop_Impl {
     fn over(&self, pt: &POINTL) -> DROPEFFECT {
-        let files = self.files.borrow().clone();
-        let hint = crate::dock::file_drag_over(self.hwnd, pt.x, pt.y, &files);
-        if let Some(data) = self.data.borrow().as_ref() {
-            set_description(data, &hint);
+        let hint = {
+            let files = self.files.borrow();
+            crate::dock::file_drag_over(self.hwnd, pt.x, pt.y, &files)
+        };
+        let changed = self.last_hint.borrow().as_ref() != Some(&hint);
+        if changed {
+            if let Some(data) = self.data.borrow().as_ref() {
+                set_description(data, &hint);
+            }
+            *self.last_hint.borrow_mut() = Some(hint.clone());
         }
         effect_for(&hint)
     }
@@ -154,6 +170,7 @@ impl IDropTarget_Impl for DockDrop_Impl {
         let data = pdataobj.ok()?.clone();
         *self.files.borrow_mut() = files_of(&data);
         *self.data.borrow_mut() = Some(data.clone());
+        *self.last_hint.borrow_mut() = None;
         let eff = self.over(pt);
         unsafe {
             *pdweffect = eff;
@@ -176,6 +193,7 @@ impl IDropTarget_Impl for DockDrop_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        *self.last_hint.borrow_mut() = None;
         if let Some(data) = self.data.borrow_mut().take() {
             set_description(&data, &Hint::None);
         }
@@ -201,6 +219,7 @@ impl IDropTarget_Impl for DockDrop_Impl {
                 let _ = h.Drop(&data, &POINT { x: pt.x, y: pt.y }, eff);
             }
         }
+        *self.last_hint.borrow_mut() = None;
         self.data.borrow_mut().take();
         self.files.borrow_mut().clear();
         crate::dock::file_drop(self.hwnd, pt.x, pt.y, files, &data);

@@ -17,7 +17,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::icons;
-use crate::util::{self, MENUBAR_HWND, WM_APP_TRAY};
+use crate::util;
 
 const NIM_ADD: u32 = 0;
 const NIM_MODIFY: u32 = 1;
@@ -151,11 +151,24 @@ fn find_index(v: &[TrayIcon], nid: &NotifyIconData32) -> Option<usize> {
     v.iter().position(|t| t.hwnd == nid.hwnd && t.uid == nid.uid)
 }
 
+fn dump_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref()
+}
+
+fn is_hidden_exe(exe: &str) -> bool {
+    if exe.is_empty() {
+        return false;
+    }
+    HIDDEN_EXES.with(|h| h.borrow().iter().any(|x| x.eq_ignore_ascii_case(exe)))
+}
+
 fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
     ICONS.with(|cell| {
         let Ok(mut v) = cell.try_borrow_mut() else { return false };
         match msg {
             NIM_ADD | NIM_MODIFY => {
+                let mut visual_changed = false;
                 let idx = match find_index(&v, nid) {
                     Some(i) => i,
                     None if msg == NIM_ADD => {
@@ -175,6 +188,7 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
                             icon: None,
                             exe,
                         });
+                        visual_changed = true;
                         v.len() - 1
                     }
                     None => return false,
@@ -184,30 +198,62 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
                     t.guid = Some(nid.guid);
                 }
                 if nid.hwnd != 0 {
+                    if t.hwnd != nid.hwnd || t.exe.is_empty() {
+                        let mut pid = 0u32;
+                        unsafe {
+                            GetWindowThreadProcessId(HWND(nid.hwnd as usize as *mut _), Some(&mut pid));
+                        }
+                        let exe = util_exe_name(pid);
+                        if !exe.is_empty() {
+                            t.exe = exe;
+                        }
+                    }
                     t.hwnd = nid.hwnd;
+                }
+                if t.uid != nid.uid {
+                    t.uid = nid.uid;
+                    visual_changed = true;
+                }
+                if msg == NIM_ADD && t.hidden {
+                    t.hidden = false;
+                    visual_changed = true;
                 }
                 if nid.flags & NIF_MESSAGE != 0 {
                     t.callback = nid.callback;
                 }
+                let hidden_by_user = is_hidden_exe(&t.exe);
                 if nid.flags & NIF_ICON != 0 {
-                    t.icon = if nid.hicon != 0 {
-                        icons::hicon_to_pixmap(HICON(nid.hicon as usize as *mut _)).map(Rc::new)
-                    } else {
-                        None
-                    };
+                    // For user-hidden tray apps, keep their first icon so Settings can display it,
+                    // but skip repeated HICON GDI extraction on subsequent modify ticks.
+                    if !hidden_by_user || t.icon.is_none() {
+                        t.icon = if nid.hicon != 0 {
+                            icons::hicon_to_pixmap(HICON(nid.hicon as usize as *mut _)).map(Rc::new)
+                        } else {
+                            None
+                        };
+                        if !hidden_by_user {
+                            visual_changed = true;
+                        }
+                    }
                 }
                 if nid.flags & NIF_TIP != 0 {
                     t.tip = util::from_wide(&nid.tip);
                 }
                 if nid.flags & NIF_STATE != 0 && nid.state_mask & NIS_HIDDEN != 0 {
-                    t.hidden = nid.state & NIS_HIDDEN != 0;
+                    let next_hidden = nid.state & NIS_HIDDEN != 0;
+                    if t.hidden != next_hidden {
+                        t.hidden = next_hidden;
+                        if !hidden_by_user {
+                            visual_changed = true;
+                        }
+                    }
                 }
-                true
+                visual_changed && !hidden_by_user
             }
             NIM_DELETE => {
                 if let Some(i) = find_index(&v, nid) {
-                    v.remove(i);
-                    true
+                    let removed = v.remove(i);
+                    !is_hidden_exe(&removed.exe) && !removed.hidden
                 } else {
                     false
                 }
@@ -231,9 +277,8 @@ fn util_exe_name(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-fn debug_log(d: &ShellTrayData) {
+fn debug_log(dir: &str, d: &ShellTrayData) {
     use std::io::Write;
-    let dir = std::env::var("WINDOCK_DUMP").unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/tray.log")) {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(HWND(d.nid.hwnd as usize as *mut _), Some(&mut pid)) };
@@ -320,11 +365,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let mut data: ShellTrayData = std::mem::zeroed();
                 let n = (cds.cbData as usize).min(std::mem::size_of::<ShellTrayData>());
                 std::ptr::copy_nonoverlapping(cds.lpData as *const u8, &mut data as *mut _ as *mut u8, n);
-                if std::env::var_os("WINDOCK_DUMP").is_some() {
-                    debug_log(&data);
+                if let Some(dir) = dump_dir() {
+                    debug_log(dir, &data);
                 }
                 if data.signature == TRAY_SIGNATURE && handle(data.message, &data.nid) {
-                    util::post(&MENUBAR_HWND, WM_APP_TRAY);
+                    crate::menubar::request_tray_refresh();
                 }
             }
             // Always let Explorer see the message too, without blocking the caller on Shell_NotifyIcon.
@@ -371,7 +416,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 before != v.len()
             });
             if removed {
-                util::post(&MENUBAR_HWND, WM_APP_TRAY);
+                crate::menubar::request_tray_refresh();
             }
             LRESULT(0)
         }
@@ -401,9 +446,8 @@ fn explorer_taskband() -> Option<HWND> {
 
 unsafe extern "system" fn taskband_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if (TB_FIRST..=TB_LAST).contains(&msg) {
-        if std::env::var_os("WINDOCK_DUMP").is_some() {
+        if let Some(dir) = dump_dir() {
             use std::io::Write;
-            let dir = std::env::var("WINDOCK_DUMP").unwrap_or_default();
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/tray.log")) {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(HWND(wp.0 as *mut _), Some(&mut pid));
@@ -415,16 +459,19 @@ unsafe extern "system" fn taskband_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             TB_OVERLAY_ICON => {
                 // Copy the icon now: the app may destroy it as soon as the call returns.
                 let icon = if lp.0 != 0 { icons::hicon_to_pixmap(HICON(lp.0 as *mut _)) } else { None };
-                crate::attention::set_overlay(target, icon);
-                util::post(&util::DOCK_HWND, util::WM_APP_REDRAW);
+                if crate::attention::set_overlay(target, icon) {
+                    crate::dock::request_redraw();
+                }
             }
             TB_PROGRESS_VALUE => {
-                crate::attention::set_progress_value(target, lp.0 as u32);
-                util::post(&util::DOCK_HWND, util::WM_APP_REDRAW);
+                if crate::attention::set_progress_value(target, lp.0 as u32) {
+                    crate::dock::request_redraw();
+                }
             }
             TB_PROGRESS_STATE => {
-                crate::attention::set_progress_state(target, lp.0 as u32);
-                util::post(&util::DOCK_HWND, util::WM_APP_REDRAW);
+                if crate::attention::set_progress_state(target, lp.0 as u32) {
+                    crate::dock::request_redraw();
+                }
             }
             _ => {}
         }
@@ -549,7 +596,7 @@ pub fn stop() {
 pub fn set_filters(hidden_exes: &[String], overflow_exes: &[String]) {
     HIDDEN_EXES.with(|h| *h.borrow_mut() = hidden_exes.iter().map(|s| s.to_lowercase()).collect());
     OVERFLOW_EXES.with(|o| *o.borrow_mut() = overflow_exes.iter().map(|s| s.to_lowercase()).collect());
-    util::post(&MENUBAR_HWND, WM_APP_TRAY);
+    crate::menubar::request_tray_refresh();
 }
 
 /// Move a tray icon's exe between the main Menu Bar and the overflow drawer (`⌄`), persisting to `config.toml`.
@@ -629,6 +676,42 @@ pub fn visible() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
 /// Snapshot of the icons placed in the collapsible overflow shelf (`⌄`): (key, icon, tooltip).
 pub fn overflow() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
     filtered_icons(TrayPlacement::Overflow)
+}
+
+/// Count of overflow tray icons without allocating or cloning pixmap/tooltip vectors.
+pub fn overflow_count() -> usize {
+    if !is_running() {
+        return 0;
+    }
+    HIDDEN_EXES.with(|h| {
+        let hidden = h.borrow();
+        OVERFLOW_EXES.with(|o| {
+            let overflow = o.borrow();
+            ICONS.with(|c| {
+                c.try_borrow()
+                    .map(|v| {
+                        v.iter()
+                            .filter(|t| {
+                                !t.hidden
+                                    && t.icon.is_some()
+                                    && classify_exe(&t.exe, &hidden, &overflow) == TrayPlacement::Overflow
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+        })
+    })
+}
+
+/// Latest tooltip text for a tray icon (queried lazily on hover so `NIF_TIP` ticks never force bar repaints).
+pub fn tip_for(key: TrayKey) -> String {
+    ICONS.with(|c| {
+        c.try_borrow()
+            .ok()
+            .and_then(|v| v.iter().find(|t| TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid } == key).map(|t| t.tip.clone()))
+            .unwrap_or_default()
+    })
 }
 
 #[derive(Clone, Copy)]

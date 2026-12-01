@@ -148,11 +148,27 @@ struct MenuBar {
 }
 
 static FG_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRAY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Coalesced notification that the foreground window or its title changed.
 pub fn request_foreground() {
     if !FG_PENDING.swap(true, Ordering::AcqRel) {
         util::post(&MENUBAR_HWND, WM_APP_FOREGROUND);
+    }
+}
+
+/// Coalesced notification that tray icons or overflow state changed.
+pub fn request_tray_refresh() {
+    if !TRAY_PENDING.swap(true, Ordering::AcqRel) {
+        util::post(&MENUBAR_HWND, WM_APP_TRAY);
+    }
+}
+
+fn opt_rc_eq<T>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -244,7 +260,10 @@ impl MenuBar {
                 return false;
             }
             let cls = util::class_name(fg);
-            if matches!(cls.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "WinDock.Tooltip") {
+            if matches!(
+                cls.as_str(),
+                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "WinDock.Tooltip" | "WinDock.Menu" | "WinDock.TrayOverflow"
+            ) {
                 return false;
             }
             let exe = apps::window_meta(fg).exe.to_lowercase();
@@ -716,9 +735,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             with(|b| {
                 b.tracking = false;
-                b.hover = None;
+                let had_hover = b.hover.take().is_some();
                 b.pressed = None;
-                b.render();
+                if had_hover {
+                    b.render();
+                }
             });
             tooltip::hide();
             LRESULT(0)
@@ -824,7 +845,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let hit = b.hover?;
                         let r = b.hit_range(hit)?;
                         let text = match hit {
-                            Hit::Tray(i) => b.tray.get(i)?.2.clone(),
+                            Hit::Tray(i) => {
+                                let key = b.tray.get(i)?.0;
+                                let live = tray::tip_for(key);
+                                if live.is_empty() { b.tray.get(i)?.2.clone() } else { live }
+                            }
                             _ => status_tooltip(hit, &b.sys, b.overflow_count)?,
                         };
                         (!text.is_empty()).then(|| (text, tray_anchor(r, b), b.scale))
@@ -847,27 +872,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_TRAY => {
+            TRAY_PENDING.store(false, Ordering::Release);
             let new = tray::visible();
-            let ov_count = tray::overflow().len();
-            let mut changed = false;
+            let ov_count = tray::overflow_count();
+            let mut list_changed = false;
             with_all(|b| {
-                changed |= new.len() != b.tray.len()
+                let keys_changed = new.len() != b.tray.len()
                     || ov_count != b.overflow_count
                     || new.iter().zip(&b.tray).any(|(a, c)| a.0 != c.0);
+                let icons_changed = keys_changed
+                    || new.iter().zip(&b.tray).any(|(a, c)| !opt_rc_eq(&a.1, &c.1));
+                list_changed |= keys_changed;
                 b.tray = new.clone();
                 b.overflow_count = ov_count;
-                b.render();
+                if icons_changed {
+                    b.render();
+                }
             });
             crate::tray_overflow::refresh_if_visible();
-            if changed {
+            if list_changed {
                 crate::settings::refresh_lists();
             }
             LRESULT(0)
         }
+        WM_APP_SYSINFO => {
+            with_all(|b| {
+                if b.poll() {
+                    b.render();
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_RELOAD => {
+            let preview_only = wp.0 != 0;
             let cfg = crate::config::load();
             let tray_now = tray::visible();
-            let ov_count = tray::overflow().len();
+            let ov_count = tray::overflow_count();
             let mut changes: Vec<(HWND, bool, bool)> = vec![];
             let timer_ms = clock_timer_ms(&cfg.time_format);
             with_all(|b| {
@@ -880,15 +920,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 b.render();
                 changes.push((b.hwnd, old, b.cfg.reserve_space));
             });
-            for (h, old, new) in changes {
-                SetTimer(Some(h), T_CLOCK, timer_ms, None);
-                match (old, new) {
-                    (false, true) => {
-                        util::appbar_register(h);
-                        sync_appbar_of(h);
+            if !preview_only {
+                for (h, old, new) in changes {
+                    SetTimer(Some(h), T_CLOCK, timer_ms, None);
+                    match (old, new) {
+                        (false, true) => {
+                            util::appbar_register(h);
+                            sync_appbar_of(h);
+                        }
+                        (true, false) => util::appbar_remove(h),
+                        _ => sync_appbar_of(h),
                     }
-                    (true, false) => util::appbar_remove(h),
-                    _ => sync_appbar_of(h),
                 }
             }
             LRESULT(0)
@@ -911,9 +953,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             with(|b| {
+                let old = (b.w, b.h, b.scale, b.clock.clone());
                 b.update_metrics();
                 b.clock = clock_text(&b.cfg);
-                b.render();
+                if msg != WM_SETTINGCHANGE || old != (b.w, b.h, b.scale, b.clock.clone()) {
+                    b.render();
+                }
             });
             if msg != WM_SETTINGCHANGE {
                 sync_appbar();

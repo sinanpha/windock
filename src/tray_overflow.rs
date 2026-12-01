@@ -42,6 +42,7 @@ struct OverflowPopup {
     pressed: Option<usize>,
     tracking: bool,
     was_btn_down: bool,
+    fg_at_open: HWND,
     pm: Option<Pixmap>,
 }
 
@@ -123,6 +124,7 @@ fn ensure() {
                 pressed: None,
                 tracking: false,
                 was_btn_down: false,
+                fg_at_open: HWND::default(),
                 pm: None,
             });
         });
@@ -185,6 +187,9 @@ impl OverflowPopup {
         self.y = self.top.clamp(mon.top + margin, (mon.bottom - h - margin).max(mon.top + margin));
         self.visible = true;
         self.was_btn_down = any_mouse_down();
+        self.fg_at_open = unsafe { GetForegroundWindow() };
+        // Paint fresh pixmap before showing to avoid a 1-frame stale/black flash.
+        self.render();
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -197,7 +202,6 @@ impl OverflowPopup {
             );
             SetTimer(Some(self.hwnd), T_POLL, 50, None);
         }
-        self.render();
     }
 
     fn hide(&mut self) {
@@ -208,12 +212,16 @@ impl OverflowPopup {
         self.hover = None;
         self.pressed = None;
         self.tracking = false;
+        self.pm = None;
+        self.items.clear();
         tooltip::hide();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_POLL);
             let _ = KillTimer(Some(self.hwnd), T_TIP);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        gfx::release_blit_scratch();
+        util::post(&util::MENUBAR_HWND, util::WM_APP_REDRAW);
     }
 
     fn cell_rect(&self, i: usize) -> (f32, f32, f32, f32) {
@@ -275,6 +283,11 @@ impl OverflowPopup {
             self.hide();
             return;
         }
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_invalid() && fg != self.fg_at_open && !util::is_own_window(fg) {
+            self.hide();
+            return;
+        }
         let btn = any_mouse_down();
         let edge = btn && !self.was_btn_down;
         self.was_btn_down = btn;
@@ -287,7 +300,6 @@ impl OverflowPopup {
                 && p.y < self.toggle_rect.bottom;
             if !inside && !on_toggle {
                 self.hide();
-                util::post(&util::MENUBAR_HWND, util::WM_APP_REDRAW);
             }
         }
     }
@@ -352,22 +364,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|p| p.pressed = p.hit(x as f32, y as f32));
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
-            let (x, y) = util::lparam_xy(lp);
-            let item = with(|p| {
-                p.pressed = None;
-                let i = p.hit(x as f32, y as f32)?;
-                let (cx, cy, cw, ch) = p.cell_rect(i);
-                let anchor = POINT { x: p.x + (cx + cw / 2.0) as i32, y: p.y + (cy + ch) as i32 };
-                Some((p.items[i].0, anchor))
-            })
-            .flatten();
-            if let Some((key, anchor)) = item {
-                hide();
-                tray::click(key, Click::Double, anchor);
-            }
-            LRESULT(0)
-        }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = util::lparam_xy(lp);
             let item = with(|p| {
@@ -406,7 +402,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(Some(hwnd), T_TIP);
                     let tip = with(|p| {
                         let i = p.hover?;
-                        let text = p.items.get(i)?.2.clone();
+                        let key = p.items.get(i)?.0;
+                        let live = tray::tip_for(key);
+                        let text = if live.is_empty() { p.items.get(i)?.2.clone() } else { live };
                         if text.is_empty() {
                             return None;
                         }

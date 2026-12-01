@@ -577,6 +577,7 @@ pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
             0
         }
     });
+    gfx::release_blit_scratch();
     chosen
 }
 

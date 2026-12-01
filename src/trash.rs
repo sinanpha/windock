@@ -103,7 +103,9 @@ pub fn start_watch() {
                     | SHCNE_MKDIR.0
                     | SHCNE_RMDIR.0
                     | SHCNE_RENAMEITEM.0
-                    | SHCNE_RENAMEFOLDER.0;
+                    | SHCNE_RENAMEFOLDER.0
+                    | SHCNE_UPDATEDIR.0
+                    | SHCNE_UPDATEITEM.0;
                 reg_id = SHChangeNotifyRegister(
                     hwnd,
                     SHCNRF_ShellLevel | SHCNRF_NewDelivery,
@@ -188,22 +190,23 @@ pub fn is_full() -> bool {
 
 /// The bin's icon as the shell draws it right now (empty or full). Not cached: it changes.
 pub fn icon(small: i32, large: i32) -> Option<Rc<IconSet>> {
-    if (small - large).abs() <= 1 {
-        return icons::shell_image(BIN, small).map(IconSet::single);
-    }
-    IconSet::pair(icons::shell_image(BIN, small), icons::shell_image(BIN, large))
+    let (s, l) = icons::shell_icon_pair(BIN, small, large);
+    IconSet::pair(s, l)
 }
 
 pub fn open() {
     util::launch("shell:RecycleBinFolder", None);
 }
 
-/// Empty the bin; Windows asks for confirmation first.
-pub fn empty(owner: HWND) {
-    unsafe {
-        let _ = SHEmptyRecycleBinW(Some(owner), windows::core::PCWSTR::null(), 0);
-    }
-    trigger_check();
+/// Empty the bin on a background STA thread so emptying large bins never blocks the UI thread.
+pub fn empty(_owner: HWND) {
+    std::thread::spawn(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = SHEmptyRecycleBinW(None, windows::core::PCWSTR::null(), 0);
+        trigger_check();
+        util::post(&util::DOCK_HWND, util::WM_APP_REFRESH);
+        CoUninitialize();
+    });
 }
 
 /// Move files to the Recycle Bin (they can be restored from there), on a background thread

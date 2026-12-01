@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, NO_ERROR};
+use windows::core::{implement, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, NO_ERROR, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
@@ -14,6 +15,8 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::*;
+
+use crate::util;
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Net {
@@ -65,35 +68,102 @@ pub fn format_duration_vi(secs: u32) -> String {
     }
 }
 
-/// Keep the CoreAudio endpoint cached for 5 minutes (or until a COM call fails) instead of
-/// recreating `IMMDeviceEnumerator` every 10s, avoiding CoreAudio handle/thread churn.
+/// Fallback CoreAudio refresh interval (instant updates arrive via `IMMNotificationClient`).
 const AUDIO_REFRESH_SECS: u64 = 300;
 const NET_REFRESH_SECS: u64 = 15;
+/// Slow-DHCP recovery interval when currently offline (`Net::None`).
+const NET_OFFLINE_FALLBACK_SECS: u64 = 30;
+
+#[implement(IMMNotificationClient)]
+struct AudioDeviceWatcher;
+
+impl IMMNotificationClient_Impl for AudioDeviceWatcher_Impl {
+    fn OnDeviceStateChanged(&self, _pwstrdeviceid: &PCWSTR, _dwnewstate: DEVICE_STATE) -> windows::core::Result<()> {
+        AUDIO_DIRTY.store(true, Ordering::Release);
+        util::post(&util::MENUBAR_HWND, util::WM_APP_SYSINFO);
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        AUDIO_DIRTY.store(true, Ordering::Release);
+        util::post(&util::MENUBAR_HWND, util::WM_APP_SYSINFO);
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender && role == eMultimedia {
+            AUDIO_DIRTY.store(true, Ordering::Release);
+            util::post(&util::MENUBAR_HWND, util::WM_APP_SYSINFO);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _pwstrdeviceid: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+struct AudioCache {
+    enumerator: Option<IMMDeviceEnumerator>,
+    _watcher: Option<IMMNotificationClient>,
+    endpoint: Option<IAudioEndpointVolume>,
+    checked_at: Option<Instant>,
+}
+
+impl Default for AudioCache {
+    fn default() -> Self {
+        Self { enumerator: None, _watcher: None, endpoint: None, checked_at: None }
+    }
+}
 
 thread_local! {
-    static VOL: RefCell<(Option<IAudioEndpointVolume>, Option<Instant>)> = const { RefCell::new((None, None)) };
+    static VOL: RefCell<AudioCache> = RefCell::new(AudioCache::default());
     static NET_LAST_TRIGGER: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
+static AUDIO_DIRTY: AtomicBool = AtomicBool::new(true);
 static NET_CACHED: AtomicU8 = AtomicU8::new(0);
 static NET_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static NET_DIRTY: AtomicBool = AtomicBool::new(true);
 static NET_WATCHER_OK: OnceLock<bool> = OnceLock::new();
 
-fn endpoint(force_refresh: bool) -> Option<IAudioEndpointVolume> {
+/// Returns `(endpoint, refreshed_now)`. Keeps `IMMDeviceEnumerator` + `IMMNotificationClient`
+/// alive on the UI thread so switching headphones / Bluetooth / speakers invalidates immediately.
+fn endpoint(force_refresh: bool) -> (Option<IAudioEndpointVolume>, bool) {
     VOL.with(|v| {
         let mut v = v.borrow_mut();
-        let stale = force_refresh || v.1.map(|t| t.elapsed() > Duration::from_secs(AUDIO_REFRESH_SECS)).unwrap_or(true);
-        if v.0.is_none() || stale {
-            v.0 = unsafe {
-                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
-                    .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
-                    .ok()
-            };
-            v.1 = Some(Instant::now());
+        let dirty = AUDIO_DIRTY.swap(false, Ordering::AcqRel);
+        let expired = v.checked_at.map(|t| t.elapsed() > Duration::from_secs(AUDIO_REFRESH_SECS)).unwrap_or(true);
+        if force_refresh || dirty || expired {
+            unsafe {
+                if v.enumerator.is_none() {
+                    if let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                        let client: IMMNotificationClient = AudioDeviceWatcher.into();
+                        if en.RegisterEndpointNotificationCallback(&client).is_ok() {
+                            v._watcher = Some(client);
+                        }
+                        v.enumerator = Some(en);
+                    }
+                }
+                v.endpoint = v
+                    .enumerator
+                    .as_ref()
+                    .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok())
+                    .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok());
+            }
+            v.checked_at = Some(Instant::now());
+            return (v.endpoint.clone(), true);
         }
-        v.0.clone()
+        (v.endpoint.clone(), false)
     })
 }
 
@@ -126,28 +196,62 @@ unsafe extern "system" fn on_ip_interface_change(
     // Only mark dirty inside the IP Helper callback (never call IP Helper APIs synchronously
     // here to avoid re-entrancy deadlocks). Coalesced by the UI poll loop.
     NET_DIRTY.store(true, Ordering::Release);
+    util::post(&util::MENUBAR_HWND, util::WM_APP_SYSINFO);
+}
+
+unsafe extern "system" fn on_route_change(
+    _ctx: *const c_void,
+    _row: *const MIB_IPFORWARD_ROW2,
+    _notif: MIB_NOTIFICATION_TYPE,
+) {
+    NET_DIRTY.store(true, Ordering::Release);
+    util::post(&util::MENUBAR_HWND, util::WM_APP_SYSINFO);
 }
 
 fn ensure_net_watcher() -> bool {
     *NET_WATCHER_OK.get_or_init(|| unsafe {
-        let mut handle = HANDLE::default();
-        NotifyIpInterfaceChange(
+        let mut ip_handle = HANDLE::default();
+        let ip_ok = NotifyIpInterfaceChange(
             AF_UNSPEC,
             Some(on_ip_interface_change),
             None,
             false,
-            &mut handle,
-        ) == NO_ERROR
+            &mut ip_handle,
+        ) == NO_ERROR;
+        let mut route_handle = HANDLE::default();
+        let _ = NotifyRouteChange2(
+            AF_UNSPEC,
+            Some(on_route_change),
+            std::ptr::null(),
+            false,
+            &mut route_handle,
+        );
+        ip_ok
     })
 }
 
-/// Non-blocking event-driven network check: uses `NotifyIpInterfaceChange` so idle polling spawns
-/// zero threads, coalescing interface change bursts into a single off-UI `GetAdaptersAddresses`
-/// refresh. Falls back to periodic 15s polling only if OS notification registration fails.
+/// Non-blocking event-driven network check: uses `NotifyIpInterfaceChange` + `NotifyRouteChange2`
+/// so idle polling spawns zero threads while connected, pushing Menu Bar updates immediately when
+/// the async refresh detects a change.
 fn network() -> Net {
     let watcher_active = ensure_net_watcher();
+    let cached = Net::from_u8(NET_CACHED.load(Ordering::Relaxed));
     let need_refresh = if watcher_active {
-        NET_DIRTY.swap(false, Ordering::AcqRel)
+        let dirty = NET_DIRTY.swap(false, Ordering::AcqRel);
+        if dirty {
+            true
+        } else if cached == Net::None {
+            NET_LAST_TRIGGER.with(|c| {
+                let mut t = c.borrow_mut();
+                let due = t.map(|prev| prev.elapsed() >= Duration::from_secs(NET_OFFLINE_FALLBACK_SECS)).unwrap_or(false);
+                if due {
+                    *t = Some(Instant::now());
+                }
+                due
+            })
+        } else {
+            false
+        }
     } else {
         NET_LAST_TRIGGER.with(|c| {
             let mut t = c.borrow_mut();
@@ -159,13 +263,17 @@ fn network() -> Net {
         })
     };
     if need_refresh && !NET_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        NET_LAST_TRIGGER.with(|c| *c.borrow_mut() = Some(Instant::now()));
         std::thread::spawn(|| {
             let n = unsafe { query_network() };
-            NET_CACHED.store(n.to_u8(), Ordering::Relaxed);
+            let prev = NET_CACHED.swap(n.to_u8(), Ordering::Relaxed);
             NET_IN_FLIGHT.store(false, Ordering::Release);
+            if prev != n.to_u8() {
+                util::post(&util::MENUBAR_HWND, util::WM_APP_SYSINFO);
+            }
         });
     } else if need_refresh && watcher_active {
-        // A refresh was already in flight while another interface change arrived; re-run once done.
+        // A refresh was already in flight while another interface/route change arrived; re-run once done.
         NET_DIRTY.store(true, Ordering::Release);
     }
     Net::from_u8(NET_CACHED.load(Ordering::Relaxed))
@@ -191,8 +299,8 @@ unsafe fn query_network() -> Net {
             let a = &*p;
             if a.OperStatus == IfOperStatusUp && !a.FirstGatewayAddress.is_null() {
                 match a.IfType {
-                    71 => return Net::Wifi, // IF_TYPE_IEEE80211
-                    6 => best = Net::Ethernet,
+                    6 => return Net::Ethernet, // IF_TYPE_ETHERNET_CSMACD (preferred when both active)
+                    71 => best = Net::Wifi,    // IF_TYPE_IEEE80211
                     _ => {}
                 }
             }
@@ -204,23 +312,38 @@ unsafe fn query_network() -> Net {
 }
 
 pub fn poll() -> Status {
-    let volume = endpoint(false)
-        .and_then(|ep| read_volume(&ep))
-        .or_else(|| endpoint(true).and_then(|ep| read_volume(&ep)));
+    let (ep, refreshed) = endpoint(false);
+    let volume = ep.and_then(|e| read_volume(&e)).or_else(|| {
+        if refreshed {
+            None
+        } else {
+            endpoint(true).0.and_then(|e| read_volume(&e))
+        }
+    });
     let (battery, battery_secs) = battery();
     Status { battery, battery_secs, volume, net: network() }
 }
 
 pub fn change_volume(delta: f32) {
-    let ep = endpoint(false).or_else(|| endpoint(true));
-    if let Some(ep) = ep {
+    let apply = |ep: &IAudioEndpointVolume| -> bool {
         unsafe {
-            if let Ok(v) = ep.GetMasterVolumeLevelScalar() {
-                let _ = ep.SetMasterVolumeLevelScalar((v + delta).clamp(0.0, 1.0), std::ptr::null());
-                if delta > 0.0 {
-                    let _ = ep.SetMute(false, std::ptr::null());
-                }
+            let Ok(v) = ep.GetMasterVolumeLevelScalar() else { return false };
+            let _ = ep.SetMasterVolumeLevelScalar((v + delta).clamp(0.0, 1.0), std::ptr::null());
+            if delta > 0.0 {
+                let _ = ep.SetMute(false, std::ptr::null());
             }
+            true
+        }
+    };
+    let (ep, refreshed) = endpoint(false);
+    if let Some(ep) = ep {
+        if apply(&ep) {
+            return;
+        }
+    }
+    if !refreshed {
+        if let (Some(ep), _) = endpoint(true) {
+            let _ = apply(&ep);
         }
     }
 }

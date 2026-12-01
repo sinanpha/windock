@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tiny_skia::Pixmap;
 use windows::core::{w, PCWSTR};
@@ -33,6 +34,42 @@ use crate::util::{self, DOCK_HWND, MENUBAR_HWND, WM_APP_REFRESH, WM_APP_RELOAD};
 
 const T_APPLY: usize = 1;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+const WM_SETTINGS_AUTOSTART: u32 = WM_APP + 40;
+
+static AUTOSTART_QUERY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn autostart_to_wparam(mode: Autostart) -> usize {
+    match mode {
+        Autostart::Off => 0,
+        Autostart::Normal => 1,
+        Autostart::Admin => 2,
+    }
+}
+
+fn autostart_from_wparam(v: usize) -> Autostart {
+    match v {
+        1 => Autostart::Normal,
+        2 => Autostart::Admin,
+        _ => Autostart::Off,
+    }
+}
+
+fn spawn_autostart_query(hwnd: HWND) {
+    if AUTOSTART_QUERY_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let mode = elevation::autostart();
+        AUTOSTART_QUERY_IN_FLIGHT.store(false, Ordering::Release);
+        let h = HWND(raw as *mut _);
+        unsafe {
+            if IsWindow(Some(h)).as_bool() {
+                let _ = PostMessageW(Some(h), WM_SETTINGS_AUTOSTART, WPARAM(autostart_to_wparam(mode)), LPARAM(0));
+            }
+        }
+    });
+}
 
 // Authentic Windows 11 Dark (Fluent / WinUI 3) palette
 const BASE_BG: Rgba = [32, 32, 32, 255]; // #202020 unified Mica-dark base
@@ -235,12 +272,14 @@ struct Settings {
     tracking: bool,
     slider: Option<Field>,
     pending_apply: bool,
+    skip_next_activate: bool,
     pm: Option<Pixmap>,
     brand_icon: Pixmap,
     hicon_big: Option<HICON>,
     hicon_small: Option<HICON>,
     tray: Vec<(String, String, Option<Rc<Pixmap>>)>,
     pins: Vec<(String, String, Option<String>, Option<Rc<apps::IconSet>>)>,
+    pins_sig: (Vec<String>, i32),
     monitors: Vec<util::Monitor>,
 }
 
@@ -305,11 +344,11 @@ fn home_columns(cx: f32, cw: f32, scale: f32) -> HomeColumns {
 // ---------------------------------------------------------------- public
 
 /// Re-read config, active status, tray programs, pins, and monitors (when the window is open).
+/// Never runs synchronous `schtasks.exe` on the UI thread; autostart is queried asynchronously on activation.
 pub fn refresh_lists() {
     with(|s| {
         if s.slider.is_none() {
             s.cfg = config::load();
-            s.autostart = elevation::autostart();
             s.start_menu_shortcut = app_icon::start_menu_shortcut_exists();
             s.accent = gfx::windows_accent();
             s.load_lists();
@@ -317,6 +356,15 @@ pub fn refresh_lists() {
             s.render();
         }
     });
+}
+
+/// Destroy the Settings window cleanly (flushing any pending slider edits and releasing buffers).
+pub fn close() {
+    if let Some(h) = with(|s| s.hwnd) {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
 }
 
 /// Open the WinDock app window (or bring it to the front).
@@ -331,10 +379,18 @@ pub fn open_menubar_tab() {
 
 fn open_at(initial_tab: Option<Tab>) {
     if let Some(h) = with(|s| s.hwnd) {
+        with(|s| {
+            s.skip_next_activate = true;
+            if let Some(tab) = initial_tab {
+                if s.tab != tab {
+                    s.tab = tab;
+                    s.scroll = 0.0;
+                    s.hover = None;
+                }
+            }
+        });
         refresh_lists();
-        if let Some(tab) = initial_tab {
-            with(|s| s.select_tab(tab));
-        }
+        spawn_autostart_query(h);
         util::focus_window(h);
         return;
     }
@@ -408,7 +464,7 @@ fn open_at(initial_tab: Option<Tab>) {
             hwnd,
             cfg: config::load(),
             tab: initial_tab.unwrap_or(Tab::Overview),
-            autostart: elevation::autostart(),
+            autostart: elevation::autostart_fast(),
             start_menu_shortcut: app_icon::start_menu_shortcut_exists(),
             accent: gfx::windows_accent(),
             scale,
@@ -423,18 +479,21 @@ fn open_at(initial_tab: Option<Tab>) {
             tracking: false,
             slider: None,
             pending_apply: false,
+            skip_next_activate: true,
             pm: None,
             brand_icon: app_icon::render_pixmap((40.0 * scale).round() as u32),
             hicon_big,
             hicon_small,
             tray: vec![],
             pins: vec![],
+            pins_sig: (vec![], 0),
             monitors: vec![],
         };
         s.load_lists();
         s.build();
         s.render();
         S.with(|c| *c.borrow_mut() = Some(s));
+        spawn_autostart_query(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         util::focus_window(hwnd);
         util::post(&DOCK_HWND, WM_APP_REFRESH);
@@ -514,6 +573,9 @@ impl Settings {
         self.tray = crate::tray::programs();
         self.monitors = util::monitors();
         let small = (24.0 * self.scale).round() as i32;
+        if self.pins_sig.0 == self.cfg.pinned && self.pins_sig.1 == small {
+            return;
+        }
         self.pins = self
             .cfg
             .pinned
@@ -528,6 +590,7 @@ impl Settings {
                 (p.clone(), pin.name, loc, apps::icon_for(p, small, small))
             })
             .collect();
+        self.pins_sig = (self.cfg.pinned.clone(), small);
     }
 
     fn value(&self, f: Field) -> f32 {
@@ -568,20 +631,46 @@ impl Settings {
         }
     }
 
-    fn set_value(&mut self, f: Field, v: f32) {
+    fn set_value(&mut self, f: Field, v: f32) -> bool {
         let (lo, hi, step) = Self::range(f);
         let v = ((v.clamp(lo, hi) - lo) / step).round() * step + lo;
         let c = &mut self.cfg;
         match f {
-            Field::IconSize => c.icon_size = v,
-            Field::IconScale => c.icon_scale = (v * 100.0).round() / 100.0,
-            Field::IconGap => c.icon_gap = v,
-            Field::Magnification => c.magnification = (v * 100.0).round() / 100.0,
-            Field::DockOpacity => c.dock_opacity = v as u8,
-            Field::MenubarHeight => c.menubar_height = v,
-            Field::MenubarOpacity => c.menubar_opacity = v as u8,
-            _ => {}
+            Field::IconSize => {
+                if (c.icon_size - v).abs() < 0.001 { return false; }
+                c.icon_size = v;
+            }
+            Field::IconScale => {
+                let nv = (v * 100.0).round() / 100.0;
+                if (c.icon_scale - nv).abs() < 0.001 { return false; }
+                c.icon_scale = nv;
+            }
+            Field::IconGap => {
+                if (c.icon_gap - v).abs() < 0.001 { return false; }
+                c.icon_gap = v;
+            }
+            Field::Magnification => {
+                let nv = (v * 100.0).round() / 100.0;
+                if (c.magnification - nv).abs() < 0.001 { return false; }
+                c.magnification = nv;
+            }
+            Field::DockOpacity => {
+                let nv = v as u8;
+                if c.dock_opacity == nv { return false; }
+                c.dock_opacity = nv;
+            }
+            Field::MenubarHeight => {
+                if (c.menubar_height - v).abs() < 0.001 { return false; }
+                c.menubar_height = v;
+            }
+            Field::MenubarOpacity => {
+                let nv = v as u8;
+                if c.menubar_opacity == nv { return false; }
+                c.menubar_opacity = nv;
+            }
+            _ => return false,
         }
+        true
     }
 
     fn toggle_value(&self, f: Field) -> bool {
@@ -918,9 +1007,16 @@ impl Settings {
 
         // 2) Right Content Area
         if self.tab == Tab::Overview {
+            let old_scroll = self.scroll;
             let total_h = self.render_home(&mut pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
             self.content_h = total_h;
             self.clamp_scroll();
+            if (self.scroll - old_scroll).abs() > 0.5 {
+                // Widening from 1-column to 2-column while scrolled down clamped scroll: re-render cleanly.
+                gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, BASE_BG);
+                content_hots.clear();
+                let _ = self.render_home(&mut pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
+            }
         } else {
             self.render_detail_rows(&mut pm, cx, cw, accent, hovered_content, &mut content_hots);
         }
@@ -1394,9 +1490,15 @@ impl Settings {
         let sub_t = gfx::fit_text(&fonts.regular, fs_sub, self.tab.subtitle(), cw);
         gfx::draw_text(pm, &fonts.regular, fs_sub, cx, hy + title_fs + 22.0 * s, &sub_t, TEXT_MUTED);
 
+        let view_h = pm.height() as f32;
         for row in &self.rows {
             let y = row.y + off;
             let rh = row.h;
+            // Viewport culling: skip off-screen row rasterization while preserving any actively dragged slider.
+            let active_drag_slider = matches!(row.kind, Kind::Slider(f) if self.slider == Some(f));
+            if !active_drag_slider && (y + rh < 0.0 || y > view_h) {
+                continue;
+            }
             let mid = y + rh / 2.0;
             let right = cx + cw - 18.0 * s;
 
@@ -1405,9 +1507,12 @@ impl Settings {
                 continue;
             }
 
-            let is_whole_clickable = matches!(row.kind, Kind::Toggle(_) | Kind::Tray(_));
             let row_hot_idx = hots.len();
-            let row_hovered = is_whole_clickable && hovered_content == Some(row_hot_idx);
+            let row_hovered = match row.kind {
+                Kind::Toggle(_) => hovered_content == Some(row_hot_idx),
+                Kind::Tray(_) => hovered_content.is_some_and(|hi| hi >= row_hot_idx && hi < row_hot_idx + 3),
+                _ => false,
+            };
 
             // Independent Windows 11 SettingsCard
             let card_r = 6.0 * s;
@@ -1630,6 +1735,12 @@ impl Settings {
 
     /// Save `config.toml` and notify Dock/Menu bar when WinDock is active.
     fn apply(&mut self) {
+        self.apply_inner(false);
+    }
+
+    /// `preview_only`: mid-slider drag update — updates visuals live without triggering
+    /// desktop `ABM_SETPOS` reflow or full shell icon re-extraction until mouse release.
+    fn apply_inner(&mut self, preview_only: bool) {
         let disk = config::load();
         let mut cfg = self.cfg.clone();
         cfg.pinned = disk.pinned.clone();
@@ -1639,28 +1750,39 @@ impl Settings {
         if !should_run_live_side_effects(host::is_active()) {
             return;
         }
-        if old.tray_host != self.cfg.tray_host {
-            if self.cfg.tray_host {
-                crate::tray::start(&self.cfg.tray_hidden, &self.cfg.tray_overflow);
-            } else {
-                crate::tray::stop();
+        if !preview_only {
+            if old.tray_host != self.cfg.tray_host {
+                if self.cfg.tray_host {
+                    crate::tray::start(&self.cfg.tray_hidden, &self.cfg.tray_overflow);
+                } else {
+                    crate::tray::stop();
+                }
+            }
+            if old.tray_hidden != self.cfg.tray_hidden || old.tray_overflow != self.cfg.tray_overflow {
+                crate::tray::set_filters(&self.cfg.tray_hidden, &self.cfg.tray_overflow);
+            }
+            if old.hide_taskbar != self.cfg.hide_taskbar {
+                if self.cfg.hide_taskbar && !host::keep_taskbar() {
+                    crate::taskbar::hide();
+                } else {
+                    crate::taskbar::restore();
+                }
+            }
+            if old.explorer_single_window != self.cfg.explorer_single_window {
+                crate::explorer_tabs::set_enabled(self.cfg.explorer_single_window, self.cfg.explorer_single_window);
             }
         }
-        if old.tray_hidden != self.cfg.tray_hidden || old.tray_overflow != self.cfg.tray_overflow {
-            crate::tray::set_filters(&self.cfg.tray_hidden, &self.cfg.tray_overflow);
-        }
-        if old.hide_taskbar != self.cfg.hide_taskbar {
-            if self.cfg.hide_taskbar && !host::keep_taskbar() {
-                crate::taskbar::hide();
-            } else {
-                crate::taskbar::restore();
+        let wp = WPARAM(usize::from(preview_only));
+        unsafe {
+            let dh = util::hwnd_of(&DOCK_HWND);
+            if !dh.is_invalid() {
+                let _ = PostMessageW(Some(dh), WM_APP_RELOAD, wp, LPARAM(0));
+            }
+            let mh = util::hwnd_of(&MENUBAR_HWND);
+            if !mh.is_invalid() {
+                let _ = PostMessageW(Some(mh), WM_APP_RELOAD, wp, LPARAM(0));
             }
         }
-        if old.explorer_single_window != self.cfg.explorer_single_window {
-            crate::explorer_tabs::set_enabled(self.cfg.explorer_single_window, self.cfg.explorer_single_window);
-        }
-        util::post(&DOCK_HWND, WM_APP_RELOAD);
-        util::post(&MENUBAR_HWND, WM_APP_RELOAD);
     }
 
     fn slider_to(&mut self, f: Field, x: f32) {
@@ -1669,7 +1791,9 @@ impl Settings {
         let (tx, tw) = (h.rect.0 + pad, h.rect.2 - 2.0 * pad);
         let (lo, hi, _) = Self::range(f);
         let t = ((x - tx) / tw).clamp(0.0, 1.0);
-        self.set_value(f, lo + t * (hi - lo));
+        if !self.set_value(f, lo + t * (hi - lo)) {
+            return;
+        }
         self.render();
         if !self.pending_apply {
             self.pending_apply = true;
@@ -1788,23 +1912,22 @@ fn run(act: Act, hwnd: HWND, x: f32) {
             host::set_active(!host::is_active());
         }
         Act::SetAutostart(want) => {
-            let ok = elevation::set_autostart(want);
-            let now = elevation::autostart();
-            with(|s| {
-                s.autostart = now;
-                s.build();
-                s.render();
-            });
-            if !ok {
+            let raw = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let ok = elevation::set_autostart(want);
+                let now = elevation::autostart();
+                let h = HWND(raw as *mut _);
                 unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        w!("Không đổi được cách khởi động (có thể bạn đã từ chối hộp thoại quyền quản trị)."),
-                        w!("WinDock"),
-                        MB_OK | MB_ICONWARNING,
-                    );
+                    if IsWindow(Some(h)).as_bool() {
+                        let _ = PostMessageW(
+                            Some(h),
+                            WM_SETTINGS_AUTOSTART,
+                            WPARAM(autostart_to_wparam(now)),
+                            LPARAM(isize::from(!ok)),
+                        );
+                    }
                 }
-            }
+            });
         }
         Act::ToggleStartMenu => {
             let want = !app_icon::start_menu_shortcut_exists();
@@ -2043,9 +2166,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DWMCOLORIZATIONCOLORCHANGED | WM_SETTINGCHANGE => {
             with(|s| {
-                s.accent = gfx::windows_accent();
-                s.render();
+                let next = gfx::windows_accent();
+                if next != s.accent {
+                    s.accent = next;
+                    s.render();
+                }
             });
+            LRESULT(0)
+        }
+        WM_SETTINGS_AUTOSTART => {
+            let now = autostart_from_wparam(wp.0);
+            let failed = lp.0 != 0;
+            with(|s| {
+                if s.autostart != now {
+                    s.autostart = now;
+                    s.build();
+                    s.render();
+                }
+            });
+            if failed {
+                MessageBoxW(
+                    Some(hwnd),
+                    w!("Không đổi được cách khởi động (có thể bạn đã từ chối hộp thoại quyền quản trị)."),
+                    w!("WinDock"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -2121,17 +2267,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(Some(hwnd), T_APPLY);
             with(|s| {
                 s.pending_apply = false;
-                s.apply();
+                let preview_only = s.slider.is_some();
+                s.apply_inner(preview_only);
             });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
             with(|s| {
+                let old = s.scroll;
                 s.scroll -= delta / 120.0 * 60.0 * s.scale;
                 s.clamp_scroll();
-                s.hover = None;
-                s.render();
+                if (s.scroll - old).abs() > 0.01 {
+                    s.hover = None;
+                    s.render();
+                }
             });
             LRESULT(0)
         }
@@ -2159,9 +2309,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             };
             if let Some(d) = scroll_delta {
                 with(|s| {
+                    let old = s.scroll;
                     s.scroll += d * s.scale;
                     s.clamp_scroll();
-                    s.render();
+                    if (s.scroll - old).abs() > 0.01 {
+                        s.hover = None;
+                        s.render();
+                    }
                 });
                 return LRESULT(0);
             }
@@ -2169,7 +2323,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) != 0 {
-                refresh_lists();
+                let skip = with(|s| std::mem::take(&mut s.skip_next_activate)).unwrap_or(false);
+                if !skip {
+                    refresh_lists();
+                    spawn_autostart_query(hwnd);
+                }
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -2201,6 +2359,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             });
+            gfx::release_blit_scratch();
             util::post(&DOCK_HWND, WM_APP_REFRESH);
             LRESULT(0)
         }

@@ -69,9 +69,17 @@ impl IconSet {
 
 thread_local! {
     static META: RefCell<HashMap<isize, WinMeta>> = RefCell::new(HashMap::new());
-    static EXE: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
     static NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-    static ICONS: RefCell<HashMap<String, Option<Rc<IconSet>>>> = RefCell::new(HashMap::new());
+    static ICONS: RefCell<HashMap<String, Rc<IconSet>>> = RefCell::new(HashMap::new());
+}
+
+/// Drop cached dock icon pixmaps (called when dock icon size / magnification / DPI changes).
+pub fn clear_icon_cache() {
+    ICONS.with(|c| {
+        let mut map = c.borrow_mut();
+        map.clear();
+        map.shrink_to_fit();
+    });
 }
 
 // ---------------------------------------------------------------- windows
@@ -145,9 +153,6 @@ pub fn list_windows() -> Vec<HWND> {
 }
 
 pub fn exe_for_pid(pid: u32) -> String {
-    if let Some(s) = EXE.with(|c| c.borrow().get(&pid).cloned()) {
-        return s;
-    }
     let mut s = String::new();
     unsafe {
         if let Ok(hp) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -159,22 +164,6 @@ pub fn exe_for_pid(pid: u32) -> String {
             let _ = CloseHandle(hp);
         }
     }
-    EXE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= 128 {
-            map.retain(|&p, _| unsafe {
-                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p)
-                    .map(|hp| {
-                        let mut code = 0u32;
-                        let alive = GetExitCodeProcess(hp, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
-                        let _ = CloseHandle(hp);
-                        alive
-                    })
-                    .unwrap_or(false)
-            });
-        }
-        map.insert(pid, s.clone());
-    });
     s
 }
 
@@ -288,10 +277,13 @@ pub fn browser_profile(meta: &WinMeta) -> Option<(browsers::Kind, browsers::Prof
 pub fn browser_profile_of(exe: &str, aumid: Option<&str>) -> Option<(browsers::Kind, browsers::Profile)> {
     let kind = browsers::Kind::from_exe(exe)?;
     let aumid = aumid?;
-    if kind.profiles().len() < 2 {
+    let dir_key = browsers::profile_key_from_aumid(kind.base_aumid(), aumid)?;
+    let profiles = kind.profiles();
+    if profiles.len() < 2 {
         return None;
     }
-    Some((kind, kind.profile_for_aumid(aumid)?))
+    let profile = profiles.into_iter().find(|p| p.dir.replace(' ', "").eq_ignore_ascii_case(&dir_key))?;
+    Some((kind, profile))
 }
 
 /// Human name for an app identified by a window.
@@ -373,6 +365,8 @@ pub fn icon_source(meta: &WinMeta, launch: Option<&Launch>) -> Option<String> {
 // ---------------------------------------------------------------- icons
 
 pub fn icon_for(source: &str, small_px: i32, large_px: i32) -> Option<Rc<IconSet>> {
+    let small_px = small_px.max(1);
+    let large_px = large_px.max(small_px);
     let same_size = (small_px - large_px).abs() <= 1;
     let key = if same_size {
         format!("{source}|{small_px}")
@@ -380,15 +374,18 @@ pub fn icon_for(source: &str, small_px: i32, large_px: i32) -> Option<Rc<IconSet
         format!("{source}|{small_px}|{large_px}")
     };
     if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
-        return v;
+        return Some(v);
     }
-    let set = if same_size {
-        icons::shell_image(source, small_px).map(IconSet::single)
-    } else {
-        IconSet::pair(icons::shell_image(source, small_px), icons::shell_image(source, large_px))
-    };
-    ICONS.with(|c| c.borrow_mut().insert(key, set.clone()));
-    set
+    let (s, l) = icons::shell_icon_pair(source, small_px, large_px);
+    let set = IconSet::pair(s, l)?;
+    ICONS.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 96 {
+            map.clear();
+        }
+        map.insert(key, set.clone());
+    });
+    Some(set)
 }
 
 pub fn icon_for_window(h: HWND) -> Option<Rc<IconSet>> {
@@ -405,15 +402,29 @@ pub struct Pin {
     pub target: Option<String>,
 }
 
-fn lnk_target(path: &str) -> Option<String> {
+fn lnk_target_and_aumid(path: &str) -> (Option<String>, Option<String>) {
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let pf: IPersistFile = link.cast().ok()?;
-        pf.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
+            return (None, lnk_aumid(path));
+        };
+        let Ok(pf) = link.cast::<IPersistFile>() else {
+            return (None, lnk_aumid(path));
+        };
+        if pf.Load(&HSTRING::from(path), STGM_READ).is_err() {
+            return (None, lnk_aumid(path));
+        }
         let mut buf = [0u16; 1024];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let s = from_wide(&buf);
-        (!s.is_empty()).then_some(s)
+        let target = link
+            .GetPath(&mut buf, std::ptr::null_mut(), 0)
+            .ok()
+            .map(|_| from_wide(&buf))
+            .filter(|s| !s.is_empty());
+        let aumid = link
+            .cast::<IPropertyStore>()
+            .ok()
+            .and_then(|store| read_string_prop(&store, &PKEY_AUMID))
+            .or_else(|| lnk_aumid(path));
+        (target, aumid)
     }
 }
 
@@ -437,7 +448,8 @@ pub fn resolve_pin(path: &str) -> Pin {
         let name = icons::shell_display_name(path).unwrap_or_else(|| aumid.clone());
         Pin { path: path.into(), name, aumid: Some(aumid), target: None }
     } else if lower.ends_with(".lnk") {
-        Pin { path: path.into(), name: exe_stem(path), aumid: lnk_aumid(path), target: lnk_target(path) }
+        let (target, aumid) = lnk_target_and_aumid(path);
+        Pin { path: path.into(), name: exe_stem(path), aumid, target }
     } else {
         let name = file_description(path).unwrap_or_else(|| exe_stem(path));
         Pin { path: path.into(), name, aumid: None, target: Some(path.into()) }

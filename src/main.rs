@@ -130,10 +130,14 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--quit") {
-        // ask a running instance to exit cleanly (restores the taskbar)
+        // ask a running instance to exit cleanly (restores the taskbar) and wait briefly for exit
         if let Some(h) = find_running_host() {
             unsafe {
                 let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while IsWindow(Some(h)).as_bool() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
             }
         }
         return;

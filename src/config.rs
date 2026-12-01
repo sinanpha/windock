@@ -109,7 +109,7 @@ pub fn load() -> Config {
 pub fn save(c: &Config) {
     let _ = std::fs::create_dir_all(dir());
     if let Ok(s) = toml::to_string_pretty(c) {
-        let _ = std::fs::write(path(), s);
+        crate::util::atomic_write(&path(), &s);
     }
 }
 

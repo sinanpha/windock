@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::apps::{self, IconSet};
 use crate::gfx;
-use crate::util::{self, DOCK_HWND, WM_APP_REDRAW};
+use crate::util;
 
 const T_SHOW: usize = 1;
 const T_POLL: usize = 2;
@@ -277,6 +277,7 @@ impl Preview {
         }
         self.unregister();
         self.cards.clear();
+        self.pm = None;
         self.visible = false;
         self.pinned = false;
         self.pinned_at = None;
@@ -285,7 +286,8 @@ impl Preview {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        util::post(&DOCK_HWND, WM_APP_REDRAW);
+        gfx::release_blit_scratch();
+        crate::dock::request_redraw();
     }
 
     fn show(&mut self, t: Target) {
@@ -300,8 +302,8 @@ impl Preview {
         let n = wins.len() as f32;
         let (card_w, gap, pad) = (232.0 * s, 6.0 * s, 8.0 * s);
         let total = n * card_w + (n - 1.0) * gap + 2.0 * pad;
-        let avail = (mon.right - mon.left) as f32 - 32.0 * s;
-        let k = if total > avail { (avail / total).max(0.4) } else { 1.0 };
+        let avail = ((mon.right - mon.left) as f32 - 16.0 * s).max(160.0);
+        let k = if total > avail { (avail / total).clamp(0.2, 1.0) } else { 1.0 };
         self.k = k;
         let (card_w, gap, pad) = (card_w * k, gap * k, pad * k);
         let title_h = 30.0 * s * k.max(0.8);
@@ -309,7 +311,7 @@ impl Preview {
         let card_h = title_h + th + 8.0 * s * k;
         self.w = (n * card_w + (n - 1.0) * gap + 2.0 * pad).ceil() as i32;
         self.h = (card_h + 2.0 * pad).ceil() as i32;
-        let x = (t.anchor_x - self.w / 2).clamp(mon.left + 8, (mon.right - self.w - 8).max(mon.left));
+        let x = clamp_preview_x(t.anchor_x, self.w, mon.left, mon.right);
         let y = (t.bottom - self.h).max(mon.top);
         self.cards = wins
             .iter()
@@ -325,21 +327,22 @@ impl Preview {
                 }
             })
             .collect();
+        self.visible = true;
+        self.target = Some(t);
+        self.away_since = None;
+        self.hover = None;
+        // Render into `self.pm` before showing so the first WM_PAINT never flashes a stale/black frame.
+        self.render();
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, self.w, self.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         for c in &mut self.cards {
             c.thumb = register_thumb(self.hwnd, c.hwnd, c.tbox);
         }
-        self.visible = true;
-        self.target = Some(t);
-        self.away_since = None;
-        self.hover = None;
-        self.render();
         unsafe {
             SetTimer(Some(self.hwnd), T_POLL, 50, None);
         }
-        util::post(&DOCK_HWND, WM_APP_REDRAW);
+        crate::dock::request_redraw();
     }
 
     fn render(&mut self) {
@@ -702,9 +705,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+fn clamp_preview_x(anchor_x: i32, w: i32, mon_left: i32, mon_right: i32) -> i32 {
+    let min_x = mon_left + 8;
+    let max_x = (mon_right - w - 8).max(min_x);
+    (anchor_x - w / 2).clamp(min_x, max_x)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_preview_x_never_panics_when_popup_exceeds_monitor_width() {
+        // Portrait monitor or high-DPI narrow screen where w > mon_w - 16
+        assert_eq!(clamp_preview_x(540, 1200, 0, 1080), 8);
+        assert_eq!(clamp_preview_x(960, 400, 0, 1920), 760);
+        assert_eq!(clamp_preview_x(1900, 400, 0, 1920), 1512);
+    }
 
     #[test]
     fn click_transition_opens_upgrades_hover_and_toggles_pinned() {
