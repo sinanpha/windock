@@ -24,6 +24,7 @@ mod icons;
 mod menu;
 mod menubar;
 mod preview;
+mod search;
 mod settings;
 mod settings_frame;
 mod sysinfo;

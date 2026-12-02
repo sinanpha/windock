@@ -20,7 +20,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_UP,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,6 +30,7 @@ use crate::config::{self, Config};
 use crate::elevation::{self, Autostart};
 use crate::gfx::{self, Rgba};
 use crate::host;
+use crate::search::{self, EditKey};
 use crate::settings_frame;
 use crate::theme;
 use crate::util::{self, DOCK_HWND, MENUBAR_HWND, WM_APP_REFRESH, WM_APP_RELOAD};
@@ -69,6 +70,8 @@ fn header_commands(tab: Tab, active: bool) -> Vec<(char, &'static str, Act)> {
 
 /// Hover delay before a compact NavigationView item shows its name.
 const T_NAV_TIP: usize = 2;
+/// Search box caret blink (only while the search box has focus).
+const T_CARET: usize = 3;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_SETTINGS_AUTOSTART: u32 = WM_APP + 40;
 
@@ -324,6 +327,7 @@ struct Settings {
     search_hover: bool,
     /// NavigationView collapsed to icons by the hamburger button.
     nav_compact: bool,
+    search: Option<SearchState>,
     brand_icon: Pixmap,
     hicon_big: Option<HICON>,
     hicon_small: Option<HICON>,
@@ -541,6 +545,7 @@ fn open_at(initial_tab: Option<Tab>) {
             window_active: true,
             search_hover: false,
             nav_compact: false,
+            search: None,
             brand_icon: app_icon::render_pixmap((40.0 * scale).round() as u32),
             hicon_big,
             hicon_small,
@@ -626,6 +631,64 @@ fn pin_subtitle(path: &str, target: Option<&str>) -> String {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string())
+}
+
+/// Title-bar search in progress.
+struct SearchState {
+    edit: search::EditState,
+    /// Page to return to when the search is cleared (Esc).
+    return_tab: Tab,
+    focused: bool,
+    /// Ctrl+A pressed: the next character or Backspace replaces everything.
+    select_all: bool,
+    caret_on: bool,
+}
+
+/// Lays out Task Manager page rows top to bottom (logical sizes × scale).
+struct Lay {
+    rows: Vec<Row>,
+    y: f32,
+    s: f32,
+}
+impl Lay {
+    fn section(&mut self, title: impl Into<String>) {
+        if !self.rows.is_empty() {
+            // 28px above a group (the previous card already added its 2px gap)
+            self.y += ((SECTION_TOP - CARD_GAP) * self.s).round();
+        }
+        let h = (20.0 * self.s).round();
+        self.rows.push(Row {
+            kind: Kind::Section(title.into()),
+            icon: None,
+            label: String::new(),
+            sub: String::new(),
+            y: self.y,
+            h,
+        });
+        self.y += h + (SECTION_BOTTOM * self.s).round();
+    }
+    /// Task Manager table header: column titles over a divider, 32px.
+    fn table_header(&mut self, cols: Vec<&'static str>) {
+        if !self.rows.is_empty() {
+            self.y += ((SECTION_BOTTOM - CARD_GAP) * self.s).round();
+        }
+        let h = (TABLE_HEADER_H * self.s).round();
+        self.rows.push(Row { kind: Kind::TableHeader(cols), icon: None, label: String::new(), sub: String::new(), y: self.y, h });
+        self.y += h;
+    }
+    /// Task Manager table row, 40px, no gap.
+    fn table_row(&mut self, kind: Kind, label: &str, sub: &str) {
+        let h = (TABLE_ROW_H * self.s).round();
+        self.rows.push(Row { kind, icon: None, label: label.into(), sub: sub.into(), y: self.y, h });
+        self.y += h;
+    }
+    /// WinUI SettingsCard: 64px with a description, 48px without, 2px apart.
+    fn card(&mut self, kind: Kind, icon: Option<char>, label: &str, sub: &str, _h: f32) {
+        let base = if sub.is_empty() { CARD_H_PLAIN } else { CARD_H_DESC };
+        let hp = (base * self.s).round();
+        self.rows.push(Row { kind, icon, label: label.into(), sub: sub.into(), y: self.y, h: hp });
+        self.y += hp + (CARD_GAP * self.s).round();
+    }
 }
 
 impl Settings {
@@ -768,6 +831,9 @@ impl Settings {
     }
 
     fn select_tab(&mut self, tab: Tab) {
+        if self.search.take().is_some() {
+            self.tab = Tab::Overview; // force a rebuild below even when re-selecting the same page
+        }
         if self.tab != tab {
             self.tab = tab;
             self.scroll = 0.0;
@@ -781,60 +847,132 @@ impl Settings {
     /// Lay out individual Windows 11 `SettingsCard` rows for detail tabs.
     /// (`Tab::Overview` uses the dedicated 2-column Bento renderer.)
     fn build(&mut self) {
-        let s = self.scale;
-        let active = host::is_active();
-        if self.tab == Tab::Overview {
-            self.rows.clear();
+        if self.search.as_ref().is_some_and(|q| !q.edit.text.trim().is_empty()) {
+            self.build_search_results();
             return;
         }
-        struct Lay {
-            rows: Vec<Row>,
-            y: f32,
-            s: f32,
-        }
-        impl Lay {
-            fn section(&mut self, title: impl Into<String>) {
-                if !self.rows.is_empty() {
-                    // 28px above a group (the previous card already added its 2px gap)
-                    self.y += ((SECTION_TOP - CARD_GAP) * self.s).round();
-                }
-                let h = (20.0 * self.s).round();
-                self.rows.push(Row {
-                    kind: Kind::Section(title.into()),
-                    icon: None,
-                    label: String::new(),
-                    sub: String::new(),
-                    y: self.y,
-                    h,
-                });
-                self.y += h + (SECTION_BOTTOM * self.s).round();
-            }
-            /// Task Manager table header: column titles over a divider, 32px.
-            fn table_header(&mut self, cols: Vec<&'static str>) {
-                if !self.rows.is_empty() {
-                    self.y += ((SECTION_BOTTOM - CARD_GAP) * self.s).round();
-                }
-                let h = (TABLE_HEADER_H * self.s).round();
-                self.rows.push(Row { kind: Kind::TableHeader(cols), icon: None, label: String::new(), sub: String::new(), y: self.y, h });
-                self.y += h;
-            }
-            /// Task Manager table row, 40px, no gap.
-            fn table_row(&mut self, kind: Kind, label: &str, sub: &str) {
-                let h = (TABLE_ROW_H * self.s).round();
-                self.rows.push(Row { kind, icon: None, label: label.into(), sub: sub.into(), y: self.y, h });
-                self.y += h;
-            }
-            /// WinUI SettingsCard: 64px with a description, 48px without, 2px apart.
-            fn card(&mut self, kind: Kind, icon: Option<char>, label: &str, sub: &str, _h: f32) {
-                let base = if sub.is_empty() { CARD_H_PLAIN } else { CARD_H_DESC };
-                let hp = (base * self.s).round();
-                self.rows.push(Row { kind, icon, label: label.into(), sub: sub.into(), y: self.y, h: hp });
-                self.y += hp + (CARD_GAP * self.s).round();
-            }
-        }
-        let mut lay = Lay { rows: vec![], y: (HEADER_H * s).round(), s };
+        let lay = self.layout_rows(self.tab);
+        self.content_h = lay.y + 24.0 * self.scale;
+        self.rows = lay.rows;
+        self.clamp_scroll();
+    }
 
-        match self.tab {
+    fn searching(&self) -> bool {
+        self.search.as_ref().is_some_and(|q| !q.edit.text.trim().is_empty())
+    }
+
+    fn start_search(&mut self) {
+        match self.search.as_mut() {
+            Some(q) => q.focused = true,
+            None => {
+                self.search = Some(SearchState {
+                    edit: search::EditState::default(),
+                    return_tab: self.tab,
+                    focused: true,
+                    select_all: false,
+                    caret_on: true,
+                })
+            }
+        }
+    }
+
+    /// Clear the search and go back to the page the user was on.
+    fn end_search(&mut self) {
+        if let Some(q) = self.search.take() {
+            self.tab = q.return_tab;
+        }
+        self.scroll = 0.0;
+        self.hover = None;
+        self.build();
+    }
+
+    fn search_key(&mut self, k: EditKey) {
+        let Some(q) = self.search.as_mut() else { return };
+        let k = match (std::mem::take(&mut q.select_all), k) {
+            (true, EditKey::Char(c)) => EditKey::SelectAllThenChar(c),
+            (true, EditKey::Backspace | EditKey::Delete) => {
+                q.edit = search::EditState::default();
+                EditKey::Home
+            }
+            (_, k) => k,
+        };
+        q.edit.apply(k);
+        q.caret_on = true;
+        self.scroll = 0.0;
+        self.hover = None;
+        self.build();
+    }
+
+    #[cfg(test)]
+    fn search_type(&mut self, text: &str) {
+        for c in text.chars() {
+            self.search_key(EditKey::Char(c));
+        }
+    }
+
+    fn page_title(&self) -> String {
+        match &self.search {
+            Some(q) if self.searching() => format!("Kết quả cho “{}”", q.edit.text.trim()),
+            _ => self.tab.title().to_string(),
+        }
+    }
+
+    /// Search results: matching cards and table rows of every page, grouped by page name.
+    fn build_search_results(&mut self) {
+        let query = self.search.as_ref().map(|q| q.edit.text.trim().to_string()).unwrap_or_default();
+        let s = self.scale;
+        let mut out = Lay { rows: vec![], y: (HEADER_H * s).round(), s };
+        for tab in Tab::ALL {
+            let page_hit = search::matches(&query, tab.title()) || search::matches(&query, tab.subtitle());
+            let matched: Vec<Row> = self
+                .layout_rows(tab)
+                .rows
+                .into_iter()
+                .filter(|r| !matches!(r.kind, Kind::Section(_) | Kind::TableHeader(_) | Kind::Info(_)))
+                .filter(|r| page_hit || search::matches(&query, &format!("{} {}", r.label, r.sub)))
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+            out.section(tab.title());
+            let (mut pins_head, mut tray_head) = (false, false);
+            for r in matched {
+                match r.kind {
+                    Kind::Pin(_) => {
+                        if !std::mem::replace(&mut pins_head, true) {
+                            out.table_header(vec!["Tên", "Vị trí"]);
+                        }
+                        out.table_row(r.kind, &r.label, &r.sub);
+                    }
+                    Kind::Tray(_) => {
+                        if !std::mem::replace(&mut tray_head, true) {
+                            out.table_header(vec!["Tên", "Tiến trình", "Hiển thị"]);
+                        }
+                        out.table_row(r.kind, &r.label, &r.sub);
+                    }
+                    _ => out.card(r.kind, r.icon, &r.label, &r.sub, 0.0),
+                }
+            }
+        }
+        if out.rows.is_empty() {
+            let msg = format!("Không tìm thấy cài đặt nào cho “{query}”");
+            out.card(Kind::Info(msg), Some('\u{E721}'), "", "", 0.0);
+        }
+        self.content_h = out.y + 24.0 * s;
+        self.rows = out.rows;
+        self.clamp_scroll();
+    }
+
+    /// The rows of one page (empty for the Overview, which draws itself).
+    fn layout_rows(&self, tab: Tab) -> Lay {
+        let s = self.scale;
+        let active = host::is_active();
+        let mut lay = Lay { rows: vec![], y: (HEADER_H * s).round(), s };
+        if tab == Tab::Overview {
+            return lay;
+        }
+
+        match tab {
             Tab::Overview => {}
             Tab::Dock => {
                 lay.section("Kích thước & Giao diện");
@@ -1050,9 +1188,7 @@ impl Settings {
             }
         }
 
-        self.content_h = lay.y + 24.0 * s;
-        self.rows = lay.rows;
-        self.clamp_scroll();
+        lay
     }
 
     fn clamp_scroll(&mut self) {
@@ -1118,7 +1254,7 @@ impl Settings {
         let mut content_hots: Vec<Hot> = vec![];
 
         // 2) Right Content Area
-        if self.tab == Tab::Overview {
+        if self.tab == Tab::Overview && !self.searching() {
             let old_scroll = self.scroll;
             let total_h = self.render_home(&mut pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
             self.content_h = total_h;
@@ -1188,7 +1324,7 @@ impl Settings {
 
         let mut ty = ng.items_y;
         for tab in Tab::ALL {
-            draw_item(&mut pm, &mut sidebar_hots, ty, tab.glyph(), tab.title(), self.tab == tab, Act::SelectTab(tab));
+            draw_item(&mut pm, &mut sidebar_hots, ty, tab.glyph(), tab.title(), self.tab == tab && !self.searching(), Act::SelectTab(tab));
             ty += ng.item_h;
         }
 
@@ -1241,7 +1377,7 @@ impl Settings {
         // Title
         let tfs = (theme::FS_SUBTITLE * s).round();
         let mid = hh / 2.0;
-        gfx::draw_text(pm, &fonts.bold, tfs, cx, (mid + tfs * 0.35).round(), self.tab.title(), TEXT);
+        gfx::draw_text(pm, &fonts.bold, tfs, cx, (mid + tfs * 0.35).round(), &self.page_title(), TEXT);
         // Commands, right-aligned: icon 16 + label 14, 32px tall, transparent until hover
         let hovered = match self.hover {
             Some(HoverTarget::Header(i)) => Some(i),
@@ -1252,7 +1388,7 @@ impl Settings {
         let bh = (32.0 * s).round();
         let mut right = cx + cw;
         let mut hots = vec![];
-        let cmds = header_commands(self.tab, active);
+        let cmds = if self.searching() { vec![] } else { header_commands(self.tab, active) };
         for (k, (glyph, label, act)) in cmds.into_iter().enumerate().rev() {
             let bw = (12.0 * s + isz + 8.0 * s + gfx::text_width(&fonts.regular, fs, label) + 12.0 * s).round();
             let bx = right - bw;
@@ -1313,7 +1449,34 @@ impl Settings {
                 gfx::draw_glyph_centered(&mut pm, icons, (theme::ICON_SIZE * s).round(), '\u{E721}', sx + 20.0 * s, mid, theme::TEXT_SECONDARY);
             }
             let bfs = (theme::FS_BODY * s).round();
-            gfx::draw_text(&mut pm, &fonts.regular, bfs, sx + 40.0 * s, (mid + bfs * 0.35).round(), "Tìm cài đặt", theme::TEXT_SECONDARY);
+            let tx = sx + 40.0 * s;
+            let base = (mid + bfs * 0.35).round();
+            match &self.search {
+                Some(q) => {
+                    if q.focused {
+                        // WinUI TextBox focus: 2px accent underline
+                        gfx::fill_rect(&mut pm, sx + 1.0, sy + sh - 2.0 * s, sw - 2.0, 2.0 * s, self.accent);
+                    }
+                    if q.edit.text.is_empty() {
+                        gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, "Tìm cài đặt", theme::TEXT_SECONDARY);
+                    } else {
+                        let t = gfx::fit_text(&fonts.regular, bfs, &q.edit.text, sw - 52.0 * s);
+                        gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, &t, theme::TEXT_PRIMARY);
+                        if q.select_all {
+                            let tw = gfx::text_width(&fonts.regular, bfs, &t);
+                            gfx::fill_rect(&mut pm, tx, mid - 10.0 * s, tw, 20.0 * s, [self.accent[0], self.accent[1], self.accent[2], 90]);
+                        }
+                    }
+                    if q.focused && q.caret_on {
+                        let before: String = q.edit.text.chars().take(q.edit.caret).collect();
+                        let cx = tx + gfx::text_width(&fonts.regular, bfs, &before).min(sw - 52.0 * s);
+                        gfx::fill_rect(&mut pm, cx.round(), mid - 9.0 * s, 1.0 * s.max(1.0), 18.0 * s, theme::TEXT_PRIMARY);
+                    }
+                }
+                None => {
+                    gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, "Tìm cài đặt", theme::TEXT_SECONDARY);
+                }
+            }
         }
         if let Some(body) = self.body_pm.as_ref() {
             let paint = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
@@ -2545,6 +2708,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = util::lparam_xy(lp);
+            // Search box: focus it; a click anywhere else takes the focus away (results stay).
+            let on_search = with(|s| {
+                let (_, search) = s.title_layout();
+                let hit = search.is_some_and(|(sx, sy, sw, sh)| {
+                    (x as f32) >= sx && (x as f32) < sx + sw && (y as f32) >= sy && (y as f32) < sy + sh
+                });
+                if hit {
+                    s.start_search();
+                } else if let Some(q) = s.search.as_mut() {
+                    q.focused = false;
+                }
+                s.compose_window();
+                hit
+            })
+            .unwrap_or(false);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            if on_search {
+                SetTimer(Some(hwnd), T_CARET, 530, None);
+                return LRESULT(0);
+            }
+            let _ = KillTimer(Some(hwnd), T_CARET);
             let act = with(|s| s.hit(x as f32, y as f32).and_then(|t| s.act_for(t))).flatten();
             if let Some(a) = act {
                 run(a, hwnd, x as f32);
@@ -2565,6 +2749,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if done {
                 let _ = KillTimer(Some(hwnd), T_APPLY);
                 with(|s| s.apply());
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let c = char::from_u32(wp.0 as u32);
+            let typed = with(|s| {
+                let focused = s.search.as_ref().is_some_and(|q| q.focused);
+                match c {
+                    Some(c) if focused && c as u32 >= 0x20 && c as u32 != 0x7F => {
+                        s.search_key(EditKey::Char(c));
+                        s.render();
+                        true
+                    }
+                    _ => focused,
+                }
+            })
+            .unwrap_or(false);
+            if typed {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_TIMER if wp.0 == T_CARET => {
+            let keep = with(|s| match s.search.as_mut() {
+                Some(q) if q.focused => {
+                    q.caret_on = !q.caret_on;
+                    s.compose_window();
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+            if keep {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else {
+                let _ = KillTimer(Some(hwnd), T_CARET);
             }
             LRESULT(0)
         }
@@ -2618,7 +2838,75 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KEYDOWN => {
             let vk = wp.0 as u16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            // Ctrl+F: focus the search box
+            if ctrl && vk == b'F' as u16 {
+                with(|s| {
+                    s.start_search();
+                    s.compose_window();
+                });
+                SetTimer(Some(hwnd), T_CARET, 530, None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            let focused = with(|s| s.search.as_ref().is_some_and(|q| q.focused)).unwrap_or(false);
+            if focused {
+                let key = match vk {
+                    v if v == VK_BACK.0 && ctrl => Some(EditKey::CtrlBackspace),
+                    v if v == VK_BACK.0 => Some(EditKey::Backspace),
+                    v if v == VK_DELETE.0 => Some(EditKey::Delete),
+                    v if v == VK_HOME.0 => Some(EditKey::Home),
+                    v if v == VK_END.0 => Some(EditKey::End),
+                    v if v == VK_LEFT.0 => Some(EditKey::Left),
+                    v if v == VK_RIGHT.0 => Some(EditKey::Right),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    with(|s| {
+                        s.search_key(k);
+                        s.render();
+                    });
+                    return LRESULT(0);
+                }
+                if ctrl && vk == b'A' as u16 {
+                    with(|s| {
+                        if let Some(q) = s.search.as_mut() {
+                            q.select_all = !q.edit.text.is_empty();
+                        }
+                        s.compose_window();
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
+                if vk == VK_RETURN.0 {
+                    // Enter: open the page of the first result
+                    with(|s| {
+                        let first = s.rows.iter().find_map(|r| match &r.kind {
+                            Kind::Section(t) => Tab::ALL.into_iter().find(|tab| tab.title() == t.as_str()),
+                            _ => None,
+                        });
+                        if let Some(tab) = first {
+                            s.select_tab(tab);
+                        }
+                    });
+                    let _ = KillTimer(Some(hwnd), T_CARET);
+                    return LRESULT(0);
+                }
+            }
             if vk == VK_ESCAPE.0 {
+                // Esc clears an active search (back to the previous page); otherwise closes.
+                let had_search = with(|s| {
+                    let had = s.search.is_some();
+                    if had {
+                        s.end_search();
+                        s.render();
+                    }
+                    had
+                })
+                .unwrap_or(false);
+                if had_search {
+                    let _ = KillTimer(Some(hwnd), T_CARET);
+                    return LRESULT(0);
+                }
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
@@ -2770,6 +3058,7 @@ mod tests {
             window_active: true,
             search_hover: false,
             nav_compact: false,
+            search: None,
             brand_icon: px(),
             hicon_big: None,
             hicon_small: None,
@@ -2805,6 +3094,26 @@ mod tests {
         assert!(matches!(s.rows[0].kind, Kind::TableHeader(_)));
         assert_eq!(s.rows.iter().filter(|r| matches!(r.kind, Kind::Pin(_))).count(), 3);
         assert!(s.rows.iter().filter(|r| matches!(r.kind, Kind::Pin(_))).all(|r| r.h == 40.0));
+    }
+
+    #[test]
+    fn no_results_shows_empty_state_and_esc_restores_tab() {
+        let mut s = test_settings(Tab::MenuBar, 1.0);
+        s.start_search();
+        s.search_type("zzzz");
+        assert!(s.rows.iter().any(|r| matches!(&r.kind, Kind::Info(t) if t.contains("Không tìm thấy"))));
+        s.end_search();
+        assert_eq!(s.tab, Tab::MenuBar);
+        assert!(s.search.is_none());
+    }
+
+    #[test]
+    fn search_finds_settings_across_pages_without_diacritics() {
+        let mut s = test_settings(Tab::Overview, 1.0);
+        s.start_search();
+        s.search_type("phong to");
+        assert!(s.rows.iter().any(|r| r.label == "Phóng to khi rê chuột"));
+        assert!(s.rows.iter().any(|r| matches!(&r.kind, Kind::Section(t) if t == "Dock")));
     }
 
     #[test]
