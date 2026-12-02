@@ -35,6 +35,8 @@ use crate::theme;
 use crate::util::{self, DOCK_HWND, MENUBAR_HWND, WM_APP_REFRESH, WM_APP_RELOAD};
 
 const T_APPLY: usize = 1;
+/// Hover delay before a compact NavigationView item shows its name.
+const T_NAV_TIP: usize = 2;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_SETTINGS_AUTOSTART: u32 = WM_APP + 40;
 
@@ -211,6 +213,7 @@ struct Row {
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     SelectTab(Tab),
+    ToggleNav,
     MasterToggle,
     SetAutostart(Autostart),
     ToggleStartMenu,
@@ -278,6 +281,8 @@ struct Settings {
     title_icon: Pixmap,
     window_active: bool,
     search_hover: bool,
+    /// NavigationView collapsed to icons by the hamburger button.
+    nav_compact: bool,
     brand_icon: Pixmap,
     hicon_big: Option<HICON>,
     hicon_small: Option<HICON>,
@@ -311,9 +316,9 @@ fn finish_slider_drag(slider: &mut Option<Field>, pending_apply: &mut bool) -> b
 
 /// Geometry of the seamless 2-pane Windows 11 Settings layout in physical px:
 /// `(sidebar_w, content_x, content_w)`.
-fn pane_geometry(win_w: f32, scale: f32) -> (f32, f32, f32) {
-    let sidebar_w = (224.0 * scale).round();
-    let pad = (28.0 * scale).round();
+fn pane_geometry(win_w: f32, scale: f32, user_compact: bool) -> (f32, f32, f32) {
+    let sidebar_w = settings_frame::nav_geometry(win_w, scale, user_compact).pane_w;
+    let pad = (24.0 * scale).round();
     let content_x = sidebar_w + pad;
     let content_w = (win_w - sidebar_w - 2.0 * pad).max(200.0 * scale);
     (sidebar_w, content_x, content_w)
@@ -493,6 +498,7 @@ fn open_at(initial_tab: Option<Tab>) {
             title_icon: app_icon::render_pixmap(settings_frame::frame_metrics(scale).icon_size as u32),
             window_active: true,
             search_hover: false,
+            nav_compact: false,
             brand_icon: app_icon::render_pixmap((40.0 * scale).round() as u32),
             hicon_big,
             hicon_small,
@@ -1010,7 +1016,7 @@ impl Settings {
         let Some(mut pm) = self.body_pm.take() else { return };
         let s = self.scale;
         let fonts = gfx::fonts();
-        let (sb_w, cx, cw) = pane_geometry(w as f32, s);
+        let (sb_w, cx, cw) = pane_geometry(w as f32, s, self.nav_compact);
         let active = host::is_active();
         let elevated = elevation::is_elevated();
         let accent = self.accent;
@@ -1074,100 +1080,60 @@ impl Settings {
             gfx::fill_rrect(&mut pm, w as f32 - 6.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, [255, 255, 255, 84]);
         }
 
-        // 3) Left NavigationView directly on transparent Windows 11 Mica Alt
+        // 3) NavigationView (Task Manager): hamburger, items with accent pill, footer items.
         let mut sidebar_hots: Vec<Hot> = vec![];
         let hovered_sidebar = match self.hover {
             Some(HoverTarget::Sidebar(i)) => Some(i),
             _ => None,
         };
-        let fs = (13.5 * s).round();
-        let fs_sub = (11.5 * s).round();
+        let ng = settings_frame::nav_geometry(w as f32, s, self.nav_compact);
+        let fs = (theme::FS_BODY * s).round();
+        let isz = (theme::ICON_SIZE * s).round();
+        let item_x = ng.item_margin;
+        let item_w = ng.pane_w - 2.0 * ng.item_margin;
+        let radius = theme::RADIUS_CONTROL * s;
+        let icons = fonts.icons.as_ref();
 
-        // App identity block (mirrors Windows 11 Settings profile header)
-        let pad_x = 16.0 * s;
-        let isz = (36.0 * s).round();
-        gfx::fill_circle(&mut pm, pad_x + isz / 2.0, 18.0 * s + isz / 2.0, isz / 2.0 + 2.0 * s, [255, 255, 255, 12]);
-        gfx::draw_image(&mut pm, &self.brand_icon, pad_x, 18.0 * s, isz, 1.0);
-        let brand_x = pad_x + isz + 12.0 * s;
-        let brand_max = (sb_w - brand_x - 12.0 * s).max(40.0 * s);
-        gfx::draw_text(&mut pm, &fonts.bold, (14.0 * s).round(), brand_x, 34.0 * s, "WinDock", TEXT);
-        let status_line = match (active, elevated) {
-            (true, true) => "Đang hoạt động · Admin",
-            (true, false) => "Đang hoạt động",
-            (false, true) => "Đang tạm tắt · Admin",
-            (false, false) => "Đang tạm tắt",
-        };
-        let status_fit = gfx::fit_text(&fonts.regular, fs_sub, status_line, brand_max);
-        gfx::draw_text(&mut pm, &fonts.regular, fs_sub, brand_x, 50.0 * s, &status_fit, TEXT_MUTED);
+        let (hx, hy, hw, hh) = ng.hamburger;
+        if hovered_sidebar == Some(sidebar_hots.len()) {
+            gfx::fill_rrect(&mut pm, hx, hy, hw, hh, radius, theme::FILL_SUBTLE_HOVER);
+        }
+        if let Some(icons) = icons {
+            gfx::draw_glyph_centered(&mut pm, icons, isz, '\u{E700}', hx + hw / 2.0, hy + hh / 2.0, theme::TEXT_PRIMARY);
+        }
+        sidebar_hots.push(Hot { rect: (hx, hy, hw, hh), act: Act::ToggleNav });
 
-        // NavigationView items (Task Manager style: sleek monochrome icons + left accent pill)
-        let mut ty = 74.0 * s;
-        let tab_h = 38.0 * s;
-        let tab_x = 10.0 * s;
-        let tab_w = sb_w - 20.0 * s;
-        for tab in Tab::ALL {
-            let hi_idx = sidebar_hots.len();
-            let selected = self.tab == tab;
-            let hovered = hovered_sidebar == Some(hi_idx);
+        let draw_item = |pm: &mut Pixmap, hots: &mut Vec<Hot>, y: f32, glyph: char, label: &str, selected: bool, act: Act| {
+            let hovered = hovered_sidebar == Some(hots.len());
+            if selected || hovered {
+                gfx::fill_rrect(pm, item_x, y, item_w, ng.item_h, radius, theme::FILL_SUBTLE_HOVER);
+            }
             if selected {
-                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 4.0 * s, [255, 255, 255, 15]);
-                gfx::fill_rrect(&mut pm, tab_x, ty + (tab_h - 16.0 * s) / 2.0, 3.0 * s, 16.0 * s, 1.5 * s, accent);
-            } else if hovered {
-                gfx::fill_rrect(&mut pm, tab_x, ty, tab_w, tab_h, 4.0 * s, [255, 255, 255, 10]);
+                let ph = (16.0 * s).round();
+                gfx::fill_rrect(pm, item_x, y + ((ng.item_h - ph) / 2.0).round(), (3.0 * s).round(), ph, 1.5 * s, accent);
             }
-            if let Some(icons) = &fonts.icons {
-                let ic_col = if selected { TEXT } else { TEXT_SEC };
-                gfx::draw_glyph_centered(
-                    &mut pm,
-                    icons,
-                    (15.0 * s).round(),
-                    tab.glyph(),
-                    tab_x + 20.0 * s,
-                    ty + tab_h / 2.0,
-                    ic_col,
-                );
+            if let Some(icons) = icons {
+                gfx::draw_glyph_centered(pm, icons, isz, glyph, ng.icon_cx, y + ng.item_h / 2.0, theme::TEXT_PRIMARY);
             }
-            let font = if selected { &fonts.bold } else { &fonts.regular };
-            let tcol = if selected { TEXT } else { [255, 255, 255, 232] };
-            gfx::draw_text(&mut pm, font, fs, tab_x + 40.0 * s, ty + tab_h / 2.0 + fs * 0.35, tab.title(), tcol);
+            if !ng.compact {
+                let t = gfx::fit_text(&fonts.regular, fs, label, ng.pane_w - ng.label_x - 12.0 * s);
+                gfx::draw_text(pm, &fonts.regular, fs, ng.label_x, (y + ng.item_h / 2.0 + fs * 0.35).round(), &t, theme::TEXT_PRIMARY);
+            }
+            hots.push(Hot { rect: (item_x, y, item_w, ng.item_h), act });
+        };
 
-            let badge_count = match tab {
-                Tab::Pins if !self.pins.is_empty() => Some(self.pins.len()),
-                Tab::Displays if !self.monitors.is_empty() => Some(self.monitors.len()),
-                _ => None,
-            };
-            if let Some(cnt) = badge_count {
-                let ctxt = cnt.to_string();
-                let tw = gfx::text_width(&fonts.regular, fs_sub, &ctxt);
-                gfx::draw_text(&mut pm, &fonts.regular, fs_sub, tab_x + tab_w - tw - 10.0 * s, ty + tab_h / 2.0 + fs_sub * 0.35, &ctxt, TEXT_MUTED);
-            }
-
-            sidebar_hots.push(Hot { rect: (tab_x, ty, tab_w, tab_h), act: Act::SelectTab(tab) });
-            ty += tab_h + 4.0 * s;
+        let mut ty = ng.items_y;
+        for tab in Tab::ALL {
+            draw_item(&mut pm, &mut sidebar_hots, ty, tab.glyph(), tab.title(), self.tab == tab, Act::SelectTab(tab));
+            ty += ng.item_h;
         }
 
-        // Bottom neutral utility links (no red danger highlight)
-        let foot_h = 34.0 * s;
-        let quit_y = h as f32 - 14.0 * s - foot_h;
-        let cfg_y = quit_y - foot_h - 4.0 * s;
-        gfx::fill_rect(&mut pm, tab_x + 4.0 * s, cfg_y - 10.0 * s, tab_w - 8.0 * s, 1.0, DIVIDER);
-
-        for (y_pos, glyph, txt, act) in [
-            (cfg_y, '\u{E8A5}', "Mở file cấu hình", Act::OpenConfig),
-            (quit_y, '\u{E7E8}', "Thoát WinDock", Act::QuitApp),
-        ] {
-            let hi_idx = sidebar_hots.len();
-            let hovered = hovered_sidebar == Some(hi_idx);
-            if hovered {
-                gfx::fill_rrect(&mut pm, tab_x, y_pos, tab_w, foot_h, 5.0 * s, [255, 255, 255, 12]);
-            }
-            let col = if hovered { TEXT } else { TEXT_SEC };
-            if let Some(icons) = &fonts.icons {
-                gfx::draw_glyph_centered(&mut pm, icons, (13.5 * s).round(), glyph, tab_x + 20.0 * s, y_pos + foot_h / 2.0, TEXT_MUTED);
-            }
-            gfx::draw_text(&mut pm, &fonts.regular, (12.5 * s).round(), tab_x + 40.0 * s, y_pos + foot_h / 2.0 + 12.5 * s * 0.35, txt, col);
-            sidebar_hots.push(Hot { rect: (tab_x, y_pos, tab_w, foot_h), act });
-        }
+        // Footer: pinned to the bottom after a divider, same item style.
+        let quit_y = h as f32 - (8.0 * s).round() - ng.item_h;
+        let cfg_y = quit_y - ng.item_h;
+        gfx::fill_rect(&mut pm, item_x, (cfg_y - 6.0 * s).round(), item_w, 1.0, theme::DIVIDER);
+        draw_item(&mut pm, &mut sidebar_hots, cfg_y, '\u{E8A5}', "Mở file cấu hình", false, Act::OpenConfig);
+        draw_item(&mut pm, &mut sidebar_hots, quit_y, '\u{E7E8}', "Thoát WinDock", false, Act::QuitApp);
 
         self.sidebar_hots = sidebar_hots;
         self.content_hots = content_hots;
@@ -1829,7 +1795,7 @@ impl Settings {
         if y < 0.0 {
             return None;
         }
-        let (sb_w, _, _) = pane_geometry(self.w as f32, self.scale);
+        let (sb_w, _, _) = pane_geometry(self.w as f32, self.scale, self.nav_compact);
         if x < sb_w {
             return self
                 .sidebar_hots
@@ -2029,6 +1995,15 @@ fn run(act: Act, hwnd: HWND, x: f32) {
     match act {
         Act::SelectTab(tab) => {
             with(|s| s.select_tab(tab));
+        }
+        Act::ToggleNav => {
+            with(|s| {
+                s.nav_compact = !s.nav_compact;
+                s.hover = None;
+                s.build();
+                s.render();
+            });
+            crate::tooltip::hide();
         }
         Act::MasterToggle => {
             host::set_active(!host::is_active());
@@ -2380,6 +2355,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let h = s.hit(x as f32, y as f32);
                 if h != s.hover {
                     s.hover = h;
+                    crate::tooltip::hide();
+                    let _ = KillTimer(Some(hwnd), T_NAV_TIP);
+                    if matches!(h, Some(HoverTarget::Sidebar(_))) && settings_frame::nav_geometry(s.w as f32, s.scale, s.nav_compact).compact {
+                        SetTimer(Some(hwnd), T_NAV_TIP, 500, None);
+                    }
                     let cursor = if h.is_some() { IDC_HAND } else { IDC_ARROW };
                     SetCursor(LoadCursorW(None, cursor).ok());
                     s.render();
@@ -2388,6 +2368,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            crate::tooltip::hide();
+            let _ = KillTimer(Some(hwnd), T_NAV_TIP);
             with(|s| {
                 s.tracking = false;
                 if std::mem::take(&mut s.search_hover) {
@@ -2429,6 +2411,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if done {
                 let _ = KillTimer(Some(hwnd), T_APPLY);
                 with(|s| s.apply());
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_NAV_TIP => {
+            let _ = KillTimer(Some(hwnd), T_NAV_TIP);
+            let tip = with(|s| match s.hover {
+                Some(HoverTarget::Sidebar(i)) => {
+                    let label = match i {
+                        0 => if s.nav_compact { "Mở rộng menu" } else { "Thu gọn menu" },
+                        i if i <= Tab::ALL.len() => Tab::ALL[i - 1].title(),
+                        i if i == Tab::ALL.len() + 1 => "Mở file cấu hình",
+                        _ => "Thoát WinDock",
+                    };
+                    let r = s.sidebar_hots.get(i)?.rect;
+                    let top = settings_frame::frame_metrics(s.scale).title_h;
+                    let tw = gfx::text_width(&gfx::fonts().regular, (12.5 * s.scale).round(), label);
+                    let mut p = POINT { x: (r.0 + r.2 + 8.0 * s.scale + tw / 2.0 + 10.0 * s.scale) as i32, y: (top + r.1 + r.3 / 2.0 - 13.0 * s.scale) as i32 };
+                    let _ = ClientToScreen(hwnd, &mut p);
+                    Some((label, p, s.scale))
+                }
+                _ => None,
+            })
+            .flatten();
+            if let Some((label, p, scale)) = tip {
+                crate::tooltip::show(label, p.x, p.y, scale);
             }
             LRESULT(0)
         }
@@ -2593,8 +2600,8 @@ mod tests {
 
     #[test]
     fn content_width_stays_safe_at_minimum_window_size() {
-        let (sb_w, cx, cw) = pane_geometry(720.0, 1.0);
-        assert!(sb_w >= 200.0 && sb_w <= 230.0);
+        let (sb_w, cx, cw) = pane_geometry(640.0, 1.0, false);
+        assert_eq!(sb_w, 48.0); // auto-compact NavigationView at the minimum width
         assert!(cx >= sb_w);
         assert!(cw >= 440.0);
     }

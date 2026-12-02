@@ -81,6 +81,41 @@ pub fn title_hit(
     TitleHit::Caption
 }
 
+/// NavigationView pane geometry, in body coordinates (the body starts under the title bar).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavGeom {
+    pub pane_w: f32,
+    pub compact: bool,
+    pub item_h: f32,
+    /// Horizontal margin of an item's highlight inside the pane.
+    pub item_margin: f32,
+    /// X center of the 16px item icon.
+    pub icon_cx: f32,
+    pub label_x: f32,
+    /// Hamburger button `(x, y, w, h)`.
+    pub hamburger: (f32, f32, f32, f32),
+    /// Y of the first navigation item.
+    pub items_y: f32,
+}
+
+/// Expanded 280px, compact 48px (icons only). Compact when the user collapsed it or the
+/// window is narrower than 860 logical px.
+pub fn nav_geometry(win_w: f32, scale: f32, user_compact: bool) -> NavGeom {
+    let s = scale;
+    let compact = user_compact || win_w < (860.0 * s).round();
+    let hamburger = ((4.0 * s).round(), (4.0 * s).round(), (40.0 * s).round(), (36.0 * s).round());
+    NavGeom {
+        pane_w: if compact { (48.0 * s).round() } else { (280.0 * s).round() },
+        compact,
+        item_h: (40.0 * s).round(),
+        item_margin: (4.0 * s).round(),
+        icon_cx: (24.0 * s).round(),
+        label_x: (48.0 * s).round(),
+        hamburger,
+        items_y: hamburger.1 + hamburger.3 + (4.0 * s).round(),
+    }
+}
+
 /// Windows places a maximized window's edges past the monitor by the frame thickness; with
 /// a custom frame the client area must be inset by that much so nothing is cut off.
 pub fn maximized_inset(frame_thickness: i32, maximized: bool) -> i32 {
@@ -122,6 +157,15 @@ mod tests {
         assert_eq!(title_hit(990.0, 10.0, 1000.0, &m, s, 6.0), TitleHit::CaptionButtons);
         assert_eq!(title_hit(300.0, 2.0, 1000.0, &m, s, 6.0), TitleHit::ResizeTop);
         assert_eq!(title_hit(300.0, 60.0, 1000.0, &m, s, 6.0), TitleHit::Client);
+    }
+
+    #[test]
+    fn nav_auto_compacts_below_860_and_on_user_request() {
+        assert!(!nav_geometry(1000.0, 1.0, false).compact);
+        assert!(nav_geometry(859.0, 1.0, false).compact);
+        assert!(nav_geometry(1000.0, 1.0, true).compact);
+        assert_eq!(nav_geometry(1000.0, 1.0, false).pane_w, 280.0);
+        assert_eq!(nav_geometry(800.0, 2.0, false).pane_w, 96.0);
     }
 
     #[test]
