@@ -15,12 +15,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Variant::{InitVariantFromBuffer, VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -59,6 +62,24 @@ const SHELL_TAB_CLASS_W: &[u16] = &[
     b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'T' as u16, b'a' as u16,
     b'b' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
     b'C' as u16, b'l' as u16, b'a' as u16, b's' as u16, b's' as u16,
+];
+const XAML_ISLAND_WINUI3_W: &[u16] = &[
+    b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16, b's' as u16, b'o' as u16,
+    b'f' as u16, b't' as u16, b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16,
+    b'o' as u16, b'n' as u16, b't' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'.' as u16,
+    b'D' as u16, b'e' as u16, b's' as u16, b'k' as u16, b't' as u16, b'o' as u16, b'p' as u16,
+    b'C' as u16, b'h' as u16, b'i' as u16, b'l' as u16, b'd' as u16, b'S' as u16, b'i' as u16,
+    b't' as u16, b'e' as u16, b'B' as u16, b'r' as u16, b'i' as u16, b'd' as u16, b'g' as u16,
+    b'e' as u16,
+];
+const XAML_ISLAND_UWP_W: &[u16] = &[
+    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16,
+    b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'm' as u16,
+    b'p' as u16, b'o' as u16, b's' as u16, b'i' as u16, b't' as u16, b'i' as u16, b'o' as u16,
+    b'n' as u16, b'.' as u16, b'D' as u16, b'e' as u16, b's' as u16, b'k' as u16, b't' as u16,
+    b'o' as u16, b'p' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16,
+    b'w' as u16, b'C' as u16, b'o' as u16, b'n' as u16, b't' as u16, b'e' as u16, b'n' as u16,
+    b't' as u16, b'B' as u16, b'r' as u16, b'i' as u16, b'd' as u16, b'g' as u16, b'e' as u16,
 ];
 
 /// Zero-allocation stack UTF-16 class name check for high-frequency WinEvent/Enum callbacks.
@@ -264,6 +285,14 @@ fn window_moved_significantly(start: RECT, now: RECT) -> bool {
     (now.left - start.left).abs() > 20 || (now.top - start.top).abs() > 20
 }
 
+/// Detect genuine tab tear-out dragging: requires BOTH the window and the mouse cursor to move
+/// significantly (eliminating false positives when Windows 11 repositions/cascades a newly
+/// spawned window while `VK_LBUTTON` is briefly still held after a fast Desktop double-click).
+fn is_genuine_tear_drag_motion(win_start: RECT, win_now: RECT, cur_start: POINT, cur_now: POINT) -> bool {
+    let cursor_moved = (cur_now.x - cur_start.x).abs() > 20 || (cur_now.y - cur_start.y).abs() > 20;
+    cursor_moved && window_moved_significantly(win_start, win_now)
+}
+
 /// Choose the primary `CabinetWClass` window to absorb tabs into.
 /// `candidates` is ordered topmost-first in Z-order as `(hwnd, is_minimized, tab_count)`.
 /// Prefers the window with the most tabs, then non-minimized, then topmost in Z-order.
@@ -315,6 +344,12 @@ pub fn stop() {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+        // Give the worker a brief moment to restore any neutralized IShellWindows tab entries
+        // before process shutdown.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while WORKER_STATE.load(Ordering::SeqCst) != WORKER_STOPPED && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 }
 
@@ -330,7 +365,7 @@ pub fn merge_once_async() {
     }
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        merge_all_existing();
+        let _ = merge_all_existing(None);
         CoUninitialize();
     });
 }
@@ -361,14 +396,17 @@ fn worker_main() {
             return;
         }
 
-        // Seed initial shell PID and snapshot of existing File Explorer windows and their tabs.
+        // Seed initial shell PID, tab snapshot, and IShellWindows inactive-tab neutralizer.
         refresh_shell_pid();
+        let initial_snap = snapshot_cabinet_tabs();
         if let Ok(mut tr) = tracker().lock() {
-            tr.reset(&snapshot_cabinet_tabs());
+            tr.reset(&initial_snap);
             let fg = GetForegroundWindow();
             tr.last_fg_cabinet = (!fg.is_invalid() && is_class_w(fg, CABINET_CLASS_W)).then_some(fg.0 as isize);
             FG_IS_CABINET.store(tr.last_fg_cabinet.is_some(), Ordering::Release);
         }
+        let mut neutralizer = ShellWindowsNeutralizer::default();
+        neutralizer.sync(&initial_snap, true);
 
         let hook_show = SetWinEventHook(
             EVENT_OBJECT_SHOW,
@@ -409,10 +447,16 @@ fn worker_main() {
             match msg.message {
                 WM_MERGE_WINDOW => {
                     let h = HWND(msg.wParam.0 as *mut _);
-                    merge_window(h, false);
+                    let sw = neutralizer.shell_windows();
+                    if let Some(post_snap) = merge_window(h, false, sw.as_ref()) {
+                        neutralizer.sync(&post_snap, false);
+                    }
                 }
                 WM_MERGE_ALL => {
-                    merge_all_existing();
+                    let sw = neutralizer.shell_windows();
+                    if let Some(post_snap) = merge_all_existing(sw.as_ref()) {
+                        neutralizer.sync(&post_snap, false);
+                    }
                 }
                 WM_SYNC_TABS => {
                     SYNC_PENDING.store(false, Ordering::Release);
@@ -420,6 +464,7 @@ fn worker_main() {
                     if let Ok(mut tr) = tracker().lock() {
                         tr.sync(&snap, Instant::now());
                     }
+                    neutralizer.sync(&snap, false);
                 }
                 WM_FG_CHANGED => {
                     let h = HWND(msg.wParam.0 as *mut _);
@@ -435,6 +480,9 @@ fn worker_main() {
                             if let Ok(mut tr) = tracker().lock() {
                                 tr.on_foreground(None, &snap, Instant::now());
                             }
+                            // Ensure any newly-inactive tabs are neutralized right as focus leaves Explorer
+                            // (zero COM calls if all inactive tabs are already neutralized).
+                            neutralizer.sync(&snap, false);
                         }
                         continue;
                     }
@@ -451,7 +499,12 @@ fn worker_main() {
                         false
                     };
                     if should_merge_new {
-                        merge_window(h, false);
+                        let sw = neutralizer.shell_windows();
+                        if let Some(post_snap) = merge_window(h, false, sw.as_ref()) {
+                            neutralizer.sync(&post_snap, false);
+                        }
+                    } else {
+                        neutralizer.sync(&snap, false);
                     }
                 }
                 _ => {
@@ -460,6 +513,8 @@ fn worker_main() {
                 }
             }
         }
+
+        neutralizer.restore_all();
 
         if !hook_show.is_invalid() {
             let _ = UnhookWinEvent(hook_show);
@@ -580,41 +635,42 @@ fn enum_cabinets_with_tabs() -> Vec<(isize, bool, Vec<isize>)> {
     out
 }
 
-/// Top-level `CabinetWClass` windows in Z-order: `(hwnd, is_minimized, tab_count)`.
-fn enum_cabinets() -> Vec<(isize, bool, usize)> {
-    enum_cabinets_with_tabs()
-        .into_iter()
-        .map(|(h, iconic, tabs)| (h, iconic, tabs.len()))
-        .collect()
-}
-
 /// Distinguish an active tab tear-out drag from a normal double-click on a Desktop folder
 /// or shortcut (where `VK_LBUTTON` is still briefly held down when `CabinetWClass` appears).
-fn wait_is_tab_tear_drag(secondary: HWND) -> bool {
-    if !is_key_down(VK_LBUTTON) {
+///
+/// Only runs when File Explorer itself was the foreground window right before `secondary`
+/// appeared (`fg_was_cabinet`), and requires BOTH the window and the mouse cursor to move
+/// significantly so Windows cascade/DPI repositioning during creation never false-positives.
+fn wait_is_tab_tear_drag(secondary: HWND, fg_was_cabinet: bool) -> bool {
+    if !fg_was_cabinet || !is_key_down(VK_LBUTTON) {
         return false;
     }
-    let mut start = RECT::default();
-    let has_rect = unsafe { GetWindowRect(secondary, &mut start).is_ok() };
+    let mut win_start = RECT::default();
+    let has_rect = unsafe { GetWindowRect(secondary, &mut win_start).is_ok() };
+    let mut cur_start = POINT::default();
+    let has_cursor = unsafe { GetCursorPos(&mut cur_start).is_ok() };
     let deadline = Instant::now() + Duration::from_millis(380);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
-        if has_rect {
-            let mut cur = RECT::default();
-            if unsafe { GetWindowRect(secondary, &mut cur).is_ok() } && window_moved_significantly(start, cur) {
+        if has_rect && has_cursor {
+            let mut win_now = RECT::default();
+            let mut cur_now = POINT::default();
+            if unsafe { GetWindowRect(secondary, &mut win_now).is_ok() && GetCursorPos(&mut cur_now).is_ok() }
+                && is_genuine_tear_drag_motion(win_start, win_now, cur_start, cur_now)
+            {
                 return true;
             }
         }
         if !is_key_down(VK_LBUTTON) {
-            // Left button released without dragging the window: normal double-click!
+            // Left button released without dragging the window: normal click/double-click.
             return false;
         }
     }
-    // Left button stayed held for >380ms: treat as intentional tab tear-out drag.
+    // Left button stayed held for >380ms while leaving Explorer: treat as intentional tear-out drag.
     true
 }
 
-/// All `ShellTabWindowClass` child HWNDs belonging to a `CabinetWClass` window.
+/// All `ShellTabWindowClass` child HWNDs belonging to a `CabinetWClass` window (Z-order: active tab first).
 fn shell_tab_children(cabinet: HWND) -> Vec<HWND> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
         let out = &mut *(lp.0 as *mut Vec<HWND>);
@@ -630,16 +686,447 @@ fn shell_tab_children(cabinet: HWND) -> Vec<HWND> {
     out
 }
 
+/// First `ShellTabWindowClass` child in Z-order (stops enumeration immediately with zero allocations).
+fn first_shell_tab_child(cabinet: HWND) -> Option<HWND> {
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        if is_class_w(h, SHELL_TAB_CLASS_W) {
+            *(lp.0 as *mut isize) = h.0 as isize;
+            return windows::core::BOOL(0);
+        }
+        windows::core::BOOL(1)
+    }
+    let mut found: isize = 0;
+    unsafe {
+        let _ = EnumChildWindows(Some(cabinet), Some(cb), LPARAM(&mut found as *mut _ as isize));
+    }
+    (found != 0).then(|| HWND(found as *mut _))
+}
+
+/// Active `ShellTabWindowClass` child of a `CabinetWClass` window.
+/// On Windows 11 all tabs retain `WS_VISIBLE`, and Explorer keeps the active tab first in child Z-order.
 fn active_tab_child(cabinet: HWND) -> Option<HWND> {
-    let tabs = shell_tab_children(cabinet);
-    tabs.iter()
-        .copied()
-        .find(|&h| unsafe { IsWindowVisible(h).as_bool() })
-        .or_else(|| tabs.first().copied())
+    first_shell_tab_child(cabinet)
 }
 
 fn open_shell_windows() -> Option<IShellWindows> {
     unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok() }
+}
+
+// ---------------------------------------------------------------- IShellWindows inactive-tab neutralizer
+//
+// Windows 11 File Explorer registers every tab (`ShellTabWindowClass`) in `IShellWindows` with
+// `SWC_BROWSER` and its folder PIDL. When any source (Desktop double-click, shortcut, Chrome
+// "Show in folder", VS Code, Zalo, Run, etc.) re-opens a folder already open in an *inactive*
+// tab, `shell32` calls `IShellWindows::FindWindowSW`, hits that inactive tab, restores the
+// `CabinetWClass` frame, and fails to switch WinUI 3's `TabView` — never spawning a second
+// window for WinDock to intercept.
+//
+// Replacing only *inactive* tabs' `IShellWindows` lookup PIDL with a synthetic non-colliding
+// sentinel via `IShellWindows::OnNavigate` keeps `IShellWindows::Item`, `IShellBrowser`, and
+// Explorer's UI completely intact while preventing `FindWindowSW` from swallowing re-opens.
+// Active tabs (and all tabs on `stop()`) keep/restore their exact real PIDL.
+
+const SENTINEL_PATH_W: &[u16] = &[
+    b'C' as u16, b':' as u16, b'\\' as u16, b'_' as u16, b'_' as u16, b'w' as u16, b'i' as u16,
+    b'n' as u16, b'd' as u16, b'o' as u16, b'c' as u16, b'k' as u16, b'_' as u16, b'i' as u16,
+    b'n' as u16, b'a' as u16, b'c' as u16, b't' as u16, b'i' as u16, b'v' as u16, b'e' as u16,
+    b'_' as u16, b't' as u16, b'a' as u16, b'b' as u16, b'_' as u16, b's' as u16, b'e' as u16,
+    b'n' as u16, b't' as u16, b'i' as u16, b'n' as u16, b'e' as u16, b'l' as u16, b'_' as u16,
+    b'_' as u16, 0,
+];
+
+/// Order candidate `IShellWindows` cookies to probe:
+/// 1. Newly allocated range `[last_max, new_max)` descending (catches newly opened tabs in 1-2 probes)
+/// 2. Boot-time range `[1, min(64, new_max))` ascending (identifies Desktop + early tabs quickly)
+/// 3. Remaining historical range `[64, min(last_max, new_max))` descending
+fn build_cookie_probe_order(last_max: i32, new_max: i32, skip: &HashSet<i32>, limit: usize) -> Vec<i32> {
+    if new_max <= 1 || limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |c: i32| -> bool {
+        if c >= 1 && c < new_max && out.len() < limit && !skip.contains(&c) && seen.insert(c) {
+            out.push(c);
+        }
+        out.len() >= limit
+    };
+    let fresh_lo = last_max.max(1);
+    for c in (fresh_lo..new_max).rev() {
+        if push(c) {
+            return out;
+        }
+    }
+    let early_hi = new_max.min(64);
+    for c in 1..early_hi {
+        if push(c) {
+            return out;
+        }
+    }
+    let mid_hi = last_max.min(new_max);
+    for c in (64..mid_hi).rev() {
+        if push(c) {
+            return out;
+        }
+    }
+    out
+}
+
+fn pidl_to_variant(pidl: *const ITEMIDLIST) -> Option<VARIANT> {
+    if pidl.is_null() {
+        return None;
+    }
+    unsafe {
+        let sz = ILGetSize(Some(pidl));
+        if sz == 0 {
+            return None;
+        }
+        InitVariantFromBuffer(pidl as *const _, sz).ok()
+    }
+}
+
+fn sentinel_pidl_variant() -> Option<VARIANT> {
+    unsafe {
+        let pidl = SHSimpleIDListFromPath(PCWSTR(SENTINEL_PATH_W.as_ptr()));
+        if pidl.is_null() {
+            return None;
+        }
+        let owned = OwnedPidl(pidl);
+        pidl_to_variant(owned.0 as *const _)
+    }
+}
+
+fn desktop_pidl_variant() -> Option<VARIANT> {
+    unsafe {
+        let pidl = SHGetKnownFolderIDList(&FOLDERID_Desktop, KF_FLAG_DEFAULT.0 as u32, None).ok()?;
+        if pidl.is_null() {
+            return None;
+        }
+        let owned = OwnedPidl(pidl);
+        pidl_to_variant(owned.0 as *const _)
+    }
+}
+
+fn find_sw_browser_hwnd(sw: &IShellWindows, loc: &VARIANT) -> isize {
+    let empty = VARIANT::default();
+    let mut hwnd = 0i32;
+    unsafe {
+        // Passing options = 0 avoids cross-process IDispatch proxy marshaling when only HWND is needed.
+        let _ = sw.FindWindowSW(loc, &empty, SWC_BROWSER, &mut hwnd, ShellWindowFindWindowOptions(0));
+    }
+    hwnd as isize
+}
+
+fn find_sw_desktop_hwnd(sw: &IShellWindows) -> isize {
+    let empty = VARIANT::default();
+    let mut hwnd = 0i32;
+    unsafe {
+        let _ = sw.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, ShellWindowFindWindowOptions(0));
+    }
+    hwnd as isize
+}
+
+fn probe_max_cookie(sw: &IShellWindows, sentinel: &VARIANT) -> Option<i32> {
+    let empty = VARIANT::default();
+    unsafe {
+        let tid = GetCurrentThreadId() as i32;
+        let cookie = sw.RegisterPending(tid, sentinel, &empty, SWC_3RDPARTY).ok()?;
+        let _ = sw.Revoke(cookie);
+        Some(cookie)
+    }
+}
+
+struct SwTabSnap {
+    tab_hwnd: isize,
+    pidl_var: VARIANT,
+}
+
+#[derive(Default)]
+struct ShellWindowsNeutralizer {
+    shell_pid: u32,
+    sw: Option<IShellWindows>,
+    sentinel: Option<VARIANT>,
+    desktop_var: Option<VARIANT>,
+    tab_to_cookie: HashMap<isize, i32>,
+    cookie_to_tab: HashMap<i32, isize>,
+    neutralized: HashSet<isize>,
+    desktop_cookie: Option<i32>,
+    last_max_cookie: i32,
+}
+
+impl ShellWindowsNeutralizer {
+    fn reset_cookies(&mut self) {
+        self.sw = None;
+        self.tab_to_cookie.clear();
+        self.cookie_to_tab.clear();
+        self.neutralized.clear();
+        self.desktop_cookie = None;
+        self.last_max_cookie = 0;
+    }
+
+    /// Return a cached `IShellWindows` proxy for this STA worker thread (re-opening lazily if
+    /// `explorer.exe` restarted or the proxy became disconnected).
+    fn shell_windows(&mut self) -> Option<IShellWindows> {
+        if let Some(existing) = &self.sw {
+            if unsafe { existing.Count().is_ok() } {
+                return Some(existing.clone());
+            }
+            self.sw = None;
+        }
+        let fresh = open_shell_windows()?;
+        self.sw = Some(fresh.clone());
+        Some(fresh)
+    }
+
+    fn ensure_sentinel(&mut self) -> Option<&VARIANT> {
+        if self.sentinel.is_none() {
+            self.sentinel = sentinel_pidl_variant();
+        }
+        self.sentinel.as_ref()
+    }
+
+    fn ensure_desktop_var(&mut self) -> Option<&VARIANT> {
+        if self.desktop_var.is_none() {
+            self.desktop_var = desktop_pidl_variant();
+        }
+        self.desktop_var.as_ref()
+    }
+
+    fn sync(&mut self, snap: &HashMap<isize, Vec<isize>>, force: bool) {
+        let cur_shell_pid = refresh_shell_pid();
+        if cur_shell_pid != 0 && self.shell_pid != 0 && cur_shell_pid != self.shell_pid {
+            self.reset_cookies();
+        }
+        if cur_shell_pid != 0 {
+            self.shell_pid = cur_shell_pid;
+        }
+
+        let mut active_tabs = HashSet::with_capacity(snap.len());
+        let mut inactive_tabs = HashSet::new();
+        for tabs in snap.values() {
+            if let Some(&first) = tabs.first() {
+                active_tabs.insert(first);
+            }
+            if tabs.len() > 1 {
+                for &t in &tabs[1..] {
+                    inactive_tabs.insert(t);
+                }
+            }
+        }
+
+        // Prune closed tabs so stale HWNDs/cookies are never touched.
+        self.tab_to_cookie.retain(|&tab, &mut cookie| {
+            let alive = active_tabs.contains(&tab) || inactive_tabs.contains(&tab);
+            if !alive {
+                self.cookie_to_tab.remove(&cookie);
+                self.neutralized.remove(&tab);
+            }
+            alive
+        });
+        self.neutralized.retain(|t| active_tabs.contains(t) || inactive_tabs.contains(t));
+
+        // Delta-only fast path: an inactive tab cannot be navigated by the user while inactive,
+        // so if no active tab needs restoration and every inactive tab is already neutralized,
+        // skip all COM calls completely (0.00 ms CPU).
+        let needs_restore = active_tabs.iter().any(|t| self.neutralized.contains(t));
+        let needs_neutralize = inactive_tabs.iter().any(|t| !self.neutralized.contains(t));
+        if !force && !needs_restore && !needs_neutralize {
+            return;
+        }
+        if inactive_tabs.is_empty() && !needs_restore {
+            return;
+        }
+
+        let Some(sw) = self.shell_windows() else { return };
+        if self.ensure_sentinel().is_none() {
+            return;
+        }
+        let sentinel = self.sentinel.as_ref().unwrap().clone();
+
+        // Snapshot all open Explorer tabs' live folder PIDLs (skipping selection queries) and
+        // verify no non-Explorer browser windows exist before considering cookie discovery.
+        let mut sw_tabs: Vec<SwTabSnap> = Vec::new();
+        let mut tab_idx_by_hwnd: HashMap<isize, usize> = HashMap::new();
+        let mut all_explorer_only = true;
+        unsafe {
+            let count = sw.Count().unwrap_or(0);
+            for i in 0..count {
+                let mut v = VARIANT::default();
+                (*v.Anonymous.Anonymous).vt = VT_I4;
+                (*v.Anonymous.Anonymous).Anonymous.lVal = i;
+                let Ok(disp) = sw.Item(&v) else { continue };
+                let Ok(sp) = disp.cast::<IServiceProvider>() else {
+                    all_explorer_only = false;
+                    continue;
+                };
+                let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
+                    all_explorer_only = false;
+                    continue;
+                };
+                let Ok(bhwnd) = browser.GetWindow() else {
+                    all_explorer_only = false;
+                    continue;
+                };
+                let root = GetAncestor(bhwnd, GA_ROOT);
+                let is_explorer = is_class_w(bhwnd, CABINET_CLASS_W)
+                    || (!root.is_invalid() && is_class_w(root, CABINET_CLASS_W));
+                if !is_explorer {
+                    all_explorer_only = false;
+                    continue;
+                }
+                let tab_hwnd = if is_class_w(bhwnd, SHELL_TAB_CLASS_W) {
+                    bhwnd.0 as isize
+                } else {
+                    continue;
+                };
+                let Some(folder) = capture_browser_folder(&browser) else { continue };
+                let Some(pidl_var) = pidl_to_variant(folder.0 as *const _) else { continue };
+                let idx = sw_tabs.len();
+                sw_tabs.push(SwTabSnap { tab_hwnd, pidl_var });
+                tab_idx_by_hwnd.entry(tab_hwnd).or_insert(idx);
+            }
+        }
+
+        // 1. Restore any newly active (or now single-tab) tab back to its exact live PIDL.
+        for &tab_hwnd in &active_tabs {
+            if self.neutralized.remove(&tab_hwnd) {
+                if let (Some(&cookie), Some(&idx)) = (self.tab_to_cookie.get(&tab_hwnd), tab_idx_by_hwnd.get(&tab_hwnd)) {
+                    unsafe {
+                        let _ = sw.OnNavigate(cookie, &sw_tabs[idx].pidl_var);
+                    }
+                }
+            }
+        }
+
+        // 2. Neutralize inactive tabs whose cookies are known, and collect unmapped vulnerable ones.
+        let mut unmapped_vulnerable: HashSet<isize> = HashSet::new();
+        for &tab_hwnd in &inactive_tabs {
+            if !force && self.neutralized.contains(&tab_hwnd) {
+                continue;
+            }
+            let Some(&idx) = tab_idx_by_hwnd.get(&tab_hwnd) else { continue };
+            let hits_self = find_sw_browser_hwnd(&sw, &sw_tabs[idx].pidl_var) == tab_hwnd;
+            if let Some(&cookie) = self.tab_to_cookie.get(&tab_hwnd) {
+                if hits_self {
+                    unsafe {
+                        if sw.OnNavigate(cookie, &sentinel).is_ok() {
+                            self.neutralized.insert(tab_hwnd);
+                        }
+                    }
+                } else {
+                    self.neutralized.insert(tab_hwnd);
+                }
+            } else if hits_self {
+                unmapped_vulnerable.insert(tab_hwnd);
+            }
+        }
+
+        // 3. Discover cookies for any unmapped vulnerable inactive tabs (safe, Desktop-guarded).
+        if !unmapped_vulnerable.is_empty() && all_explorer_only {
+            let desktop_var = self.ensure_desktop_var().cloned();
+            if let (Some(desktop_var), Some(max_cookie)) = (desktop_var, probe_max_cookie(&sw, &sentinel)) {
+                if max_cookie < self.last_max_cookie {
+                    self.tab_to_cookie.clear();
+                    self.cookie_to_tab.clear();
+                    self.neutralized.clear();
+                    self.desktop_cookie = None;
+                    self.last_max_cookie = 0;
+                }
+                let mut skip: HashSet<i32> = self.cookie_to_tab.keys().copied().collect();
+                if let Some(dc) = self.desktop_cookie {
+                    skip.insert(dc);
+                }
+                // Precompute currently-hitting unmapped tabs ONCE instead of inside every candidate iteration.
+                let mut unmapped_hits: Vec<usize> = sw_tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        !self.tab_to_cookie.contains_key(&t.tab_hwnd)
+                            && find_sw_browser_hwnd(&sw, &t.pidl_var) == t.tab_hwnd
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                let candidates = build_cookie_probe_order(self.last_max_cookie, max_cookie, &skip, 2048);
+                for c in candidates {
+                    if unmapped_vulnerable.is_empty() || unmapped_hits.is_empty() {
+                        break;
+                    }
+                    let check_desk = self.desktop_cookie.is_none();
+                    let desk_before = if check_desk { find_sw_desktop_hwnd(&sw) } else { 0 };
+
+                    if unsafe { sw.OnNavigate(c, &sentinel).is_err() } {
+                        continue;
+                    }
+
+                    // Guard 1: never leave SWC_DESKTOP modified.
+                    if check_desk && desk_before != 0 && find_sw_desktop_hwnd(&sw) == 0 {
+                        unsafe {
+                            let _ = sw.OnNavigate(c, &desktop_var);
+                        }
+                        self.desktop_cookie = Some(c);
+                        continue;
+                    }
+
+                    // Guard 2: identify which unmapped Explorer tab stopped matching FindWindowSW.
+                    let mut matched_pos = None;
+                    for (pos, &idx) in unmapped_hits.iter().enumerate() {
+                        let t = &sw_tabs[idx];
+                        if find_sw_browser_hwnd(&sw, &t.pidl_var) != t.tab_hwnd {
+                            self.tab_to_cookie.insert(t.tab_hwnd, c);
+                            self.cookie_to_tab.insert(c, t.tab_hwnd);
+                            if inactive_tabs.contains(&t.tab_hwnd) {
+                                self.neutralized.insert(t.tab_hwnd);
+                                unmapped_vulnerable.remove(&t.tab_hwnd);
+                            } else {
+                                // Active tab: immediately restore its exact real PIDL!
+                                unsafe {
+                                    let _ = sw.OnNavigate(c, &t.pidl_var);
+                                }
+                            }
+                            matched_pos = Some(pos);
+                            break;
+                        }
+                    }
+                    if let Some(pos) = matched_pos {
+                        unmapped_hits.swap_remove(pos);
+                    }
+                }
+                self.last_max_cookie = max_cookie;
+            }
+        }
+    }
+
+    fn restore_all(&mut self) {
+        if self.neutralized.is_empty() {
+            return;
+        }
+        let Some(sw) = self.shell_windows() else {
+            self.neutralized.clear();
+            return;
+        };
+        let to_restore: Vec<isize> = self.neutralized.drain().collect();
+        for tab_raw in to_restore {
+            let Some(&cookie) = self.tab_to_cookie.get(&tab_raw) else { continue };
+            let tab_hwnd = HWND(tab_raw as *mut _);
+            unsafe {
+                if !IsWindow(Some(tab_hwnd)).as_bool() {
+                    continue;
+                }
+                let root = GetAncestor(tab_hwnd, GA_ROOT);
+                if root.is_invalid() {
+                    continue;
+                }
+                if let Some(folder) = find_shell_browser_in(&sw, root, Some(tab_hwnd))
+                    .and_then(|b| capture_browser_folder(&b))
+                {
+                    if let Some(pidl_var) = pidl_to_variant(folder.0 as *const _) {
+                        let _ = sw.OnNavigate(cookie, &pidl_var);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Find the `IShellBrowser` for a given `CabinetWClass` window inside an existing `IShellWindows`.
@@ -648,34 +1135,48 @@ fn find_shell_browser_in(windows: &IShellWindows, cabinet: HWND, tab_hwnd: Optio
         let count = windows.Count().ok()?;
         let mut fallback: Option<IShellBrowser> = None;
         for i in 0..count {
-            let mut v = windows::Win32::System::Variant::VARIANT::default();
-            (*v.Anonymous.Anonymous).vt = windows::Win32::System::Variant::VT_I4;
+            let mut v = VARIANT::default();
+            (*v.Anonymous.Anonymous).vt = VT_I4;
             (*v.Anonymous.Anonymous).Anonymous.lVal = i;
             let Ok(disp) = windows.Item(&v) else { continue };
             let Ok(sp) = disp.cast::<IServiceProvider>() else { continue };
             let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else { continue };
             let Ok(bhwnd) = browser.GetWindow() else { continue };
-            let root = GetAncestor(bhwnd, GA_ROOT);
-            let belongs = bhwnd == cabinet || root == cabinet;
-            if !belongs {
-                continue;
-            }
             if let Some(want) = tab_hwnd {
+                if bhwnd == want {
+                    return Some(browser);
+                }
+                // On Windows 11 every tab's IShellBrowser::GetWindow() is its own ShellTabWindowClass;
+                // skip QueryActiveShellView COM calls for non-matching tabs.
+                if is_class_w(bhwnd, SHELL_TAB_CLASS_W) {
+                    continue;
+                }
+                let root = GetAncestor(bhwnd, GA_ROOT);
+                if bhwnd != cabinet && root != cabinet {
+                    continue;
+                }
                 let view_matches = browser
                     .QueryActiveShellView()
                     .ok()
                     .and_then(|v| v.GetWindow().ok())
                     .is_some_and(|vh| vh == want || IsChild(want, vh).as_bool());
-                if bhwnd == want || view_matches {
+                if view_matches {
                     return Some(browser);
                 }
             } else {
+                let root = GetAncestor(bhwnd, GA_ROOT);
+                if bhwnd != cabinet && root != cabinet {
+                    continue;
+                }
+                if IsWindowVisible(bhwnd).as_bool() {
+                    return Some(browser);
+                }
                 let view_visible = browser
                     .QueryActiveShellView()
                     .ok()
                     .and_then(|v| v.GetWindow().ok())
                     .is_some_and(|vh| IsWindowVisible(vh).as_bool());
-                if view_visible || IsWindowVisible(bhwnd).as_bool() {
+                if view_visible {
                     return Some(browser);
                 }
                 if fallback.is_none() {
@@ -687,11 +1188,15 @@ fn find_shell_browser_in(windows: &IShellWindows, cabinet: HWND, tab_hwnd: Optio
     }
 }
 
-/// Find the `IShellBrowser` for a given `CabinetWClass` window, optionally matching a specific
-/// `ShellTabWindowClass` child HWND.
-fn find_shell_browser(cabinet: HWND, tab_hwnd: Option<HWND>) -> Option<IShellBrowser> {
-    let windows = open_shell_windows()?;
-    find_shell_browser_in(&windows, cabinet, tab_hwnd)
+/// Lightweight folder PIDL capture (skips selection COM queries when only folder identity is needed).
+fn capture_browser_folder(browser: &IShellBrowser) -> Option<OwnedPidl> {
+    unsafe {
+        let view: IShellView = browser.QueryActiveShellView().ok()?;
+        let fview: IFolderView = view.cast().ok()?;
+        let pf: IPersistFolder2 = fview.GetFolder().ok()?;
+        let pidl = pf.GetCurFolder().ok()?;
+        (!pidl.is_null()).then_some(OwnedPidl(pidl))
+    }
 }
 
 fn capture_browser_location(browser: &IShellBrowser) -> Option<CapturedLocation> {
@@ -716,17 +1221,23 @@ fn capture_browser_location(browser: &IShellBrowser) -> Option<CapturedLocation>
     }
 }
 
-fn wait_for_location(cabinet: HWND, timeout: Duration) -> Option<CapturedLocation> {
+fn wait_for_location(cabinet: HWND, timeout: Duration, cached_sw: Option<&IShellWindows>) -> Option<CapturedLocation> {
     let deadline = Instant::now() + timeout;
-    let mut shell_windows = open_shell_windows();
+    let mut owned_sw: Option<IShellWindows> = None;
     loop {
         if unsafe { !IsWindow(Some(cabinet)).as_bool() } {
             return None;
         }
-        if shell_windows.is_none() {
-            shell_windows = open_shell_windows();
-        }
-        if let Some(sw) = &shell_windows {
+        let sw_ref = match cached_sw {
+            Some(sw) => Some(sw),
+            None => {
+                if owned_sw.is_none() {
+                    owned_sw = open_shell_windows();
+                }
+                owned_sw.as_ref()
+            }
+        };
+        if let Some(sw) = sw_ref {
             if let Some(browser) = find_shell_browser_in(sw, cabinet, None) {
                 if let Some(loc) = capture_browser_location(&browser) {
                     return Some(loc);
@@ -736,7 +1247,7 @@ fn wait_for_location(cabinet: HWND, timeout: Duration) -> Option<CapturedLocatio
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -751,18 +1262,29 @@ fn wait_for_new_tab_child(primary: HWND, before: &[HWND], timeout: Duration) -> 
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
-fn wait_for_tab_browser(primary: HWND, tab_hwnd: HWND, timeout: Duration) -> Option<IShellBrowser> {
+fn wait_for_tab_browser(
+    primary: HWND,
+    tab_hwnd: HWND,
+    timeout: Duration,
+    cached_sw: Option<&IShellWindows>,
+) -> Option<IShellBrowser> {
     let deadline = Instant::now() + timeout;
-    let mut shell_windows = open_shell_windows();
+    let mut owned_sw: Option<IShellWindows> = None;
     loop {
-        if shell_windows.is_none() {
-            shell_windows = open_shell_windows();
-        }
-        if let Some(sw) = &shell_windows {
+        let sw_ref = match cached_sw {
+            Some(sw) => Some(sw),
+            None => {
+                if owned_sw.is_none() {
+                    owned_sw = open_shell_windows();
+                }
+                owned_sw.as_ref()
+            }
+        };
+        if let Some(sw) = sw_ref {
             if let Some(b) = find_shell_browser_in(sw, primary, Some(tab_hwnd)) {
                 // Ensure its active shell view is ready before calling BrowseObject.
                 if unsafe { b.QueryActiveShellView().is_ok() } {
@@ -773,7 +1295,7 @@ fn wait_for_tab_browser(primary: HWND, tab_hwnd: HWND, timeout: Duration) -> Opt
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -808,32 +1330,483 @@ fn close_cabinet_completely(cabinet: HWND) {
     }
 }
 
-fn primary_has_folder(primary: HWND, target: &OwnedPidl, check_all_tabs: bool) -> bool {
-    let Some(sw) = open_shell_windows() else { return false };
-    if !check_all_tabs {
-        return find_shell_browser_in(&sw, primary, active_tab_child(primary))
-            .and_then(|b| capture_browser_location(&b))
-            .map(|cur| unsafe { ILIsEqual(cur.folder.0 as *const _, target.0 as *const _).as_bool() })
-            .unwrap_or(false);
+struct TabMatch {
+    tab_hwnd: HWND,
+    index: usize,
+    name: String,
+}
+
+fn pidl_name(pidl: &OwnedPidl, sigdn: SIGDN) -> String {
+    unsafe {
+        SHGetNameFromIDList(pidl.0 as *const _, sigdn)
+            .ok()
+            .map(|p| util::take_pwstr(p))
+            .unwrap_or_default()
     }
-    for tab in shell_tab_children(primary) {
-        if let Some(cur) = find_shell_browser_in(&sw, primary, Some(tab)).and_then(|b| capture_browser_location(&b)) {
-            if unsafe { ILIsEqual(cur.folder.0 as *const _, target.0 as *const _).as_bool() } {
-                return true;
-            }
+}
+
+fn pidl_display_name(pidl: &OwnedPidl) -> String {
+    pidl_name(pidl, SIGDN_NORMALDISPLAY)
+}
+
+/// Normalize a Windows filesystem path for cross-namespace folder equality
+/// (e.g. Desktop virtual PIDL vs OneDrive/This PC filesystem PIDL pointing to the same folder).
+fn normalize_fs_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{stripped}");
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+/// Extract the normalized final path segment (folder leaf name) from an already-normalized path.
+fn normalized_leaf(norm_path: &str) -> &str {
+    norm_path.rsplit('\\').next().unwrap_or(norm_path)
+}
+
+/// True when two filesystem paths point to the same folder. Only hits disk `canonicalize()`
+/// when both paths share the same leaf name (e.g. `Desktop\so giá` vs `OneDrive\Desktop\so giá`),
+/// avoiding 2*N synchronous NTFS syscalls for obviously distinct sibling tabs.
+fn fs_paths_equivalent(raw_a: &str, norm_a: &str, raw_b: &str, norm_b: &str) -> bool {
+    if norm_a.is_empty() || norm_b.is_empty() {
+        return false;
+    }
+    if norm_a == norm_b {
+        return true;
+    }
+    if normalized_leaf(norm_a) == normalized_leaf(norm_b) {
+        if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(raw_a), std::fs::canonicalize(raw_b)) {
+            return normalize_fs_path(&ca.to_string_lossy()) == normalize_fs_path(&cb.to_string_lossy());
         }
     }
     false
 }
 
-fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_tabs: bool) -> bool {
-    let matches_existing = primary_has_folder(primary, &src.folder, dedupe_all_tabs);
+#[cfg(test)]
+fn same_folder_keys(
+    fs_a: Option<&str>,
+    fs_b: Option<&str>,
+    parse_a: Option<&str>,
+    parse_b: Option<&str>,
+) -> bool {
+    if let (Some(a), Some(b)) = (fs_a, fs_b) {
+        let na = normalize_fs_path(a);
+        let nb = normalize_fs_path(b);
+        if fs_paths_equivalent(a, &na, b, &nb) {
+            return true;
+        }
+    }
+    if let (Some(a), Some(b)) = (parse_a, parse_b) {
+        let na = normalize_fs_path(a);
+        let nb = normalize_fs_path(b);
+        if !na.is_empty() && na == nb {
+            return true;
+        }
+    }
+    false
+}
 
-    match decide_merge_plan(matches_existing) {
+/// Precomputed identity strings for a target folder PIDL so matching against N open tabs
+/// avoids calling `SHGetNameFromIDList` and `canonicalize` on `target` N times.
+struct TargetFolderKey<'a> {
+    pidl: &'a OwnedPidl,
+    fs_raw: String,
+    fs_norm: String,
+    parse_norm: String,
+}
+
+impl<'a> TargetFolderKey<'a> {
+    fn new(pidl: &'a OwnedPidl) -> Self {
+        let fs_raw = pidl_name(pidl, SIGDN_FILESYSPATH);
+        let fs_norm = if fs_raw.is_empty() { String::new() } else { normalize_fs_path(&fs_raw) };
+        let parse_raw = pidl_name(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+        let parse_norm = if parse_raw.is_empty() { String::new() } else { normalize_fs_path(&parse_raw) };
+        Self { pidl, fs_raw, fs_norm, parse_norm }
+    }
+
+    fn matches(&self, other: &OwnedPidl) -> bool {
+        if unsafe { ILIsEqual(self.pidl.0 as *const _, other.0 as *const _).as_bool() } {
+            return true;
+        }
+        if !self.fs_norm.is_empty() {
+            let other_fs = pidl_name(other, SIGDN_FILESYSPATH);
+            if !other_fs.is_empty() {
+                let other_norm = normalize_fs_path(&other_fs);
+                if fs_paths_equivalent(&self.fs_raw, &self.fs_norm, &other_fs, &other_norm) {
+                    return true;
+                }
+            }
+        }
+        if !self.parse_norm.is_empty() {
+            let other_parse = pidl_name(other, SIGDN_DESKTOPABSOLUTEPARSING);
+            if !other_parse.is_empty() && self.parse_norm == normalize_fs_path(&other_parse) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Order UIA `TabItem` indices most likely to match a target Explorer tab:
+/// 1. Exact case-insensitive name match (preferring `want_index` first when tied)
+/// 2. Prefix match (covers Windows builds that append extra text to tab headers)
+/// 3. Positional `want_index` fallback
+fn pick_uia_tab_candidates(uia_names: &[String], want_name: &str, want_index: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut push = |i: usize| {
+        if i < uia_names.len() && !out.contains(&i) {
+            out.push(i);
+        }
+    };
+    let want = want_name.trim();
+    if !want.is_empty() {
+        let want_l = want.to_lowercase();
+        if want_index < uia_names.len() && uia_names[want_index].trim().to_lowercase() == want_l {
+            push(want_index);
+        }
+        for (i, n) in uia_names.iter().enumerate() {
+            if n.trim().to_lowercase() == want_l {
+                push(i);
+            }
+        }
+        for (i, n) in uia_names.iter().enumerate() {
+            let nl = n.trim().to_lowercase();
+            if !nl.is_empty() && (nl.starts_with(&want_l) || want_l.starts_with(&nl)) {
+                push(i);
+            }
+        }
+    }
+    push(want_index);
+    out
+}
+
+/// On Windows 11, inactive `ShellTabWindowClass` children retain `WS_VISIBLE`, so
+/// `IsWindowVisible(tab_hwnd)` is true for every tab. Explorer designates the active tab
+/// by placing its `ShellTabWindowClass` first in child Z-order (`EnumChildWindows`).
+#[cfg(test)]
+fn is_tab_hwnd_active_in_zorder(zorder_tabs: &[isize], target: isize) -> bool {
+    zorder_tabs.first().copied() == Some(target)
+}
+
+/// Zero-allocation active tab check (stops child enumeration on the first `ShellTabWindowClass`).
+fn is_tab_active(primary: HWND, tab_hwnd: HWND) -> bool {
+    first_shell_tab_child(primary) == Some(tab_hwnd)
+}
+
+fn wait_for_tab_active(primary: HWND, tab_hwnd: HWND, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_tab_active(primary, tab_hwnd) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn xaml_island_children(cabinet: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let out = &mut *(lp.0 as *mut Vec<HWND>);
+        if is_class_w(h, XAML_ISLAND_WINUI3_W) || is_class_w(h, XAML_ISLAND_UWP_W) {
+            out.push(h);
+        }
+        windows::core::BOOL(1)
+    }
+    let mut out = Vec::with_capacity(2);
+    unsafe {
+        let _ = EnumChildWindows(Some(cabinet), Some(cb), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+fn try_select_tab_in_root(
+    uia: &IUIAutomation,
+    cond: &IUIAutomationCondition,
+    cache_req: Option<&IUIAutomationCacheRequest>,
+    primary: HWND,
+    root_hwnd: HWND,
+    tab_hwnd: HWND,
+    want_index: usize,
+    want_name: &str,
+) -> bool {
+    unsafe {
+        let Ok(root) = uia.ElementFromHandle(root_hwnd) else { return false };
+        let arr = match cache_req {
+            Some(req) => root.FindAllBuildCache(TreeScope_Descendants, cond, req),
+            None => root.FindAll(TreeScope_Descendants, cond),
+        };
+        let Ok(arr) = arr else { return false };
+        let count = arr.Length().unwrap_or(0).max(0) as usize;
+        if count == 0 {
+            return false;
+        }
+        let mut elems = Vec::with_capacity(count);
+        let mut names = Vec::with_capacity(count);
+        let mut offscreen = Vec::with_capacity(count);
+        for i in 0..count {
+            if let Ok(el) = arr.GetElement(i as i32) {
+                let name = if cache_req.is_some() {
+                    el.CachedName().map(|b| b.to_string()).unwrap_or_default()
+                } else {
+                    el.CurrentName().map(|b| b.to_string()).unwrap_or_default()
+                };
+                let is_off = if cache_req.is_some() {
+                    el.CachedIsOffscreen().is_ok_and(|b| b.as_bool())
+                } else {
+                    true
+                };
+                elems.push(el);
+                names.push(name);
+                offscreen.push(is_off);
+            }
+        }
+        for idx in pick_uia_tab_candidates(&names, want_name, want_index) {
+            if let Ok(pat) = elems[idx].GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                // Skip a tab that is already selected when our target HWND is still inactive
+                // (e.g. two tabs share a folder name and the wrong one is currently active).
+                if pat.CurrentIsSelected().is_ok_and(|b| b.as_bool()) && !is_tab_active(primary, tab_hwnd) {
+                    continue;
+                }
+                // Only scroll into view when the tab header is actually offscreen in a crowded strip.
+                if offscreen[idx] {
+                    if let Ok(scroll) = elems[idx].GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) {
+                        let _ = scroll.ScrollIntoView();
+                    }
+                }
+                if pat.Select().is_ok() && wait_for_tab_active(primary, tab_hwnd, Duration::from_millis(320)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn try_activate_tab_via_uia_mta(primary: HWND, tab_hwnd: HWND, want_index: usize, want_name: &str) -> bool {
+    unsafe {
+        let uia: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+        {
+            Ok(u) => u,
+            Err(_) => return false,
+        };
+        let mut v = VARIANT::default();
+        (*v.Anonymous.Anonymous).vt = VT_I4;
+        (*v.Anonymous.Anonymous).Anonymous.lVal = UIA_TabItemControlTypeId.0;
+        let Ok(cond) = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v) else { return false };
+
+        // Fetch tab names + offscreen state in a single cross-process UIA roundtrip.
+        let cache_req = uia.CreateCacheRequest().ok().inspect(|req| {
+            let _ = req.AddProperty(UIA_NamePropertyId);
+            let _ = req.AddProperty(UIA_IsOffscreenPropertyId);
+        });
+
+        // Fast path: scope UIA strictly to Explorer's XAML header island so we skip scanning
+        // hundreds of file list items inside every open ShellTabWindowClass pane.
+        for island in xaml_island_children(primary) {
+            if try_select_tab_in_root(&uia, &cond, cache_req.as_ref(), primary, island, tab_hwnd, want_index, want_name) {
+                return true;
+            }
+        }
+        try_select_tab_in_root(&uia, &cond, cache_req.as_ref(), primary, primary, tab_hwnd, want_index, want_name)
+    }
+}
+
+/// Run cross-process UI Automation on a dedicated MTA thread (as recommended by Microsoft)
+/// so STA worker calls never hit re-entrancy or `RPC_E_CANTCALLOUT_ININPUTSYNCCALL`.
+fn try_activate_tab_via_uia(primary: HWND, matched: &TabMatch) -> bool {
+    let primary_raw = primary.0 as isize;
+    let tab_raw = matched.tab_hwnd.0 as isize;
+    let want_index = matched.index;
+    let want_name = matched.name.clone();
+    std::thread::spawn(move || unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let ok = try_activate_tab_via_uia_mta(
+            HWND(primary_raw as *mut _),
+            HWND(tab_raw as *mut _),
+            want_index,
+            &want_name,
+        );
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        ok
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+/// Switch `primary` File Explorer window to the exact existing `ShellTabWindowClass` tab.
+fn activate_existing_tab(primary: HWND, matched: &TabMatch, closing_secondary: Option<HWND>) -> bool {
+    if is_tab_active(primary, matched.tab_hwnd) {
+        return true;
+    }
+    // Restore minimized primary first so Explorer's WinUI 3 TabView is realized for UIA & input.
+    let was_iconic = unsafe { IsIconic(primary).as_bool() };
+    if was_iconic {
+        if let Ok(mut s) = suppressor().lock() {
+            s.suppress(primary.0 as isize, Instant::now(), Duration::from_secs(3));
+        }
+        util::restore_window(primary);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let uia_attempts = if was_iconic { 5 } else { 2 };
+    for attempt in 0..uia_attempts {
+        if try_activate_tab_via_uia(primary, matched) {
+            return true;
+        }
+        if is_tab_active(primary, matched.tab_hwnd) {
+            return true;
+        }
+        if attempt + 1 < uia_attempts {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    // Fallback: wait briefly for any closing secondary to vanish before focusing primary for Ctrl+Tab.
+    if let Some(sec) = closing_secondary {
+        wait_for_window_closed(sec, Duration::from_millis(140));
+    }
+    let max_steps = shell_tab_children(primary).len().clamp(1, 24);
+    util::focus_window(primary);
+    std::thread::sleep(Duration::from_millis(50));
+    for _ in 0..max_steps {
+        if is_tab_active(primary, matched.tab_hwnd) {
+            return true;
+        }
+        util::send_keys(&[VK_CONTROL, VK_TAB]);
+        if wait_for_tab_active(primary, matched.tab_hwnd, Duration::from_millis(140)) {
+            return true;
+        }
+    }
+    is_tab_active(primary, matched.tab_hwnd)
+}
+
+/// Collect `(tab_hwnd, visual_index, browser)` for every tab belonging to `primary` in
+/// `IShellWindows` iteration order (which matches WinUI 3 `TabListView` left-to-right order).
+fn enum_primary_tab_browsers(sw: &IShellWindows, primary: HWND) -> Vec<(HWND, usize, IShellBrowser)> {
+    let mut z_tabs_lazy: Option<Vec<HWND>> = None;
+    let mut out = Vec::new();
+    let mut visual_idx = 0usize;
+    unsafe {
+        let count = sw.Count().unwrap_or(0);
+        for i in 0..count {
+            let mut v = VARIANT::default();
+            (*v.Anonymous.Anonymous).vt = VT_I4;
+            (*v.Anonymous.Anonymous).Anonymous.lVal = i;
+            let Ok(disp) = sw.Item(&v) else { continue };
+            let Ok(sp) = disp.cast::<IServiceProvider>() else { continue };
+            let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else { continue };
+            let Ok(bhwnd) = browser.GetWindow() else { continue };
+            let root = GetAncestor(bhwnd, GA_ROOT);
+            if bhwnd != primary && root != primary {
+                continue;
+            }
+            let tab_hwnd = if is_class_w(bhwnd, SHELL_TAB_CLASS_W) {
+                bhwnd
+            } else {
+                let z_tabs = z_tabs_lazy.get_or_insert_with(|| shell_tab_children(primary));
+                let view_hwnd = browser.QueryActiveShellView().ok().and_then(|sv| sv.GetWindow().ok());
+                match view_hwnd.and_then(|vh| {
+                    z_tabs
+                        .iter()
+                        .copied()
+                        .find(|&t| vh == t || IsChild(t, vh).as_bool())
+                }) {
+                    Some(t) => t,
+                    None => continue,
+                }
+            };
+            out.push((tab_hwnd, visual_idx, browser));
+            visual_idx += 1;
+        }
+    }
+    out
+}
+
+fn find_matching_tab(
+    primary: HWND,
+    target: &OwnedPidl,
+    check_all_tabs: bool,
+    cached_sw: Option<&IShellWindows>,
+) -> Option<(TabMatch, IShellBrowser)> {
+    let owned_sw;
+    let sw = match cached_sw {
+        Some(sw) => sw,
+        None => {
+            owned_sw = open_shell_windows()?;
+            &owned_sw
+        }
+    };
+    let active = active_tab_child(primary);
+    let display_name = pidl_display_name(target);
+    let key = TargetFolderKey::new(target);
+    let make_match = |tab: HWND, index: usize| -> TabMatch {
+        let name = if display_name.is_empty() { util::window_text(tab) } else { display_name.clone() };
+        TabMatch { tab_hwnd: tab, index, name }
+    };
+    let entries = enum_primary_tab_browsers(sw, primary);
+    if let Some(active_tab) = active {
+        if let Some((_, idx, browser)) = entries.iter().find(|(t, _, _)| *t == active_tab) {
+            if let Some(folder) = capture_browser_folder(browser) {
+                if key.matches(&folder) {
+                    return Some((make_match(active_tab, *idx), browser.clone()));
+                }
+            }
+        }
+    }
+    if !check_all_tabs {
+        return None;
+    }
+    for (tab, idx, browser) in entries {
+        if Some(tab) == active {
+            continue;
+        }
+        if let Some(folder) = capture_browser_folder(&browser) {
+            if key.matches(&folder) {
+                return Some((make_match(tab, idx), browser));
+            }
+        }
+    }
+    None
+}
+
+fn wait_for_window_closed(cabinet: HWND, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if unsafe { !IsWindow(Some(cabinet)).as_bool() } {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_location_in_primary(
+    primary: HWND,
+    src: &CapturedLocation,
+    dedupe_all_tabs: bool,
+    secondary_to_close_on_focus: Option<HWND>,
+    cached_sw: Option<&IShellWindows>,
+) -> bool {
+    let matched = find_matching_tab(primary, &src.folder, dedupe_all_tabs, cached_sw);
+
+    match decide_merge_plan(matched.is_some()) {
         MergePlan::FocusExisting => {
-            if let Some(sel) = &src.selected {
-                if let Some(b) = find_shell_browser(primary, active_tab_child(primary)) {
-                    select_item_in_browser(&b, sel);
+            // Fire WM_CLOSE asynchronously immediately so secondary begins vanishing in parallel
+            // with UIA tab activation (saves 40-180ms vs blocking before UIA).
+            if let Some(sec) = secondary_to_close_on_focus {
+                close_cabinet_completely(sec);
+            }
+            if let Some((m, browser)) = matched {
+                let _ = activate_existing_tab(primary, &m, secondary_to_close_on_focus);
+                if let Some(sel) = &src.selected {
+                    select_item_in_browser(&browser, sel);
                 }
             }
             true
@@ -845,13 +1818,13 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_ta
                     s.suppress(primary.0 as isize, Instant::now(), Duration::from_secs(3));
                 }
                 util::restore_window(primary);
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(80));
             }
             let before = shell_tab_children(primary);
             let mut new_tab = None;
 
             // 1. Direct WM_COMMAND 0xA21B to active ShellTabWindowClass (works even in background).
-            if let Some(tab_host) = active_tab_child(primary) {
+            if let Some(tab_host) = before.first().copied() {
                 unsafe {
                     let _ = PostMessageW(Some(tab_host), WM_COMMAND, WPARAM(CMD_NEW_TAB), LPARAM(0));
                 }
@@ -869,7 +1842,7 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_ta
             // 3. Fallback: focus primary and send Ctrl+T.
             if new_tab.is_none() {
                 util::focus_window(primary);
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(50));
                 util::send_keys(&[VK_CONTROL, VIRTUAL_KEY(0x54)]); // Ctrl+T
                 new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(800));
             }
@@ -878,7 +1851,7 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_ta
                 return false; // Keep secondary open rather than losing the user's folder.
             };
 
-            let Some(browser) = wait_for_tab_browser(primary, tab_hwnd, Duration::from_millis(1800)) else {
+            let Some(browser) = wait_for_tab_browser(primary, tab_hwnd, Duration::from_millis(1800), cached_sw) else {
                 unsafe {
                     let _ = PostMessageW(Some(tab_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
@@ -887,7 +1860,7 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_ta
 
             let mut nav_ok = unsafe { browser.BrowseObject(src.folder.0 as *const _, SBSP_SAMEBROWSER | SBSP_ABSOLUTE).is_ok() };
             if !nav_ok {
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(100));
                 nav_ok = unsafe { browser.BrowseObject(src.folder.0 as *const _, SBSP_SAMEBROWSER | SBSP_ABSOLUTE).is_ok() };
             }
             if !nav_ok {
@@ -898,7 +1871,7 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_ta
             }
 
             if let Some(sel) = &src.selected {
-                std::thread::sleep(Duration::from_millis(160));
+                std::thread::sleep(Duration::from_millis(120));
                 select_item_in_browser(&browser, sel);
             }
             true
@@ -906,28 +1879,36 @@ fn open_location_in_primary(primary: HWND, src: &CapturedLocation, dedupe_all_ta
     }
 }
 
-fn capture_all_tab_locations(cabinet: HWND) -> Option<Vec<CapturedLocation>> {
+fn capture_all_tab_locations(cabinet: HWND, cached_sw: Option<&IShellWindows>) -> Option<Vec<CapturedLocation>> {
     let tabs = shell_tab_children(cabinet);
     if tabs.len() <= 1 {
-        return wait_for_location(cabinet, Duration::from_millis(2500)).map(|loc| vec![loc]);
+        return wait_for_location(cabinet, Duration::from_millis(2500), cached_sw).map(|loc| vec![loc]);
     }
-    let sw = open_shell_windows()?;
+    let owned_sw;
+    let sw = match cached_sw {
+        Some(sw) => sw,
+        None => {
+            owned_sw = open_shell_windows()?;
+            &owned_sw
+        }
+    };
     let mut locs = Vec::with_capacity(tabs.len());
     for tab in tabs {
-        let browser = find_shell_browser_in(&sw, cabinet, Some(tab))?;
+        let browser = find_shell_browser_in(sw, cabinet, Some(tab))?;
         let loc = capture_browser_location(&browser)?;
         locs.push(loc);
     }
     Some(locs)
 }
 
-fn merge_all_existing() {
+fn merge_all_existing(cached_sw: Option<&IShellWindows>) -> Option<HashMap<isize, Vec<isize>>> {
     clear_detached();
-    let cabs = enum_cabinets();
-    if cabs.len() <= 1 {
-        return;
+    let cabs_full = enum_cabinets_with_tabs();
+    if cabs_full.len() <= 1 {
+        return None;
     }
-    let Some(primary_raw) = pick_primary_window(&cabs, 0) else { return };
+    let cabs: Vec<(isize, bool, usize)> = cabs_full.iter().map(|(h, iconic, t)| (*h, *iconic, t.len())).collect();
+    let Some(primary_raw) = pick_primary_window(&cabs, 0) else { return None };
     let primary = HWND(primary_raw as *mut _);
 
     if let Ok(mut s) = suppressor().lock() {
@@ -943,43 +1924,44 @@ fn merge_all_existing() {
         if let Ok(mut s) = suppressor().lock() {
             s.suppress(h, Instant::now(), Duration::from_secs(5));
         }
-        let Some(locs) = capture_all_tab_locations(secondary) else {
+        let Some(locs) = capture_all_tab_locations(secondary, cached_sw) else {
             continue;
         };
         let mut all_ok = true;
         for loc in &locs {
-            if !open_location_in_primary(primary, loc, true) {
+            if !open_location_in_primary(primary, loc, true, None, cached_sw) {
                 all_ok = false;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(90));
+            std::thread::sleep(Duration::from_millis(45));
         }
         if all_ok {
             close_cabinet_completely(secondary);
             merged_any = true;
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(70));
         }
     }
     if merged_any {
         util::focus_window(primary);
     }
+    let post_snap = snapshot_cabinet_tabs();
     if let Ok(mut tr) = tracker().lock() {
-        tr.reset(&snapshot_cabinet_tabs());
+        tr.reset(&post_snap);
     }
+    Some(post_snap)
 }
 
-fn check_and_mark_tear_out(sec_raw: isize) -> bool {
-    let snap = snapshot_cabinet_tabs();
+fn check_and_mark_tear_out_in(sec_raw: isize, snap: &HashMap<isize, Vec<isize>>) -> bool {
     let now = Instant::now();
     let source = tracker()
         .lock()
         .ok()
-        .and_then(|mut tr| tr.detect_tear_out_source(&snap, sec_raw, now));
+        .and_then(|mut tr| tr.detect_tear_out_source(snap, sec_raw, now));
     if let Some(src_cab) = source {
         mark_detached(sec_raw);
         mark_detached(src_cab);
         if let Ok(mut tr) = tracker().lock() {
-            tr.admit(sec_raw, &snap, now);
+            tr.admit(sec_raw, snap, now);
             tr.recent_loss.remove(&src_cab);
         }
         return true;
@@ -987,87 +1969,108 @@ fn check_and_mark_tear_out(sec_raw: isize) -> bool {
     false
 }
 
-fn merge_window(secondary: HWND, ignore_bypass: bool) {
+fn merge_window(
+    secondary: HWND,
+    ignore_bypass: bool,
+    cached_sw: Option<&IShellWindows>,
+) -> Option<HashMap<isize, Vec<isize>>> {
     if secondary.is_invalid() || unsafe { !IsWindow(Some(secondary)).as_bool() } {
-        return;
+        return None;
     }
     if !is_class_w(secondary, CABINET_CLASS_W) {
-        return;
+        return None;
     }
     let sec_raw = secondary.0 as isize;
+    let mut initial_cabs: Option<Vec<(isize, bool, Vec<isize>)>> = None;
+
     if !ignore_bypass {
         if is_detached(sec_raw) {
-            return;
+            return None;
         }
         if tracker().lock().map(|tr| tr.is_known(sec_raw)).unwrap_or(false) {
-            return;
+            return None;
         }
         let now = Instant::now();
         if let Ok(mut s) = suppressor().lock() {
             if s.is_suppressed(sec_raw, now) {
-                return;
+                return None;
             }
         }
         let tabs = shell_tab_children(secondary).len();
         if tabs > 1 {
             mark_detached(sec_raw);
+            let snap = snapshot_cabinet_tabs();
             if let Ok(mut tr) = tracker().lock() {
-                tr.admit(sec_raw, &snapshot_cabinet_tabs(), now);
+                tr.admit(sec_raw, &snap, now);
             }
-            return;
+            return Some(snap);
         }
         if is_key_down(VK_SHIFT) {
             mark_detached(sec_raw);
+            let snap = snapshot_cabinet_tabs();
             if let Ok(mut tr) = tracker().lock() {
-                tr.admit(sec_raw, &snapshot_cabinet_tabs(), now);
+                tr.admit(sec_raw, &snap, now);
             }
-            return;
+            return Some(snap);
         }
-        if check_and_mark_tear_out(sec_raw) {
-            return;
+        // Single EnumWindows pass reused for tear-out detection and primary window selection.
+        let cabs_full = enum_cabinets_with_tabs();
+        let snap: HashMap<isize, Vec<isize>> = cabs_full.iter().map(|(h, _, t)| (*h, t.clone())).collect();
+        if check_and_mark_tear_out_in(sec_raw, &snap) {
+            return Some(snap);
         }
-        let dragging = wait_is_tab_tear_drag(secondary);
+        let fg_was_cabinet = tracker()
+            .lock()
+            .map(|tr| tr.last_fg_cabinet.is_some())
+            .unwrap_or(false);
+        let dragging = wait_is_tab_tear_drag(secondary, fg_was_cabinet);
         if should_bypass_merge(false, dragging, tabs) {
             if dragging {
                 mark_detached(sec_raw);
+                let post_drag = snapshot_cabinet_tabs();
                 if let Ok(mut tr) = tracker().lock() {
-                    tr.admit(sec_raw, &snapshot_cabinet_tabs(), Instant::now());
+                    tr.admit(sec_raw, &post_drag, Instant::now());
                 }
+                return Some(post_drag);
             }
-            return;
+            return None;
         }
+        initial_cabs = Some(cabs_full);
     }
 
-    let cabs = enum_cabinets();
+    let cabs_full = initial_cabs.unwrap_or_else(enum_cabinets_with_tabs);
+    let cabs: Vec<(isize, bool, usize)> = cabs_full.iter().map(|(h, iconic, t)| (*h, *iconic, t.len())).collect();
     let Some(primary_raw) = pick_primary_window(&cabs, sec_raw) else {
         // This is the only File Explorer window: remember it so later tab tear-outs can compare against it.
+        let snap: HashMap<isize, Vec<isize>> = cabs_full.into_iter().map(|(h, _, t)| (h, t)).collect();
         if let Ok(mut tr) = tracker().lock() {
             let now = Instant::now();
-            tr.admit(sec_raw, &snapshot_cabinet_tabs(), now);
+            tr.admit(sec_raw, &snap, now);
             tr.last_fg_cabinet = Some(sec_raw);
             FG_IS_CABINET.store(true, Ordering::Release);
         }
-        return;
+        return Some(snap);
     };
     let primary = HWND(primary_raw as *mut _);
 
     // Wait for the newly spawned Explorer window to register its PIDL in IShellWindows.
-    let Some(src) = wait_for_location(secondary, Duration::from_millis(2500)) else {
-        return;
+    let Some(src) = wait_for_location(secondary, Duration::from_millis(2500), cached_sw) else {
+        return None;
     };
 
     // Re-check tear-out AFTER waiting in case Explorer created `secondary` right before
     // removing the torn-off tab from its source window.
     if !ignore_bypass {
-        if shell_tab_children(secondary).len() > 1 {
+        let post_wait_snap = snapshot_cabinet_tabs();
+        if post_wait_snap.get(&sec_raw).is_some_and(|t| t.len() > 1) {
             mark_detached(sec_raw);
             if let Ok(mut tr) = tracker().lock() {
-                tr.admit(sec_raw, &snapshot_cabinet_tabs(), Instant::now());
+                tr.admit(sec_raw, &post_wait_snap, Instant::now());
             }
-            return;
+            return Some(post_wait_snap);
         }
-        if check_and_mark_tear_out(sec_raw) {
-            return;
+        if check_and_mark_tear_out_in(sec_raw, &post_wait_snap) {
+            return Some(post_wait_snap);
         }
     }
 
@@ -1077,17 +2080,21 @@ fn merge_window(secondary: HWND, ignore_bypass: bool) {
         s.suppress(primary_raw, now, Duration::from_secs(3));
     }
 
-    if open_location_in_primary(primary, &src, false) {
-        close_cabinet_completely(secondary);
+    if open_location_in_primary(primary, &src, true, Some(secondary), cached_sw) {
+        if unsafe { IsWindow(Some(secondary)).as_bool() } {
+            close_cabinet_completely(secondary);
+        }
         util::focus_window(primary);
     }
+    let post_snap = snapshot_cabinet_tabs();
     if let Ok(mut tr) = tracker().lock() {
         let now = Instant::now();
-        tr.admit(primary_raw, &snapshot_cabinet_tabs(), now);
+        tr.admit(primary_raw, &post_snap, now);
         tr.recent_loss.clear();
         tr.last_fg_cabinet = Some(primary_raw);
         FG_IS_CABINET.store(true, Ordering::Release);
     }
+    Some(post_snap)
 }
 
 #[cfg(test)]
@@ -1215,5 +2222,95 @@ mod tests {
         assert!(should_forward_fg_to_explorer_worker(true, false));
         assert!(should_forward_fg_to_explorer_worker(false, true));
         assert!(should_forward_fg_to_explorer_worker(true, true));
+    }
+
+    #[test]
+    fn uia_tab_candidates_prioritize_exact_name_then_prefix_then_index() {
+        let tabs = vec![
+            "Hồ sơ máy 3600A".to_string(),
+            "19. Healthsky".to_string(),
+            "so giá".to_string(),
+        ];
+        // Exact name match wins even if index differs from ShellTabWindowClass order
+        assert_eq!(pick_uia_tab_candidates(&tabs, "19. Healthsky", 2), vec![1, 2]);
+        // Duplicate folder names: preferred index comes first, then remaining matches
+        let dupes = vec!["docs".to_string(), "so giá".to_string(), "Docs".to_string()];
+        assert_eq!(pick_uia_tab_candidates(&dupes, "docs", 2), vec![2, 0]);
+        // Suffix variant still matches via prefix
+        let suffixed = vec!["19. Healthsky - File Explorer".to_string(), "so giá".to_string()];
+        assert_eq!(pick_uia_tab_candidates(&suffixed, "19. Healthsky", 1), vec![0, 1]);
+    }
+
+    #[test]
+    fn folder_path_normalization_matches_cross_namespace_and_casing() {
+        assert_eq!(
+            normalize_fs_path(r"\\?\C:\Users\N5\OneDrive\Desktop\so giá\"),
+            normalize_fs_path(r"c:/users/n5/onedrive/desktop/so giá")
+        );
+        assert_eq!(normalize_fs_path(r"C:\"), r"c:\");
+        assert!(same_folder_keys(
+            Some(r"C:\Users\N5\OneDrive\Desktop\so giá"),
+            Some(r"c:\users\n5\onedrive\desktop\so giá\"),
+            Some(r"Desktop\so giá"),
+            Some(r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\Desktop\so giá"),
+        ));
+        assert!(!same_folder_keys(
+            Some(r"C:\Users\N5\OneDrive\Desktop\so giá"),
+            Some(r"C:\Users\N5\OneDrive\Desktop\pap"),
+            None,
+            None,
+        ));
+        // Virtual non-filesystem folders match via parsing name
+        assert!(same_folder_keys(
+            None,
+            None,
+            Some("::{645FF040-5081-101B-9F08-00AA002F954E}"),
+            Some("::{645ff040-5081-101b-9f08-00aa002f954e}"),
+        ));
+    }
+
+    #[test]
+    fn active_tab_detection_uses_topmost_zorder_tab_not_ws_visible() {
+        assert!(is_tab_hwnd_active_in_zorder(&[300, 100, 200], 300));
+        assert!(!is_tab_hwnd_active_in_zorder(&[300, 100, 200], 100));
+        assert!(!is_tab_hwnd_active_in_zorder(&[], 100));
+    }
+
+    #[test]
+    fn tear_drag_motion_requires_both_window_and_cursor_movement() {
+        let w0 = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        let w_moved = RECT { left: 260, top: 200, right: 1060, bottom: 800 };
+        let c0 = POINT { x: 400, y: 300 };
+        let c_still = POINT { x: 405, y: 302 };
+        let c_moved = POINT { x: 560, y: 400 };
+        // Windows 11 cascading a newly opened window while cursor sits on Desktop icon -> NOT a drag
+        assert!(!is_genuine_tear_drag_motion(w0, w_moved, c0, c_still));
+        // Cursor moved slightly without window moving -> NOT a drag
+        assert!(!is_genuine_tear_drag_motion(w0, w0, c0, c_moved));
+        // Both window and cursor moved together -> genuine tear-out drag
+        assert!(is_genuine_tear_drag_motion(w0, w_moved, c0, c_moved));
+    }
+
+    #[test]
+    fn cookie_probe_order_prioritizes_new_cookies_then_early_then_history() {
+        let skip = HashSet::from([1, 80]);
+        // Initial scan (last_max = 0, new_max = 10): descending 9..2, skipping 1
+        assert_eq!(build_cookie_probe_order(0, 10, &skip, 100), vec![9, 8, 7, 6, 5, 4, 3, 2]);
+        // Incremental scan after new tabs opened (last_max = 80, new_max = 83):
+        // 1. Fresh range descending: 82, 81 (80 skipped)
+        // 2. Early boot range: 2..64 (1 skipped)
+        // 3. Historical range descending: 79..64
+        let order = build_cookie_probe_order(80, 83, &skip, 10);
+        assert_eq!(order, vec![82, 81, 2, 3, 4, 5, 6, 7, 8, 9]);
+        // Empty / invalid bounds
+        assert!(build_cookie_probe_order(0, 1, &skip, 100).is_empty());
+        assert!(build_cookie_probe_order(0, 50, &skip, 0).is_empty());
+    }
+
+    #[test]
+    fn normalized_leaf_extracts_final_folder_segment() {
+        assert_eq!(normalized_leaf(r"c:\users\n5\onedrive\desktop\so giá"), "so giá");
+        assert_eq!(normalized_leaf(r"d:\code\xtender"), "xtender");
+        assert_eq!(normalized_leaf("single"), "single");
     }
 }
