@@ -35,6 +35,25 @@ use crate::theme;
 use crate::util::{self, DOCK_HWND, MENUBAR_HWND, WM_APP_REFRESH, WM_APP_RELOAD};
 
 const T_APPLY: usize = 1;
+// Task Manager page layout (logical px)
+const HEADER_H: f32 = 56.0;
+const CARD_H_DESC: f32 = 64.0;
+const CARD_H_PLAIN: f32 = 48.0;
+const CARD_GAP: f32 = 2.0;
+const SECTION_TOP: f32 = 28.0;
+const SECTION_BOTTOM: f32 = 8.0;
+
+/// Command-bar buttons on the right of a page header (only existing actions).
+fn header_commands(tab: Tab, active: bool) -> Vec<(char, &'static str, Act)> {
+    match tab {
+        Tab::Overview => vec![
+            if active { ('\u{E7E8}', "Tạm tắt WinDock", Act::MasterToggle) } else { ('\u{E768}', "Bật WinDock", Act::MasterToggle) },
+            ('\u{E72C}', "Khởi động lại", Act::Restart),
+        ],
+        _ => vec![],
+    }
+}
+
 /// Hover delay before a compact NavigationView item shows its name.
 const T_NAV_TIP: usize = 2;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
@@ -119,6 +138,7 @@ impl Tab {
         }
     }
 
+    #[allow(dead_code)] // indexed by search (Task 7)
     fn subtitle(self) -> &'static str {
         match self {
             Tab::Overview => "Trạng thái WinDock, khởi động cùng Windows và tích hợp hệ thống",
@@ -241,6 +261,8 @@ struct Hot {
 enum HoverTarget {
     Sidebar(usize),
     Content(usize),
+    /// A command-bar button in the fixed page header.
+    Header(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -269,6 +291,8 @@ struct Settings {
     rows: Vec<Row>,
     sidebar_hots: Vec<Hot>,
     content_hots: Vec<Hot>,
+    /// Command-bar buttons of the fixed page header (body coordinates, not scrolled).
+    header_hots: Vec<Hot>,
     hover: Option<HoverTarget>,
     tracking: bool,
     slider: Option<Field>,
@@ -488,6 +512,7 @@ fn open_at(initial_tab: Option<Tab>) {
             rows: vec![],
             sidebar_hots: vec![],
             content_hots: vec![],
+            header_hots: vec![],
             hover: None,
             tracking: false,
             slider: None,
@@ -753,9 +778,10 @@ impl Settings {
         impl Lay {
             fn section(&mut self, title: impl Into<String>) {
                 if !self.rows.is_empty() {
-                    self.y += 14.0 * self.s;
+                    // 28px above a group (the previous card already added its 2px gap)
+                    self.y += ((SECTION_TOP - CARD_GAP) * self.s).round();
                 }
-                let h = 28.0 * self.s;
+                let h = (20.0 * self.s).round();
                 self.rows.push(Row {
                     kind: Kind::Section(title.into()),
                     icon: None,
@@ -764,15 +790,17 @@ impl Settings {
                     y: self.y,
                     h,
                 });
-                self.y += h + 4.0 * self.s;
+                self.y += h + (SECTION_BOTTOM * self.s).round();
             }
-            fn card(&mut self, kind: Kind, icon: Option<char>, label: &str, sub: &str, h: f32) {
-                let hp = h * self.s;
+            /// WinUI SettingsCard: 64px with a description, 48px without, 2px apart.
+            fn card(&mut self, kind: Kind, icon: Option<char>, label: &str, sub: &str, _h: f32) {
+                let base = if sub.is_empty() { CARD_H_PLAIN } else { CARD_H_DESC };
+                let hp = (base * self.s).round();
                 self.rows.push(Row { kind, icon, label: label.into(), sub: sub.into(), y: self.y, h: hp });
-                self.y += hp + 4.0 * self.s;
+                self.y += hp + (CARD_GAP * self.s).round();
             }
         }
-        let mut lay = Lay { rows: vec![], y: 92.0 * s, s };
+        let mut lay = Lay { rows: vec![], y: (HEADER_H * s).round(), s };
 
         match self.tab {
             Tab::Overview => {}
@@ -1072,6 +1100,9 @@ impl Settings {
             self.render_detail_rows(&mut pm, cx, cw, accent, hovered_content, &mut content_hots);
         }
 
+        // 2b) Fixed Task Manager command bar: page title + commands; content scrolls under it.
+        self.render_header(&mut pm, sb_w, cx, cw, active, accent);
+
         // Subtle Windows 11 thin scrollbar on right edge
         if self.content_h > h as f32 {
             let frac = h as f32 / self.content_h;
@@ -1144,6 +1175,70 @@ impl Settings {
         }
     }
 
+    /// Fixed command-bar header (Task Manager): the page title (Subtitle 20 SemiBold) and the
+    /// page's command buttons on the right. Repaints the layer strip so scrolled content
+    /// disappears under it.
+    fn render_header(&mut self, pm: &mut Pixmap, sb_w: f32, cx: f32, cw: f32, active: bool, accent: Rgba) {
+        let s = self.scale;
+        let fonts = gfx::fonts();
+        let w = pm.width() as f32;
+        let hh = (HEADER_H * s).round();
+        // Clear the strip, then repaint the layer (rounded top-left corner + top/left edge).
+        let mut clear = tiny_skia::Paint::default();
+        clear.blend_mode = tiny_skia::BlendMode::Clear;
+        if let Some(r) = tiny_skia::Rect::from_xywh(sb_w, 0.0, (w - sb_w).max(1.0), hh) {
+            pm.fill_rect(r, &clear, tiny_skia::Transform::identity(), None);
+        }
+        if !self.mica {
+            gfx::fill_rect(pm, sb_w, 0.0, w - sb_w, hh, BASE_BG_FALLBACK);
+        }
+        let layer_bg = if self.mica { LAYER_BG } else { LAYER_BG_FALLBACK };
+        let r = 8.0 * s;
+        if let Some(p) = gfx::rounded_rect_corners(sb_w, 0.0, (w - sb_w).max(1.0), hh, r, 0.0, 0.0, 0.0) {
+            gfx::fill_path(pm, &p, layer_bg);
+        }
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(sb_w + 0.5, hh);
+        pb.line_to(sb_w + 0.5, r);
+        pb.quad_to(sb_w + 0.5, 0.5, sb_w + r, 0.5);
+        pb.line_to(w, 0.5);
+        if let Some(edge) = pb.finish() {
+            gfx::stroke_path(pm, &edge, LAYER_BORDER, 1.0);
+        }
+        // Title
+        let tfs = (theme::FS_SUBTITLE * s).round();
+        let mid = hh / 2.0;
+        gfx::draw_text(pm, &fonts.bold, tfs, cx, (mid + tfs * 0.35).round(), self.tab.title(), TEXT);
+        // Commands, right-aligned: icon 16 + label 14, 32px tall, transparent until hover
+        let hovered = match self.hover {
+            Some(HoverTarget::Header(i)) => Some(i),
+            _ => None,
+        };
+        let fs = (theme::FS_BODY * s).round();
+        let isz = (theme::ICON_SIZE * s).round();
+        let bh = (32.0 * s).round();
+        let mut right = cx + cw;
+        let mut hots = vec![];
+        let cmds = header_commands(self.tab, active);
+        for (k, (glyph, label, act)) in cmds.into_iter().enumerate().rev() {
+            let bw = (12.0 * s + isz + 8.0 * s + gfx::text_width(&fonts.regular, fs, label) + 12.0 * s).round();
+            let bx = right - bw;
+            let by = (mid - bh / 2.0).round();
+            if hovered == Some(k) {
+                gfx::fill_rrect(pm, bx, by, bw, bh, theme::RADIUS_CONTROL * s, theme::FILL_SUBTLE_HOVER);
+            }
+            if let Some(icons) = &fonts.icons {
+                gfx::draw_glyph_centered(pm, icons, isz, glyph, bx + 12.0 * s + isz / 2.0, mid, TEXT);
+            }
+            gfx::draw_text(pm, &fonts.regular, fs, bx + 12.0 * s + isz + 8.0 * s, (mid + fs * 0.35).round(), label, TEXT);
+            hots.push((k, Hot { rect: (bx, by, bw, bh), act }));
+            right = bx - 4.0 * s;
+        }
+        hots.sort_by_key(|(k, _)| *k);
+        self.header_hots = hots.into_iter().map(|(_, h)| h).collect();
+        let _ = accent;
+    }
+
     /// Title text right edge and search box rect for the current window width.
     fn title_layout(&self) -> (settings_frame::FrameMetrics, Option<(f32, f32, f32, f32)>) {
         let m = settings_frame::frame_metrics(self.scale);
@@ -1210,17 +1305,13 @@ impl Settings {
         let s = self.scale;
         let fonts = gfx::fonts();
         let off = -self.scroll;
-        let fs = (13.5 * s).round();
-        let fs_sub = (11.5 * s).round();
+        let fs = (theme::FS_BODY * s).round();
+        let fs_sub = (theme::FS_CAPTION * s).round();
         let card_title_fs = (16.5 * s).round();
 
-        // Page Title ("Tổng quan") — Segoe UI Variable Display SemiBold
-        let title_fs = (24.0 * s).round();
-        let title_y0 = 20.0 * s;
-        gfx::draw_text(pm, &fonts.display, title_fs, cx, title_y0 + off + title_fs, self.tab.title(), TEXT);
-
+        // The page title lives in the fixed command-bar header (see `render`).
         // ---- Top Hero Summary Strip (mirrors Windows 11 Settings Home header strip)
-        let hero_y0 = 68.0 * s;
+        let hero_y0 = (HEADER_H * s).round() + 4.0 * s;
         let hero_h = 68.0 * s;
         let hero_y = hero_y0 + off;
         let thumb_w = 108.0 * s;
@@ -1560,16 +1651,11 @@ impl Settings {
         let s = self.scale;
         let fonts = gfx::fonts();
         let off = -self.scroll;
-        let fs = (13.5 * s).round();
-        let fs_sub = (11.5 * s).round();
-        let fs_sec = (13.5 * s).round();
+        let fs = (theme::FS_BODY * s).round();
+        let fs_sub = (theme::FS_CAPTION * s).round();
+        let fs_sec = (theme::FS_BODY * s).round();
 
-        // Tab Header — Segoe UI Variable Display SemiBold
-        let hy = 20.0 * s + off;
-        let title_fs = (24.0 * s).round();
-        gfx::draw_text(pm, &fonts.display, title_fs, cx, hy + title_fs, self.tab.title(), TEXT);
-        let sub_t = gfx::fit_text(&fonts.regular, fs_sub, self.tab.subtitle(), cw);
-        gfx::draw_text(pm, &fonts.regular, fs_sub, cx, hy + title_fs + 22.0 * s, &sub_t, TEXT_MUTED);
+        // The page title lives in the fixed command-bar header (see `render`).
 
         let view_h = pm.height() as f32;
         for row in &self.rows {
@@ -1584,7 +1670,7 @@ impl Settings {
             let right = cx + cw - 18.0 * s;
 
             if let Kind::Section(title) = &row.kind {
-                gfx::draw_text(pm, &fonts.bold, fs_sec, cx + 2.0 * s, y + rh - 6.0 * s, title, TEXT);
+                gfx::draw_text(pm, &fonts.bold, fs_sec, cx, (y + rh * 0.5 + fs_sec * 0.35).round(), title, TEXT);
                 continue;
             }
 
@@ -1596,19 +1682,19 @@ impl Settings {
             };
 
             // Independent Windows 11 SettingsCard
-            let card_r = 6.0 * s;
-            let bg = if row_hovered { CARD_HOVER } else { CARD_BG };
+            let card_r = theme::RADIUS_CONTROL * s;
+            let bg = if row_hovered { CARD_HOVER } else { theme::FILL_CARD };
             if let Some(p) = gfx::rounded_rect(cx + 0.5, y + 0.5, cw - 1.0, rh - 1.0, card_r) {
                 gfx::fill_path(pm, &p, bg);
-                gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
+                gfx::stroke_path(pm, &p, theme::STROKE_CARD, 1.0);
             }
 
             // Leading icon (or custom app icon for Tray/Pin)
             let mut text_x = cx + 18.0 * s;
             if let Some(glyph) = row.icon {
                 if let Some(icons) = &fonts.icons {
-                    let ic_col = if matches!(row.kind, Kind::MonitorInfo(_)) { accent } else { TEXT_SEC };
-                    gfx::draw_glyph_centered(pm, icons, (17.0 * s).round(), glyph, cx + 28.0 * s, mid, ic_col);
+                    let ic_col = if matches!(row.kind, Kind::MonitorInfo(_)) { accent } else { TEXT };
+                    gfx::draw_glyph_centered(pm, icons, (theme::ICON_SIZE * s).round(), glyph, cx + 24.0 * s, mid, ic_col);
                 }
                 text_x = cx + 52.0 * s;
             }
@@ -1622,7 +1708,7 @@ impl Settings {
                     let t = gfx::fit_text(&fonts.regular, fs, &row.label, max_w);
                     gfx::draw_text(pm, &fonts.regular, fs, x, mid - 3.0 * s, &t, TEXT);
                     let t = gfx::fit_text(&fonts.regular, fs_sub, &row.sub, max_w);
-                    gfx::draw_text(pm, &fonts.regular, fs_sub, x, mid + fs_sub + 2.5 * s, &t, TEXT_MUTED);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, x, mid + fs_sub + 2.5 * s, &t, theme::TEXT_SECONDARY);
                 }
             };
 
@@ -1638,8 +1724,8 @@ impl Settings {
                     let on = self.toggle_value(f);
                     draw_win11_switch(pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, accent);
                     let lbl = if on { "Bật" } else { "Tắt" };
-                    let lw = gfx::text_width(&fonts.regular, fs_sub, lbl);
-                    gfx::draw_text(pm, &fonts.regular, fs_sub, right - 50.0 * s - lw, mid + fs_sub * 0.35, lbl, TEXT_SEC);
+                    let lw = gfx::text_width(&fonts.regular, fs, lbl);
+                    gfx::draw_text(pm, &fonts.regular, fs, right - 52.0 * s - lw, mid + fs * 0.35, lbl, TEXT);
                     hots.push(Hot { rect: (cx, row.y, cw, rh), act: Act::Toggle(f) });
                 }
                 Kind::Slider(f) => {
@@ -1655,20 +1741,21 @@ impl Settings {
                     gfx::fill_rrect(pm, tx, mid - 2.0 * s, track_w, 4.0 * s, 2.0 * s, [255, 255, 255, 58]);
                     gfx::fill_rrect(pm, tx, mid - 2.0 * s, track_w * t, 4.0 * s, 2.0 * s, accent);
                     let kx = tx + track_w * t;
-                    gfx::fill_circle(pm, kx, mid, 9.5 * s, [69, 69, 69, 255]);
-                    if let Some(p) = gfx::rounded_rect(kx - 9.5 * s, mid - 9.5 * s, 19.0 * s, 19.0 * s, 9.5 * s) {
-                        gfx::stroke_path(pm, &p, [255, 255, 255, 28], 1.0);
+                    // WinUI Slider thumb: 20px ring + 12px accent dot (14px on hover / drag)
+                    gfx::fill_circle(pm, kx, mid, 10.0 * s, [69, 69, 69, 255]);
+                    if let Some(p) = gfx::rounded_rect(kx - 10.0 * s, mid - 10.0 * s, 20.0 * s, 20.0 * s, 10.0 * s) {
+                        gfx::stroke_path(pm, &p, theme::STROKE_CONTROL, 1.0);
                     }
-                    gfx::fill_circle(pm, kx, mid, if active_knob { 6.2 * s } else { 5.0 * s }, accent);
+                    gfx::fill_circle(pm, kx, mid, if active_knob { 7.0 * s } else { 6.0 * s }, accent);
                     let vt = self.value_text(f);
-                    let vw = gfx::text_width(&fonts.regular, fs_sub, &vt);
-                    gfx::draw_text(pm, &fonts.regular, fs_sub, tx - 16.0 * s - vw, mid + fs_sub * 0.35, &vt, TEXT_SEC);
+                    let vw = gfx::text_width(&fonts.regular, fs, &vt);
+                    gfx::draw_text(pm, &fonts.regular, fs, tx - 16.0 * s - vw, mid + fs * 0.35, &vt, theme::TEXT_SECONDARY);
                     hots.push(Hot { rect: (tx - 12.0 * s, row.y, track_w + 24.0 * s, rh), act: Act::Slider(f) });
                 }
                 Kind::Choice(f) => {
                     let f = *f;
                     let txt = self.choice_text(f);
-                    let bw = (gfx::text_width(&fonts.regular, fs_sub, &txt) + 44.0 * s).max(165.0 * s).min(cw * 0.46);
+                    let bw = (gfx::text_width(&fonts.regular, fs, &txt) + 48.0 * s).max(165.0 * s).min(cw * 0.46);
                     draw_label(pm, text_x, right - text_x - bw - 18.0 * s);
                     let (bx, bh) = (right - bw, 32.0 * s);
                     let by = mid - bh / 2.0;
@@ -1796,6 +1883,14 @@ impl Settings {
             return None;
         }
         let (sb_w, _, _) = pane_geometry(self.w as f32, self.scale, self.nav_compact);
+        // The fixed command bar covers the top of the content: only its buttons are clickable there.
+        if x >= sb_w && y < (HEADER_H * self.scale).round() {
+            return self
+                .header_hots
+                .iter()
+                .position(|h| x >= h.rect.0 && x < h.rect.0 + h.rect.2 && y >= h.rect.1 && y < h.rect.1 + h.rect.3)
+                .map(HoverTarget::Header);
+        }
         if x < sb_w {
             return self
                 .sidebar_hots
@@ -1814,6 +1909,7 @@ impl Settings {
         match target {
             HoverTarget::Sidebar(i) => self.sidebar_hots.get(i).map(|h| h.act.clone()),
             HoverTarget::Content(i) => self.content_hots.get(i).map(|h| h.act.clone()),
+            HoverTarget::Header(i) => self.header_hots.get(i).map(|h| h.act.clone()),
         }
     }
 
@@ -1919,14 +2015,16 @@ fn draw_win11_button(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, la
 fn draw_win11_switch(pm: &mut Pixmap, tx: f32, mid: f32, tw: f32, th: f32, s: f32, on: bool, accent: Rgba) {
     let ty = mid - th / 2.0;
     if on {
+        // WinUI ToggleSwitch on: accent fill, 12px dark knob
         gfx::fill_rrect(pm, tx, ty, tw, th, th / 2.0, accent);
-        gfx::fill_circle(pm, tx + tw - th / 2.0, mid, (th * 0.30).max(5.5 * s), [18, 18, 18, 255]);
+        gfx::fill_circle(pm, tx + tw - th / 2.0, mid, 6.0 * s, [0, 0, 0, 230]);
     } else {
         if let Some(p) = gfx::rounded_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, th / 2.0) {
-            gfx::fill_path(pm, &p, [0, 0, 0, 36]);
-            gfx::stroke_path(pm, &p, [255, 255, 255, 145], 1.1 * s);
+            // WinUI ToggleSwitch off: 1px secondary stroke, 12px knob
+            gfx::fill_path(pm, &p, [0, 0, 0, 26]);
+            gfx::stroke_path(pm, &p, theme::TEXT_SECONDARY, 1.0 * s);
         }
-        gfx::fill_circle(pm, tx + th / 2.0, mid, (th * 0.28).max(5.0 * s), [255, 255, 255, 200]);
+        gfx::fill_circle(pm, tx + th / 2.0, mid, 6.0 * s, theme::TEXT_SECONDARY);
     }
 }
 
@@ -2584,6 +2682,64 @@ fn save_window_bounds(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Settings` without a window: default config, empty lists, rows built for `tab`.
+    pub(super) fn test_settings(tab: Tab, scale: f32) -> Settings {
+        let px = || Pixmap::new(1, 1).unwrap();
+        let mut s = Settings {
+            hwnd: HWND::default(),
+            mica: true,
+            cfg: Config::default(),
+            tab,
+            autostart: Autostart::Off,
+            start_menu_shortcut: false,
+            accent: [96, 205, 255, 255],
+            scale,
+            w: (1000.0 * scale) as i32,
+            h: (700.0 * scale) as i32,
+            scroll: 0.0,
+            content_h: 0.0,
+            rows: vec![],
+            sidebar_hots: vec![],
+            content_hots: vec![],
+            header_hots: vec![],
+            hover: None,
+            tracking: false,
+            slider: None,
+            pending_apply: false,
+            skip_next_activate: false,
+            pm: None,
+            body_pm: None,
+            title_icon: px(),
+            window_active: true,
+            search_hover: false,
+            nav_compact: false,
+            brand_icon: px(),
+            hicon_big: None,
+            hicon_small: None,
+            tray: vec![],
+            pins: vec![],
+            pins_sig: (vec![], 0),
+            monitors: vec![],
+        };
+        s.build();
+        s
+    }
+
+    #[test]
+    fn cards_use_winui_heights_and_gaps() {
+        let s = test_settings(Tab::Dock, 1.0);
+        let cards: Vec<&Row> = s.rows.iter().filter(|r| !matches!(r.kind, Kind::Section(_))).collect();
+        assert!(cards.iter().all(|r| r.h == 64.0 || r.h == 48.0));
+        assert_eq!(cards[1].y - (cards[0].y + cards[0].h), 2.0);
+        assert!(s.rows[0].y >= 56.0); // below the command bar
+    }
+
+    #[test]
+    fn header_commands_only_on_overview() {
+        assert_eq!(header_commands(Tab::Overview, true).len(), 2);
+        assert!(header_commands(Tab::Dock, true).is_empty());
+    }
 
     #[test]
     fn standby_apply_never_triggers_live_shell_side_effects() {
