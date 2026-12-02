@@ -42,6 +42,19 @@ const CARD_H_PLAIN: f32 = 48.0;
 const CARD_GAP: f32 = 2.0;
 const SECTION_TOP: f32 = 28.0;
 const SECTION_BOTTOM: f32 = 8.0;
+const TABLE_HEADER_H: f32 = 32.0;
+const TABLE_ROW_H: f32 = 40.0;
+
+/// Left edge of each table column: the first after a 16px inset, the second at 48% of
+/// the width, a third (controls) at the last 220px.
+fn table_columns(cx: f32, cw: f32, n: usize, s: f32) -> Vec<f32> {
+    let mut v = vec![cx + (16.0 * s).round(), cx + (cw * 0.48).round()];
+    if n > 2 {
+        v.push(cx + cw - (232.0 * s).round());
+    }
+    v.truncate(n.max(1));
+    v
+}
 
 /// Command-bar buttons on the right of a page header (only existing actions).
 fn header_commands(tab: Tab, active: bool) -> Vec<(char, &'static str, Act)> {
@@ -212,6 +225,8 @@ impl Field {
 #[derive(Clone, PartialEq, Debug)]
 enum Kind {
     Section(String),
+    /// Column titles of a Task Manager table.
+    TableHeader(Vec<&'static str>),
     Info(String),
     Toggle(Field),
     Slider(Field),
@@ -233,6 +248,8 @@ struct Row {
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     SelectTab(Tab),
+    /// Hover-only target (a table row): highlights, does nothing on click.
+    Noop,
     ToggleNav,
     MasterToggle,
     SetAutostart(Autostart),
@@ -792,6 +809,21 @@ impl Settings {
                 });
                 self.y += h + (SECTION_BOTTOM * self.s).round();
             }
+            /// Task Manager table header: column titles over a divider, 32px.
+            fn table_header(&mut self, cols: Vec<&'static str>) {
+                if !self.rows.is_empty() {
+                    self.y += ((SECTION_BOTTOM - CARD_GAP) * self.s).round();
+                }
+                let h = (TABLE_HEADER_H * self.s).round();
+                self.rows.push(Row { kind: Kind::TableHeader(cols), icon: None, label: String::new(), sub: String::new(), y: self.y, h });
+                self.y += h;
+            }
+            /// Task Manager table row, 40px, no gap.
+            fn table_row(&mut self, kind: Kind, label: &str, sub: &str) {
+                let h = (TABLE_ROW_H * self.s).round();
+                self.rows.push(Row { kind, icon: None, label: label.into(), sub: sub.into(), y: self.y, h });
+                self.y += h;
+            }
             /// WinUI SettingsCard: 64px with a description, 48px without, 2px apart.
             fn card(&mut self, kind: Kind, icon: Option<char>, label: &str, sub: &str, _h: f32) {
                 let base = if sub.is_empty() { CARD_H_PLAIN } else { CARD_H_DESC };
@@ -947,14 +979,14 @@ impl Settings {
                         52.0,
                     );
                 } else {
+                    lay.table_header(vec!["Tên", "Tiến trình", "Hiển thị"]);
                     for i in 0..self.tray.len() {
                         let (exe, tip, _) = &self.tray[i];
-                        lay.card(Kind::Tray(i), None, if tip.is_empty() { exe } else { tip }, exe, 58.0);
+                        lay.table_row(Kind::Tray(i), if tip.is_empty() { exe } else { tip }, exe);
                     }
                 }
             }
             Tab::Pins => {
-                lay.section(format!("Ứng dụng đã ghim ({})", self.pins.len()));
                 if self.pins.is_empty() {
                     lay.card(
                         Kind::Info("Chưa có ứng dụng nào được ghim — chuột phải vào icon trên Dock rồi chọn \"Giữ trong Dock\".".into()),
@@ -964,10 +996,11 @@ impl Settings {
                         58.0,
                     );
                 } else {
+                    lay.table_header(vec!["Tên", "Vị trí"]);
                     for i in 0..self.pins.len() {
                         let (path, name, loc, _) = &self.pins[i];
                         let sub = pin_subtitle(path, loc.as_deref());
-                        lay.card(Kind::Pin(i), None, name, &sub, 60.0);
+                        lay.table_row(Kind::Pin(i), name, &sub);
                     }
                 }
             }
@@ -1673,6 +1706,14 @@ impl Settings {
                 gfx::draw_text(pm, &fonts.bold, fs_sec, cx, (y + rh * 0.5 + fs_sec * 0.35).round(), title, TEXT);
                 continue;
             }
+            if let Kind::TableHeader(cols) = &row.kind {
+                let xs = table_columns(cx, cw, cols.len(), s);
+                for (k, c) in cols.iter().enumerate() {
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, xs[k], (mid + fs_sub * 0.35).round(), c, theme::TEXT_SECONDARY);
+                }
+                gfx::fill_rect(pm, cx, (y + rh - 1.0).round(), cw, 1.0, theme::DIVIDER);
+                continue;
+            }
 
             let row_hot_idx = hots.len();
             let row_hovered = match row.kind {
@@ -1681,10 +1722,11 @@ impl Settings {
                 _ => false,
             };
 
-            // Independent Windows 11 SettingsCard
+            // Independent Windows 11 SettingsCard (table rows have no box)
             let card_r = theme::RADIUS_CONTROL * s;
             let bg = if row_hovered { CARD_HOVER } else { theme::FILL_CARD };
-            if let Some(p) = gfx::rounded_rect(cx + 0.5, y + 0.5, cw - 1.0, rh - 1.0, card_r) {
+            let boxed = !matches!(row.kind, Kind::Pin(_) | Kind::Tray(_) | Kind::TableHeader(_));
+            if let (true, Some(p)) = (boxed, gfx::rounded_rect(cx + 0.5, y + 0.5, cw - 1.0, rh - 1.0, card_r)) {
                 gfx::fill_path(pm, &p, bg);
                 gfx::stroke_path(pm, &p, theme::STROKE_CARD, 1.0);
             }
@@ -1714,6 +1756,13 @@ impl Settings {
 
             match &row.kind {
                 Kind::Section(_) => {}
+                Kind::TableHeader(cols) => {
+                    let xs = table_columns(cx, cw, cols.len(), s);
+                    for (k, c) in cols.iter().enumerate() {
+                        gfx::draw_text(pm, &fonts.regular, fs_sub, xs[k], (mid + fs_sub * 0.35).round(), c, theme::TEXT_SECONDARY);
+                    }
+                    gfx::fill_rect(pm, cx, (y + rh - 1.0).round(), cw, 1.0, theme::DIVIDER);
+                }
                 Kind::Info(msg) => {
                     let t = gfx::fit_text(&fonts.regular, fs_sub, msg, cw - (text_x - cx) - 18.0 * s);
                     gfx::draw_text(pm, &fonts.regular, fs_sub, text_x, mid + fs_sub * 0.35, &t, TEXT_MUTED);
@@ -1776,62 +1825,51 @@ impl Settings {
                 Kind::Tray(i) => {
                     use crate::tray::{classify_exe, TrayPlacement};
                     let (exe, _, icon) = &self.tray[*i];
-                    let isz = (20.0 * s).round();
+                    let first = hots.len();
+                    let row_hovered = hovered_content.is_some_and(|h| h >= first && h < first + 4);
+                    let cols = table_columns(cx, cw, 3, s);
+                    if row_hovered {
+                        gfx::fill_rrect(pm, cx, y, cw, rh, theme::RADIUS_CONTROL * s, theme::FILL_SUBTLE_HOVER);
+                    }
+                    let isz = (theme::ICON_SIZE * s).round();
                     if let Some(img) = icon {
-                        gfx::draw_image(pm, img, cx + 18.0 * s, mid - isz / 2.0, isz, 1.0);
+                        gfx::draw_image(pm, img, cols[0], (mid - isz / 2.0).round(), isz, 1.0);
                     }
-                    let seg_w = (204.0 * s).min(cw * 0.44);
-                    let seg_h = 30.0 * s;
-                    let sx = right - seg_w;
-                    let sy = mid - seg_h / 2.0;
-                    let tx = cx + 18.0 * s + isz + 14.0 * s;
-                    draw_label(pm, tx, sx - tx - 14.0 * s);
+                    let name_x = cols[0] + isz + 12.0 * s;
+                    let t = gfx::fit_text(&fonts.regular, fs, &row.label, cols[1] - name_x - 12.0 * s);
+                    gfx::draw_text(pm, &fonts.regular, fs, name_x, mid + fs * 0.35, &t, TEXT);
+                    let t = gfx::fit_text(&fonts.regular, fs_sub, exe, cols[2] - cols[1] - 12.0 * s);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, cols[1], mid + fs_sub * 0.35, &t, theme::TEXT_SECONDARY);
 
-                    gfx::fill_rrect(pm, sx, sy, seg_w, seg_h, 5.0 * s, SEGMENT_WELL);
-                    if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, seg_w - 1.0, seg_h - 1.0, 5.0 * s) {
-                        gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
-                    }
+                    // Hiện / Thu gọn / Ẩn: compact segmented control in the last column
+                    let seg_w = (cx + cw - 12.0 * s) - cols[2];
+                    let seg_h = (28.0 * s).round();
+                    let sx = cols[2];
+                    let sy = (mid - seg_h / 2.0).round();
+                    gfx::fill_rrect(pm, sx, sy, seg_w, seg_h, theme::RADIUS_CONTROL * s, SEGMENT_WELL);
                     let cur = classify_exe(exe, &self.cfg.tray_hidden, &self.cfg.tray_overflow);
-                    let opts = [
-                        (TrayPlacement::Show, "Hiện"),
-                        (TrayPlacement::Overflow, "Thu gọn"),
-                        (TrayPlacement::Hidden, "Ẩn"),
-                    ];
+                    let opts = [(TrayPlacement::Show, "Hiện"), (TrayPlacement::Overflow, "Thu gọn"), (TrayPlacement::Hidden, "Ẩn")];
                     let bw = seg_w / 3.0;
                     for (k, (state, label)) in opts.into_iter().enumerate() {
                         let bx = sx + k as f32 * bw;
-                        let hi_idx = hots.len();
-                        let hovered = hovered_content == Some(hi_idx);
+                        let hovered = hovered_content == Some(hots.len());
                         let selected = cur == state;
                         if selected {
-                            gfx::fill_rrect(pm, bx + 2.0 * s, sy + 2.0 * s, bw - 4.0 * s, seg_h - 4.0 * s, 4.0 * s, CONTROL_HOVER);
-                            gfx::fill_rrect(pm, bx + bw * 0.28, sy + seg_h - 4.0 * s, bw * 0.44, 2.0 * s, 1.0 * s, accent);
+                            gfx::fill_rrect(pm, bx + 2.0 * s, sy + 2.0 * s, bw - 4.0 * s, seg_h - 4.0 * s, theme::RADIUS_CONTROL * s, theme::FILL_CONTROL_HOVER);
+                            gfx::fill_rrect(pm, bx + bw * 0.3, sy + seg_h - 4.0 * s, bw * 0.4, 2.0 * s, 1.0 * s, accent);
                         } else if hovered {
-                            gfx::fill_rrect(pm, bx + 2.0 * s, sy + 2.0 * s, bw - 4.0 * s, seg_h - 4.0 * s, 4.0 * s, [255, 255, 255, 10]);
+                            gfx::fill_rrect(pm, bx + 2.0 * s, sy + 2.0 * s, bw - 4.0 * s, seg_h - 4.0 * s, theme::RADIUS_CONTROL * s, theme::FILL_SUBTLE_HOVER);
                         }
-                        let col = if selected { TEXT } else { TEXT_SEC };
-                        let font = if selected { &fonts.bold } else { &fonts.regular };
-                        let lw = gfx::text_width(font, fs_sub, label);
-                        gfx::draw_text(pm, font, fs_sub, bx + (bw - lw) / 2.0, mid + fs_sub * 0.35, label, col);
-                        hots.push(Hot {
-                            rect: (bx, sy - off, bw, seg_h),
-                            act: Act::SetTrayState(exe.clone(), state),
-                        });
+                        let col = if selected { TEXT } else { theme::TEXT_SECONDARY };
+                        let lw = gfx::text_width(&fonts.regular, fs_sub, label);
+                        gfx::draw_text(pm, &fonts.regular, fs_sub, bx + (bw - lw) / 2.0, mid + fs_sub * 0.35, label, col);
+                        hots.push(Hot { rect: (bx, sy - off, bw, seg_h), act: Act::SetTrayState(exe.clone(), state) });
                     }
+                    hots.push(Hot { rect: (cx, row.y, cw, rh), act: Act::Noop });
                 }
                 Kind::Pin(i) => {
                     let i = *i;
-                    let isz = (24.0 * s).round();
-                    if let Some(set) = &self.pins[i].3 {
-                        gfx::draw_image(pm, set.best_for(isz), cx + 18.0 * s, mid - isz / 2.0, isz, 1.0);
-                    }
                     let has_loc = self.pins[i].2.is_some();
-                    let bs = 30.0 * s;
-                    let gap = 6.0 * s;
-                    let btn_count = if has_loc { 4 } else { 3 };
-                    let tx = cx + 18.0 * s + isz + 14.0 * s;
-                    draw_label(pm, tx, right - tx - btn_count as f32 * (bs + gap) - 10.0 * s);
-
                     let mut btns: Vec<(char, Act, bool)> = vec![
                         ('\u{E70E}', Act::PinMove(i, -1), i == 0),
                         ('\u{E70D}', Act::PinMove(i, 1), i + 1 == self.pins.len()),
@@ -1840,34 +1878,50 @@ impl Settings {
                         btns.push(('\u{E8DA}', Act::PinOpenLocation(i), false));
                     }
                     btns.push(('\u{E711}', Act::PinRemove(i), false));
+                    let first = hots.len();
+                    let n_hots = btns.iter().filter(|b| !b.2).count() + 1;
+                    let row_hovered = hovered_content.is_some_and(|h| h >= first && h < first + n_hots);
+                    let cols = table_columns(cx, cw, 2, s);
+                    if row_hovered {
+                        gfx::fill_rrect(pm, cx, y, cw, rh, theme::RADIUS_CONTROL * s, theme::FILL_SUBTLE_HOVER);
+                    }
+                    let isz = (theme::ICON_SIZE * s).round();
+                    if let Some(set) = &self.pins[i].3 {
+                        gfx::draw_image(pm, set.best_for(isz), cols[0], (mid - isz / 2.0).round(), isz, 1.0);
+                    }
+                    let name_x = cols[0] + isz + 12.0 * s;
+                    let t = gfx::fit_text(&fonts.regular, fs, &row.label, cols[1] - name_x - 12.0 * s);
+                    gfx::draw_text(pm, &fonts.regular, fs, name_x, mid + fs * 0.35, &t, TEXT);
 
+                    // Row actions (32px subtle buttons) appear on hover, over the end of the path column
+                    let bs = (32.0 * s).round();
+                    let gap = (4.0 * s).round();
+                    let actions_w = btns.len() as f32 * (bs + gap);
+                    let path_w = (cx + cw - 12.0 * s) - cols[1] - if row_hovered { actions_w } else { 0.0 };
+                    let t = gfx::fit_text(&fonts.regular, fs_sub, &row.sub, path_w);
+                    gfx::draw_text(pm, &fonts.regular, fs_sub, cols[1], mid + fs_sub * 0.35, &t, theme::TEXT_SECONDARY);
                     let total_b = btns.len();
                     for (k, (g, act, disabled)) in btns.into_iter().enumerate() {
-                        let bx = right - bs * (total_b - k) as f32 - gap * (total_b - 1 - k) as f32;
-                        let by = mid - bs / 2.0;
-                        let hi_idx = hots.len();
-                        let hovered = !disabled && hovered_content == Some(hi_idx);
-                        let bg = if disabled {
-                            [255, 255, 255, 8]
-                        } else if hovered {
-                            CONTROL_HOVER
-                        } else {
-                            CONTROL_BG
-                        };
-                        if let Some(p) = gfx::rounded_rect(bx + 0.5, by + 0.5, bs - 1.0, bs - 1.0, 4.0 * s) {
-                            gfx::fill_path(pm, &p, bg);
-                            if !disabled {
-                                gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
+                        let bx = cx + cw - 8.0 * s - (bs + gap) * (total_b - k) as f32 + gap;
+                        let by = (mid - bs / 2.0).round();
+                        if !disabled {
+                            let hovered = hovered_content == Some(hots.len());
+                            if row_hovered {
+                                if hovered {
+                                    gfx::fill_rrect(pm, bx, by, bs, bs, theme::RADIUS_CONTROL * s, theme::FILL_CONTROL_HOVER);
+                                }
+                                if let Some(icons) = &fonts.icons {
+                                    gfx::draw_glyph_centered(pm, icons, (theme::CHEVRON_SIZE * s).round(), g, bx + bs / 2.0, mid, TEXT);
+                                }
+                            }
+                            hots.push(Hot { rect: (bx, by - off, bs, bs), act });
+                        } else if row_hovered {
+                            if let Some(icons) = &fonts.icons {
+                                gfx::draw_glyph_centered(pm, icons, (theme::CHEVRON_SIZE * s).round(), g, bx + bs / 2.0, mid, theme::TEXT_DISABLED);
                             }
                         }
-                        let col = if disabled { [255, 255, 255, 50] } else { TEXT };
-                        if let Some(icons) = &fonts.icons {
-                            gfx::draw_glyph_centered(pm, icons, (11.5 * s).round(), g, bx + bs / 2.0, mid, col);
-                        }
-                        if !disabled {
-                            hots.push(Hot { rect: (bx, by - off, bs, bs), act });
-                        }
                     }
+                    hots.push(Hot { rect: (cx, row.y, cw, rh), act: Act::Noop });
                 }
                 Kind::MonitorInfo(_) => {
                     draw_label(pm, text_x, right - text_x);
@@ -2094,6 +2148,7 @@ fn run(act: Act, hwnd: HWND, x: f32) {
         Act::SelectTab(tab) => {
             with(|s| s.select_tab(tab));
         }
+        Act::Noop => {}
         Act::ToggleNav => {
             with(|s| {
                 s.nav_compact = !s.nav_compact;
@@ -2458,7 +2513,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if matches!(h, Some(HoverTarget::Sidebar(_))) && settings_frame::nav_geometry(s.w as f32, s.scale, s.nav_compact).compact {
                         SetTimer(Some(hwnd), T_NAV_TIP, 500, None);
                     }
-                    let cursor = if h.is_some() { IDC_HAND } else { IDC_ARROW };
+                    let clickable = h.and_then(|t| s.act_for(t)).is_some_and(|a| a != Act::Noop);
+                    let cursor = if clickable { IDC_HAND } else { IDC_ARROW };
                     SetCursor(LoadCursorW(None, cursor).ok());
                     s.render();
                 }
@@ -2480,7 +2536,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let hand = with(|s| s.hover.is_some()).unwrap_or(false);
+            let hand = with(|s| s.hover.and_then(|t| s.act_for(t)).is_some_and(|a| a != Act::Noop)).unwrap_or(false);
             if (lp.0 & 0xFFFF) as u32 == HTCLIENT {
                 SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
                 return LRESULT(1);
@@ -2733,6 +2789,22 @@ mod tests {
         assert!(cards.iter().all(|r| r.h == 64.0 || r.h == 48.0));
         assert_eq!(cards[1].y - (cards[0].y + cards[0].h), 2.0);
         assert!(s.rows[0].y >= 56.0); // below the command bar
+    }
+
+    /// `test_settings` plus `n` fake pinned apps.
+    fn test_settings_with_pins(tab: Tab, scale: f32, n: usize) -> Settings {
+        let mut s = test_settings(tab, scale);
+        s.pins = (0..n).map(|i| (format!("C:\\x{i}.exe"), format!("App {i}"), None, None)).collect();
+        s.build();
+        s
+    }
+
+    #[test]
+    fn pins_and_tray_render_as_tables() {
+        let s = test_settings_with_pins(Tab::Pins, 1.0, 3);
+        assert!(matches!(s.rows[0].kind, Kind::TableHeader(_)));
+        assert_eq!(s.rows.iter().filter(|r| matches!(r.kind, Kind::Pin(_))).count(), 3);
+        assert!(s.rows.iter().filter(|r| matches!(r.kind, Kind::Pin(_))).all(|r| r.h == 40.0));
     }
 
     #[test]
