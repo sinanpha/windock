@@ -1,7 +1,8 @@
 //! Modern Windows 11 Fluent dark context menu (tiny-skia + DWM rounded shadow popup).
 //!
 //! Drop-in synchronous replacement for Win32 `TrackPopupMenu`: supports Segoe Fluent icons,
-//! compact 30px rows, red danger hover states, 1-level submenus (e.g. browser profiles),
+//! Windows 11 shell-menu metrics (32px rows, #2C2C2C Acrylic tint, no red items), app images,
+//! 1-level submenus (e.g. browser profiles),
 //! keyboard navigation, and smart positioning above the Dock / below the Menu Bar.
 
 use std::cell::RefCell;
@@ -18,31 +19,51 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Rgba};
+use crate::theme;
 use crate::util;
 
-const BG_FALLBACK: Rgba = [44, 44, 46, 255];
-const HOVER: Rgba = [255, 255, 255, 16];
-const DANGER_HOVER: Rgba = [196, 43, 28, 60];
-const DIVIDER: Rgba = [255, 255, 255, 20];
-const TEXT: Rgba = [255, 255, 255, 250];
-const DANGER_TEXT: Rgba = [255, 153, 164, 255];
-const DANGER_TEXT_HOVER: Rgba = [255, 188, 194, 255];
-const ICON_COL: Rgba = [255, 255, 255, 224];
-const CHEVRON_COL: Rgba = [255, 255, 255, 160];
-const DISABLED: Rgba = [255, 255, 255, 92];
+const HOVER: Rgba = theme::FILL_SUBTLE_HOVER;
+const DIVIDER: Rgba = theme::DIVIDER;
+const TEXT: Rgba = theme::TEXT_PRIMARY;
+const ICON_COL: Rgba = theme::TEXT_PRIMARY;
+const CHEVRON_COL: Rgba = theme::TEXT_SECONDARY;
+const DISABLED: Rgba = theme::TEXT_DISABLED;
 
-fn item_colors(danger: bool, disabled: bool, checked: bool, hovered: bool, accent: Rgba) -> (Option<Rgba>, Rgba, Rgba) {
+/// Windows 11 menus never color destructive items: `danger` only exists for callers' intent.
+fn item_colors(_danger: bool, disabled: bool, checked: bool, hovered: bool, accent: Rgba) -> (Option<Rgba>, Rgba, Rgba) {
     if disabled {
         return (None, DISABLED, DISABLED);
-    }
-    if danger {
-        let bg = hovered.then_some(DANGER_HOVER);
-        let col = if hovered { DANGER_TEXT_HOVER } else { DANGER_TEXT };
-        return (bg, col, col);
     }
     let bg = hovered.then_some(HOVER);
     let ic = if checked { accent } else { ICON_COL };
     (bg, TEXT, ic)
+}
+
+/// Windows 11 shell-menu metrics (mouse input), in client px at `scale`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuMetrics {
+    /// Outer padding above the first and below the last row.
+    pad: f32,
+    row_h: f32,
+    sep_h: f32,
+    /// Horizontal margin of a row's hover highlight inside the panel.
+    side_margin: f32,
+    /// Left edge of the 16px icon.
+    icon_x: f32,
+    /// Left edge of the label when the menu has icons.
+    text_x: f32,
+}
+
+fn menu_metrics(scale: f32) -> MenuMetrics {
+    let s = scale;
+    MenuMetrics {
+        pad: (4.0 * s).round(),
+        row_h: (32.0 * s).round(),
+        sep_h: (9.0 * s).round(),
+        side_margin: (4.0 * s).round(),
+        icon_x: (16.0 * s).round(),
+        text_x: (48.0 * s).round(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +75,8 @@ pub enum Entry {
         checked: bool,
         disabled: bool,
         danger: bool,
+        /// App image shown instead of a glyph (e.g. a window entry with its app icon).
+        image: Option<std::rc::Rc<Pixmap>>,
     },
     Submenu {
         label: String,
@@ -65,19 +88,23 @@ pub enum Entry {
 
 impl Entry {
     pub fn item(id: usize, label: impl Into<String>, icon: Option<char>) -> Self {
-        Entry::Item { id, label: label.into(), icon, checked: false, disabled: false, danger: false }
+        Entry::Item { id, label: label.into(), icon, checked: false, disabled: false, danger: false, image: None }
     }
 
     pub fn checked_item(id: usize, label: impl Into<String>, checked: bool) -> Self {
-        Entry::Item { id, label: label.into(), icon: None, checked, disabled: false, danger: false }
+        Entry::Item { id, label: label.into(), icon: None, checked, disabled: false, danger: false, image: None }
     }
 
     pub fn disabled_item(id: usize, label: impl Into<String>, icon: Option<char>) -> Self {
-        Entry::Item { id, label: label.into(), icon, checked: false, disabled: true, danger: false }
+        Entry::Item { id, label: label.into(), icon, checked: false, disabled: true, danger: false, image: None }
     }
 
     pub fn danger_item(id: usize, label: impl Into<String>, icon: Option<char>) -> Self {
-        Entry::Item { id, label: label.into(), icon, checked: false, disabled: false, danger: true }
+        Entry::Item { id, label: label.into(), icon, checked: false, disabled: false, danger: true, image: None }
+    }
+
+    pub fn image_item(id: usize, label: impl Into<String>, image: std::rc::Rc<Pixmap>) -> Self {
+        Entry::Item { id, label: label.into(), icon: None, checked: false, disabled: false, danger: false, image: Some(image) }
     }
 
     pub fn submenu(label: impl Into<String>, icon: Option<char>, items: Vec<Entry>) -> Self {
@@ -185,7 +212,7 @@ fn next_selectable(items: &[Entry], cur: Option<usize>, dir: i32) -> Option<usiz
 
 fn has_gutter(items: &[Entry]) -> bool {
     items.iter().any(|e| match e {
-        Entry::Item { icon, checked, .. } => icon.is_some() || *checked,
+        Entry::Item { icon, checked, image, .. } => icon.is_some() || image.is_some() || *checked,
         Entry::Submenu { icon, .. } => icon.is_some(),
         Entry::Separator => false,
     })
@@ -214,42 +241,38 @@ struct MenuPanel {
 impl MenuPanel {
     fn measure(items: &[Entry], scale: f32) -> (i32, i32, bool, Vec<(f32, f32)>) {
         let s = scale;
+        let m = menu_metrics(s);
         let fonts = gfx::fonts();
-        let fs = (13.5 * s).round();
-        let pad = (4.0 * s).round();
-        let row_h = (32.0 * s).round();
-        let sep_h = (9.0 * s).round();
+        let fs = (theme::FS_BODY * s).round();
         let gutter = has_gutter(items);
-        let left_pad = if gutter { 36.0 * s } else { 12.0 * s };
+        let text_x = if gutter { m.text_x } else { m.side_margin + (12.0 * s).round() };
         let has_sub = items.iter().any(|e| matches!(e, Entry::Submenu { .. }));
-        let right_pad = if has_sub { 32.0 * s } else { 16.0 * s };
+        let right_pad = if has_sub { 40.0 * s } else { 20.0 * s };
 
         let mut max_text = 0.0f32;
         let mut rows = Vec::with_capacity(items.len());
-        let mut y = pad;
+        let mut y = m.pad;
         for e in items {
             match e {
                 Entry::Separator => {
-                    rows.push((y, sep_h));
-                    y += sep_h;
+                    rows.push((y, m.sep_h));
+                    y += m.sep_h;
                 }
                 Entry::Item { label, checked, .. } => {
                     let font = if *checked { &fonts.bold } else { &fonts.regular };
                     max_text = max_text.max(gfx::text_width(font, fs, label));
-                    rows.push((y, row_h));
-                    y += row_h;
+                    rows.push((y, m.row_h));
+                    y += m.row_h;
                 }
                 Entry::Submenu { label, .. } => {
                     max_text = max_text.max(gfx::text_width(&fonts.regular, fs, label));
-                    rows.push((y, row_h));
-                    y += row_h;
+                    rows.push((y, m.row_h));
+                    y += m.row_h;
                 }
             }
         }
-        let w = (pad * 2.0 + left_pad + max_text + right_pad)
-            .clamp(176.0 * s, 340.0 * s)
-            .ceil() as i32;
-        let h = (y + pad).ceil() as i32;
+        let w = (text_x + max_text + right_pad).clamp(180.0 * s, 360.0 * s).ceil() as i32;
+        let h = (y + m.pad).ceil() as i32;
         (w, h, gutter, rows)
     }
 
@@ -269,67 +292,73 @@ impl MenuPanel {
         }
         let Some(pm) = self.pm.as_mut() else { return };
         let s = self.scale;
+        let m = menu_metrics(s);
         let fonts = gfx::fonts();
-        let fs = (13.5 * s).round();
-        let pad = (4.0 * s).round();
-        let left_pad = if self.gutter { 36.0 * s } else { 12.0 * s };
-        if self.acrylic {
-            // Transparent premultiplied surface lets Windows 11 native Dark Acrylic show through.
-            pm.fill(tiny_skia::Color::TRANSPARENT);
-        } else {
-            gfx::fill_rect(pm, 0.0, 0.0, w as f32, h as f32, BG_FALLBACK);
-        }
+        let fs = (theme::FS_BODY * s).round();
+        let isz = (theme::ICON_SIZE * s).round();
+        let text_x = if self.gutter { m.text_x } else { m.side_margin + (12.0 * s).round() };
+        let (wf, hf) = (w as f32, h as f32);
+        // Surface: DWM Acrylic shows through a #2C2C2C tint so the menu reads like the shell's
+        // on any wallpaper; solid #2C2C2C when Acrylic is unavailable. DWM rounds the corners.
+        pm.fill(tiny_skia::Color::TRANSPARENT);
+        let surface = if self.acrylic { theme::FLYOUT_TINT } else { theme::FLYOUT_SOLID };
+        gfx::fill_rrect(pm, 0.0, 0.0, wf, hf, theme::RADIUS_OVERLAY * s, surface);
 
+        let row_bg = |pm: &mut Pixmap, ry: f32, rh: f32, c: Rgba| {
+            let x = m.side_margin;
+            gfx::fill_rrect(pm, x, ry, wf - 2.0 * x, rh, theme::RADIUS_CONTROL * s, c);
+        };
         for (i, e) in self.items.iter().enumerate() {
             let (ry, rh) = self.rows[i];
             let mid = ry + rh / 2.0;
             let hovered = self.hover == Some(i) || active_submenu_idx == Some(i);
             match e {
                 Entry::Separator => {
-                    // Windows 11 MenuFlyoutSeparator spans edge-to-edge cleanly.
-                    gfx::fill_rect(pm, 1.0, mid.round(), (w as f32 - 2.0).max(0.0), 1.0, DIVIDER);
+                    // Windows 11 MenuFlyoutSeparator spans the full width, 4px space above/below.
+                    gfx::fill_rect(pm, 0.0, mid.floor(), wf, 1.0, DIVIDER);
                 }
-                Entry::Item { id: _, label, icon, checked, disabled, danger } => {
+                Entry::Item { id: _, label, icon, checked, disabled, danger, image } => {
                     let (hover_bg, txt_col, ic_col) = item_colors(*danger, *disabled, *checked, hovered, self.accent);
                     if let Some(bg) = hover_bg {
-                        gfx::fill_rrect(pm, pad, ry + 1.5 * s, w as f32 - 2.0 * pad, rh - 3.0 * s, 4.0 * s, bg);
+                        row_bg(pm, ry, rh, bg);
                     }
                     if self.gutter {
-                        let glyph = if *checked { Some('\u{E73E}') } else { *icon };
-                        if let (Some(g), Some(icons)) = (glyph, &fonts.icons) {
-                            let gs = if *checked { (12.0 * s).round() } else { (14.0 * s).round() };
-                            gfx::draw_glyph_centered(pm, icons, gs, g, pad + 18.0 * s, mid, ic_col);
+                        if let (Some(img), false) = (image, *checked) {
+                            gfx::draw_image(pm, img, m.icon_x, (mid - isz / 2.0).round(), isz, if *disabled { 0.4 } else { 1.0 });
+                        } else {
+                            let glyph = if *checked { Some('\u{E73E}') } else { *icon };
+                            if let (Some(g), Some(icons)) = (glyph, &fonts.icons) {
+                                gfx::draw_glyph_centered(pm, icons, isz, g, m.icon_x + isz / 2.0, mid, ic_col);
+                            }
                         }
                     }
                     let font = if *checked { &fonts.bold } else { &fonts.regular };
-                    let tx = pad + left_pad;
-                    let max_w = (w as f32 - pad - 12.0 * s) - tx;
+                    let max_w = (wf - m.side_margin - 12.0 * s) - text_x;
                     let t = gfx::fit_text(font, fs, label, max_w);
-                    gfx::draw_text(pm, font, fs, tx, mid + fs * 0.35, &t, txt_col);
+                    gfx::draw_text(pm, font, fs, text_x, mid + fs * 0.35, &t, txt_col);
                 }
                 Entry::Submenu { label, icon, items } => {
                     let disabled = items.is_empty();
                     if hovered && !disabled {
-                        gfx::fill_rrect(pm, pad, ry + 1.5 * s, w as f32 - 2.0 * pad, rh - 3.0 * s, 4.0 * s, HOVER);
+                        row_bg(pm, ry, rh, HOVER);
                     }
                     let col = if disabled { DISABLED } else { TEXT };
                     let ic_col = if disabled { DISABLED } else { ICON_COL };
                     if self.gutter {
                         if let (Some(g), Some(icons)) = (*icon, &fonts.icons) {
-                            gfx::draw_glyph_centered(pm, icons, (14.0 * s).round(), g, pad + 18.0 * s, mid, ic_col);
+                            gfx::draw_glyph_centered(pm, icons, isz, g, m.icon_x + isz / 2.0, mid, ic_col);
                         }
                     }
-                    let tx = pad + left_pad;
-                    let max_w = (w as f32 - pad - 28.0 * s) - tx;
+                    let max_w = (wf - m.side_margin - 36.0 * s) - text_x;
                     let t = gfx::fit_text(&fonts.regular, fs, label, max_w);
-                    gfx::draw_text(pm, &fonts.regular, fs, tx, mid + fs * 0.35, &t, col);
+                    gfx::draw_text(pm, &fonts.regular, fs, text_x, mid + fs * 0.35, &t, col);
                     if let Some(icons) = &fonts.icons {
                         gfx::draw_glyph_centered(
                             pm,
                             icons,
-                            (9.5 * s).round(),
-                            '\u{E76C}',
-                            w as f32 - pad - 13.0 * s,
+                            (theme::CHEVRON_SIZE * s).round(),
+                            '\u{E974}',
+                            wf - m.side_margin - 18.0 * s,
                             mid,
                             if disabled { DISABLED } else { CHEVRON_COL },
                         );
@@ -392,7 +421,7 @@ fn create_popup_window(ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i32, owne
             None,
         )
         .ok()?;
-        let acrylic = gfx::style_popup_acrylic(hwnd, Some([56, 56, 60]));
+        let acrylic = gfx::style_popup_acrylic(hwnd, Some(theme::FLYOUT_BORDER_RGB));
         Some((hwnd, acrylic))
     }
 }
@@ -846,10 +875,10 @@ mod tests {
     #[test]
     fn keyboard_navigation_skips_separators_and_disabled_items() {
         let items = vec![
-            Entry::Item { id: 1, label: "A".into(), icon: None, checked: false, disabled: false, danger: false },
+            Entry::Item { id: 1, label: "A".into(), icon: None, checked: false, disabled: false, danger: false, image: None },
             Entry::Separator,
-            Entry::Item { id: 2, label: "B".into(), icon: None, checked: false, disabled: true, danger: false },
-            Entry::Item { id: 3, label: "C".into(), icon: None, checked: false, disabled: false, danger: false },
+            Entry::Item { id: 2, label: "B".into(), icon: None, checked: false, disabled: true, danger: false, image: None },
+            Entry::Item { id: 3, label: "C".into(), icon: None, checked: false, disabled: false, danger: false, image: None },
         ];
         assert_eq!(next_selectable(&items, None, 1), Some(0));
         assert_eq!(next_selectable(&items, Some(0), 1), Some(3));
@@ -859,28 +888,26 @@ mod tests {
 
     #[test]
     fn gutter_is_only_reserved_when_icons_or_checkmarks_exist() {
-        let plain = vec![Entry::Item { id: 1, label: "Plain".into(), icon: None, checked: false, disabled: false, danger: false }];
+        let plain = vec![Entry::Item { id: 1, label: "Plain".into(), icon: None, checked: false, disabled: false, danger: false, image: None }];
         assert!(!has_gutter(&plain));
-        let with_icon = vec![Entry::Item { id: 1, label: "Icon".into(), icon: Some('\u{E711}'), checked: false, disabled: false, danger: false }];
+        let with_icon = vec![Entry::Item { id: 1, label: "Icon".into(), icon: Some('\u{E711}'), checked: false, disabled: false, danger: false, image: None }];
         assert!(has_gutter(&with_icon));
     }
 
     #[test]
-    fn danger_items_use_red_tint_and_hover_fill() {
-        let accent = [96, 205, 255, 255];
-        let (bg, txt, ic) = item_colors(true, false, false, false, accent);
-        assert_eq!(bg, None);
-        assert_eq!(txt, DANGER_TEXT);
-        assert_eq!(ic, DANGER_TEXT);
+    fn menu_metrics_match_windows_11_shell_menu() {
+        let m = menu_metrics(1.0);
+        assert_eq!((m.pad, m.row_h, m.sep_h, m.side_margin), (4.0, 32.0, 9.0, 4.0));
+        assert_eq!((m.icon_x, m.text_x), (16.0, 48.0)); // 4 margin + 12, 4 + 44
+        assert_eq!(menu_metrics(2.0).row_h, 64.0);
+    }
 
-        let (hbg, htxt, hic) = item_colors(true, false, false, true, accent);
-        assert_eq!(hbg, Some(DANGER_HOVER));
-        assert_eq!(htxt, DANGER_TEXT_HOVER);
-        assert_eq!(hic, DANGER_TEXT_HOVER);
-
-        let (dbg, dtxt, dic) = item_colors(true, true, false, true, accent);
-        assert_eq!(dbg, None);
-        assert_eq!(dtxt, DISABLED);
-        assert_eq!(dic, DISABLED);
+    #[test]
+    fn danger_items_are_never_red() {
+        for hovered in [false, true] {
+            let normal = item_colors(false, false, false, hovered, [0, 120, 212, 255]);
+            let danger = item_colors(true, false, false, hovered, [0, 120, 212, 255]);
+            assert_eq!(normal, danger);
+        }
     }
 }

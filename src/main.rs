@@ -27,6 +27,7 @@ mod settings;
 mod sysinfo;
 mod taskbar;
 mod text;
+mod theme;
 mod tooltip;
 mod trash;
 mod tray;

@@ -11,6 +11,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::theme;
 use crate::gfx::{self, Rgba};
 use crate::tooltip;
 use crate::tray::{self, Click, TrayKey};
@@ -20,8 +21,7 @@ const T_POLL: usize = 1;
 const T_TIP: usize = 2;
 const MAX_COLS: usize = 5;
 
-const BG_FALLBACK: Rgba = [44, 44, 46, 255];
-const HOVER: Rgba = [255, 255, 255, 16];
+const HOVER: Rgba = theme::FILL_SUBTLE_HOVER;
 const HOVER_BORDER: Rgba = [255, 255, 255, 18];
 
 struct OverflowPopup {
@@ -105,7 +105,7 @@ fn ensure() {
         ) else {
             return;
         };
-        let acrylic = gfx::style_popup_acrylic(hwnd, Some([56, 56, 60]));
+        let acrylic = gfx::style_popup_acrylic(hwnd, Some(theme::FLYOUT_BORDER_RGB));
         POPUP.with(|p| {
             *p.borrow_mut() = Some(OverflowPopup {
                 hwnd,
@@ -253,11 +253,10 @@ impl OverflowPopup {
         }
         let Some(mut pm) = self.pm.take() else { return };
         let s = self.scale;
-        if self.acrylic {
-            pm.fill(tiny_skia::Color::TRANSPARENT);
-        } else {
-            gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, BG_FALLBACK);
-        }
+        // Same surface as WinDock menus: shell-like #2C2C2C tint over Acrylic, solid fallback.
+        pm.fill(tiny_skia::Color::TRANSPARENT);
+        let surface = if self.acrylic { theme::FLYOUT_TINT } else { theme::FLYOUT_SOLID };
+        gfx::fill_rrect(&mut pm, 0.0, 0.0, w as f32, h as f32, theme::RADIUS_OVERLAY * s, surface);
         let isz = (18.0 * s).round();
         for (i, (_, icon, _)) in self.items.iter().enumerate() {
             let (cx, cy, cw, ch) = self.cell_rect(i);

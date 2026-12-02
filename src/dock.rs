@@ -1550,6 +1550,8 @@ struct MenuInfo {
     windows: Vec<HWND>,
     location: Option<String>,
     browser: Option<(browsers::Kind, String, Vec<(browsers::Profile, bool)>)>,
+    /// The app's small icon, shown on its window entries like the Windows taskbar menu.
+    icon: Option<Rc<tiny_skia::Pixmap>>,
 }
 
 fn context_menu(idx: Option<usize>, anchor: Anchor) {
@@ -1569,6 +1571,7 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                 windows: e.windows.clone(),
                 location,
                 browser: browser_menu_info(d, e),
+                icon: e.icon.as_ref().map(|i| i.small.clone()),
             })
         })
         .flatten()
@@ -1579,11 +1582,11 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
             for (j, h) in mi.windows.iter().take(20).enumerate() {
                 let t = apps::title(*h);
                 let t: String = t.chars().take(60).collect();
-                items.push(MenuEntry::item(
-                    100 + j,
-                    if t.is_empty() { "(cửa sổ)" } else { &t },
-                    Some('\u{E737}'),
-                ));
+                let label = if t.is_empty() { "(cửa sổ)" } else { &t };
+                items.push(match &mi.icon {
+                    Some(img) => MenuEntry::image_item(100 + j, label, img.clone()),
+                    None => MenuEntry::item(100 + j, label, Some('\u{E737}')),
+                });
             }
             if !mi.windows.is_empty() {
                 items.push(MenuEntry::Separator);

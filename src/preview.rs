@@ -18,6 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::apps::{self, IconSet};
+use crate::theme;
 use crate::gfx;
 use crate::util;
 
@@ -143,7 +144,7 @@ fn ensure() {
         ) else {
             return;
         };
-        let acrylic = gfx::style_popup_acrylic(hwnd, Some([56, 56, 60]));
+        let acrylic = gfx::style_popup_acrylic(hwnd, Some(theme::FLYOUT_BORDER_RGB));
         PV.with(|p| {
             *p.borrow_mut() = Some(Preview {
                 hwnd,
@@ -356,11 +357,10 @@ impl Preview {
         let s = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
         let k = self.k;
         let fonts = gfx::fonts();
-        if self.acrylic {
-            pm.fill(tiny_skia::Color::TRANSPARENT);
-        } else {
-            gfx::fill_rect(pm, 0.0, 0.0, w as f32, h as f32, [36, 36, 38, 255]);
-        }
+        // Same surface as WinDock menus: shell-like #2C2C2C tint over Acrylic, solid fallback.
+        pm.fill(tiny_skia::Color::TRANSPARENT);
+        let surface = if self.acrylic { theme::FLYOUT_TINT } else { theme::FLYOUT_SOLID };
+        gfx::fill_rrect(pm, 0.0, 0.0, w as f32, h as f32, theme::RADIUS_OVERLAY * s, surface);
         let icon = self.target.as_ref().and_then(|t| t.icon.clone());
         for (i, c) in self.cards.iter().enumerate() {
             let (x, y, cw, _ch) = c.rect;
