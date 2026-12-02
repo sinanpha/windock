@@ -7,8 +7,7 @@
 #![allow(dead_code)] // build.rs uses a different subset than the app
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Shader, SpreadMode,
-    Stroke, Transform,
+    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Shader, SpreadMode, Transform,
 };
 
 /// Sizes embedded in the exe's icon resource.
@@ -61,19 +60,28 @@ fn fill(pm: &mut Pixmap, path: &Option<Path>, paint: &Paint) {
     }
 }
 
+fn tile_rect(size: u32) -> (f32, f32) {
+    let s = size.max(1) as f32;
+    let inset = (s * 0.06).max(1.0);
+    (inset, s - 2.0 * inset)
+}
+
+/// The dock pill `(x, y, w, h)`: 68% of the tile wide, 18% tall, 15% above the tile bottom.
+pub fn dock_rect(size: u32) -> (f32, f32, f32, f32) {
+    let (inset, t) = tile_rect(size);
+    let (w, h) = (t * 0.68, t * 0.18);
+    (inset + (t - w) / 2.0, inset + t - t * 0.15 - h, w, h)
+}
+
 /// Render the WinDock icon at `size` × `size` px (premultiplied RGBA).
 ///
-/// A blue→indigo "desktop" tile lit from the top, a thin menu-bar line along its top, and a
-/// frosted glass dock at the bottom holding colorful app tiles (Windows 11 Fluent icon style).
+/// Deliberately minimal (Windows 11 Fluent style): a calm blue tile with a soft top-to-bottom
+/// gradient, a faint menu-bar line along the top and one solid white dock pill holding four
+/// blue app tiles. At small sizes only the pill is drawn so it stays crisp.
 pub fn render(size: u32) -> Pixmap {
     let n = size.max(1);
     let mut pm = Pixmap::new(n, n).expect("icon size > 0");
-    let s = n as f32;
-    let small = is_small(n);
-
-    // Tile: 6% inset, 22% corner radius, vertical gradient #4F8CFF → #5B4FE8.
-    let inset = (s * 0.06).max(1.0);
-    let t = s - 2.0 * inset;
+    let (inset, t) = tile_rect(n);
     let tile = rrect(inset, inset, t, t, t * 0.22);
     fill(
         &mut pm,
@@ -81,86 +89,23 @@ pub fn render(size: u32) -> Pixmap {
         &vertical(
             inset,
             inset + t,
-            vec![GradientStop::new(0.0, rgba(0x4F, 0x8C, 0xFF, 255)), GradientStop::new(1.0, rgba(0x5B, 0x4F, 0xE8, 255))],
+            vec![GradientStop::new(0.0, rgba(0x4D, 0x8E, 0xF7, 255)), GradientStop::new(1.0, rgba(0x2F, 0x5B, 0xDB, 255))],
         ),
     );
-    // Light from the top: a soft sheen over the upper part and a thin bright top edge.
-    fill(
-        &mut pm,
-        &tile,
-        &vertical(
-            inset,
-            inset + t * 0.55,
-            vec![GradientStop::new(0.0, rgba(255, 255, 255, 46)), GradientStop::new(1.0, rgba(255, 255, 255, 0))],
-        ),
-    );
-    if let Some(p) = &tile {
-        let mut edge = vertical(
-            inset,
-            inset + t * 0.35,
-            vec![GradientStop::new(0.0, rgba(255, 255, 255, 90)), GradientStop::new(1.0, rgba(255, 255, 255, 0))],
-        );
-        edge.anti_alias = true;
-        let stroke = Stroke { width: (s / 64.0).max(1.0), ..Default::default() };
-        pm.stroke_path(p, &edge, &stroke, Transform::identity(), None);
-    }
 
-    // Menu bar: thin bright line near the top (omitted at small sizes).
-    if !small {
-        let mw = t * 0.70;
-        let mh = (t * 0.07).max(1.5);
-        fill(&mut pm, &rrect(inset + (t - mw) / 2.0, inset + t * 0.14, mw, mh, mh / 2.0), &solid(rgba(255, 255, 255, 217)));
+    if !is_small(n) {
+        let (w, h) = (t * 0.68, (t * 0.05).max(1.5));
+        fill(&mut pm, &rrect(inset + (t - w) / 2.0, inset + t * 0.15, w, h, h / 2.0), &solid(rgba(255, 255, 255, 110)));
     }
-
-    // Dock: frosted glass pill at the bottom, 80% wide, 30% tall.
-    let dw = t * 0.80;
-    let dh = t * 0.30;
-    let dx = inset + (t - dw) / 2.0;
-    let dy = inset + t - dh - t * 0.10;
-    if !small {
-        // soft contact shadow: a few widening, fading rounded rects below the pill
-        for i in 1..=3 {
-            let g = i as f32 * t * 0.012;
-            fill(&mut pm, &rrect(dx - g, dy + g * 1.6, dw + 2.0 * g, dh, dh * 0.40 + g), &solid(rgba(20, 16, 70, 22)));
-        }
-    }
-    let pill = rrect(dx, dy, dw, dh, dh * 0.40);
-    fill(&mut pm, &pill, &solid(rgba(255, 255, 255, 56)));
-    if let Some(p) = &pill {
-        let rim = vertical(
-            dy,
-            dy + dh,
-            vec![GradientStop::new(0.0, rgba(255, 255, 255, 115)), GradientStop::new(1.0, rgba(255, 255, 255, 20))],
-        );
-        let stroke = Stroke { width: (s / 64.0).max(0.75), ..Default::default() };
-        pm.stroke_path(p, &rim, &stroke, Transform::identity(), None);
-    }
-
-    // App tiles inside the dock: four at normal sizes, three at small sizes.
-    let colors: &[(u8, u8, u8)] = if small {
-        &[(0x29, 0xB6, 0xF6), (0x66, 0xBB, 0x6A), (0xFF, 0xB3, 0x00)]
-    } else {
-        &[(0x29, 0xB6, 0xF6), (0x66, 0xBB, 0x6A), (0xFF, 0xB3, 0x00), (0xEF, 0x53, 0x50)]
-    };
-    let count = colors.len() as f32;
-    let tile_w = dh * 0.58;
-    let gap = (dw - count * tile_w) / (count + 1.0);
-    let ty = dy + (dh - tile_w) / 2.0;
-    for (i, &(r, g, b)) in colors.iter().enumerate() {
-        let tx = dx + gap + i as f32 * (tile_w + gap);
-        let app = rrect(tx, ty, tile_w, tile_w, tile_w * 0.28);
-        fill(&mut pm, &app, &solid(rgba(r, g, b, 255)));
-        if !small {
-            // tiny top sheen on each app tile
-            fill(
-                &mut pm,
-                &app,
-                &vertical(
-                    ty,
-                    ty + tile_w,
-                    vec![GradientStop::new(0.0, rgba(255, 255, 255, 60)), GradientStop::new(0.6, rgba(255, 255, 255, 0))],
-                ),
-            );
+    let (dx, dy, dw, dh) = dock_rect(n);
+    fill(&mut pm, &rrect(dx, dy, dw, dh, dh * 0.45), &solid(rgba(255, 255, 255, 255)));
+    if !is_small(n) {
+        let d = dh * 0.5;
+        let gap = (dw - 4.0 * d) / 5.0;
+        let y = dy + (dh - d) / 2.0;
+        for i in 0..4 {
+            let x = dx + gap + i as f32 * (d + gap);
+            fill(&mut pm, &rrect(x, y, d, d, d * 0.3), &solid(rgba(0x3A, 0x6C, 0xE8, 255)));
         }
     }
     pm
@@ -177,6 +122,30 @@ mod tests {
             assert_eq!((pm.width(), pm.height()), (sz, sz));
             assert_eq!(pm.pixel(0, 0).unwrap().alpha(), 0, "corner must be transparent at {sz}");
             assert_eq!(pm.pixel(sz / 2, sz / 3).unwrap().alpha(), 255, "tile must be opaque at {sz}");
+        }
+    }
+
+    fn near_white(pm: &Pixmap, x: f32, y: f32) -> bool {
+        let p = pm.pixel(x as u32, y as u32).unwrap();
+        p.alpha() == 255 && p.red() >= 235 && p.green() >= 235 && p.blue() >= 235
+    }
+
+    #[test]
+    fn dock_is_a_solid_white_pill_with_blue_app_tiles_at_normal_sizes() {
+        for &sz in &RESOURCE_SIZES {
+            let pm = render(sz);
+            let (dx, dy, dw, dh) = dock_rect(sz);
+            let cy = dy + dh / 2.0;
+            if is_small(sz) {
+                assert!(near_white(&pm, dx + dw / 2.0, cy), "plain white pill at {sz}");
+            } else {
+                assert!(near_white(&pm, dx + dh * 0.3, cy), "white pill end at {sz}");
+                let blue = (dx as u32..(dx + dw) as u32).any(|x| {
+                    let p = pm.pixel(x, cy as u32).unwrap();
+                    p.blue() as i32 > p.red() as i32 + 40
+                });
+                assert!(blue, "blue app tiles inside the pill at {sz}");
+            }
         }
     }
 
