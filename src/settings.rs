@@ -30,6 +30,8 @@ use crate::config::{self, Config};
 use crate::elevation::{self, Autostart};
 use crate::gfx::{self, Rgba};
 use crate::host;
+use crate::settings_frame;
+use crate::theme;
 use crate::util::{self, DOCK_HWND, MENUBAR_HWND, WM_APP_REFRESH, WM_APP_RELOAD};
 
 const T_APPLY: usize = 1;
@@ -270,6 +272,12 @@ struct Settings {
     pending_apply: bool,
     skip_next_activate: bool,
     pm: Option<Pixmap>,
+    /// Navigation pane + content, composited under the custom title bar.
+    body_pm: Option<Pixmap>,
+    /// 16px app icon for the title bar.
+    title_icon: Pixmap,
+    window_active: bool,
+    search_hover: bool,
     brand_icon: Pixmap,
     hicon_big: Option<HICON>,
     hicon_small: Option<HICON>,
@@ -414,8 +422,8 @@ fn open_at(initial_tab: Option<Tab>) {
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), (96.0 * scale) as u32);
         let (def_w, def_h) = (r.right - r.left, r.bottom - r.top);
         let mon_rects: Vec<RECT> = util::monitors().into_iter().map(|m| m.rect).collect();
-        let min_w = (720.0 * scale).round() as i32;
-        let min_h = (500.0 * scale).round() as i32;
+        let min_w = (640.0 * scale).round() as i32;
+        let min_h = (480.0 * scale).round() as i32;
         let (x, y, ww, wh) = crate::window_state::clamp_window_bounds(
             crate::window_state::settings_bounds(),
             &mon_rects,
@@ -442,6 +450,9 @@ fn open_at(initial_tab: Option<Tab>) {
             return;
         };
         let mica = gfx::style_app_window_mica(hwnd, [BASE_BG_FALLBACK[0], BASE_BG_FALLBACK[1], BASE_BG_FALLBACK[2]]);
+        // Task Manager frame: our 48px title bar is client area; DWM keeps drawing the caption buttons.
+        extend_frame(hwnd, scale);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let hicon_big = app_icon::create_hicon((32.0 * scale).round() as u32);
         let hicon_small = app_icon::create_hicon((16.0 * scale).round() as u32);
         if let Some(ic) = hicon_big {
@@ -478,6 +489,10 @@ fn open_at(initial_tab: Option<Tab>) {
             pending_apply: false,
             skip_next_activate: true,
             pm: None,
+            body_pm: None,
+            title_icon: app_icon::render_pixmap(settings_frame::frame_metrics(scale).icon_size as u32),
+            window_active: true,
+            search_hover: false,
             brand_icon: app_icon::render_pixmap((40.0 * scale).round() as u32),
             hicon_big,
             hicon_small,
@@ -974,18 +989,25 @@ impl Settings {
     }
 
     fn clamp_scroll(&mut self) {
-        let max = (self.content_h - self.h as f32).max(0.0);
+        let max = (self.content_h - self.body_h()).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
     }
 
     // ------------------------------------------------------------ painting
 
+    /// Height of the area under the 48px custom title bar (navigation pane + content).
+    fn body_h(&self) -> f32 {
+        (self.h as f32 - settings_frame::frame_metrics(self.scale).title_h).max(1.0)
+    }
+
+    /// Paint the body (navigation pane + content) into `body_pm`, then compose the window:
+    /// the custom title bar on top, the body below it.
     fn render(&mut self) {
-        let (w, h) = (self.w.max(1), self.h.max(1));
-        if self.pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
-            self.pm = Pixmap::new(w as u32, h as u32);
+        let (w, h) = (self.w.max(1), self.body_h() as i32);
+        if self.body_pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
+            self.body_pm = Pixmap::new(w as u32, h as u32);
         }
-        let Some(mut pm) = self.pm.take() else { return };
+        let Some(mut pm) = self.body_pm.take() else { return };
         let s = self.scale;
         let fonts = gfx::fonts();
         let (sb_w, cx, cw) = pane_geometry(w as f32, s);
@@ -1149,10 +1171,61 @@ impl Settings {
 
         self.sidebar_hots = sidebar_hots;
         self.content_hots = content_hots;
-        self.pm = Some(pm);
+        self.body_pm = Some(pm);
+        self.compose_window();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    /// Title text right edge and search box rect for the current window width.
+    fn title_layout(&self) -> (settings_frame::FrameMetrics, Option<(f32, f32, f32, f32)>) {
+        let m = settings_frame::frame_metrics(self.scale);
+        let fs = (theme::FS_CAPTION * self.scale).round();
+        let title_right = m.title_x + gfx::text_width(&gfx::fonts().regular, fs, "WinDock");
+        let search = settings_frame::search_rect(self.w as f32, title_right, &m);
+        (m, search)
+    }
+
+    /// Task Manager title bar (app icon, "WinDock", centered search box) over Mica, with the
+    /// body composited below it. The caption buttons are drawn by DWM in the right corner.
+    fn compose_window(&mut self) {
+        let (w, h) = (self.w.max(1), self.h.max(1));
+        if self.pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
+            self.pm = Pixmap::new(w as u32, h as u32);
+        }
+        let Some(mut pm) = self.pm.take() else { return };
+        let s = self.scale;
+        let fonts = gfx::fonts();
+        let (m, search) = self.title_layout();
+        pm.fill(tiny_skia::Color::TRANSPARENT);
+        if !self.mica {
+            gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, m.title_h, theme::MICA_FALLBACK);
+        }
+        // App icon + title (dimmed while the window is inactive, like Windows)
+        gfx::draw_image(&mut pm, &self.title_icon, m.icon_x, ((m.title_h - m.icon_size) / 2.0).round(), m.icon_size, 1.0);
+        let fs = (theme::FS_CAPTION * s).round();
+        let tcol = if self.window_active { theme::TEXT_PRIMARY } else { theme::TEXT_TERTIARY };
+        gfx::draw_text(&mut pm, &fonts.regular, fs, m.title_x, (m.title_h / 2.0 + fs * 0.35).round(), "WinDock", tcol);
+        // Search box
+        if let Some((sx, sy, sw, sh)) = search {
+            let fill = if self.search_hover { theme::FILL_CONTROL_HOVER } else { theme::FILL_CONTROL };
+            gfx::fill_rrect(&mut pm, sx, sy, sw, sh, theme::RADIUS_CONTROL * s, fill);
+            if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, theme::RADIUS_CONTROL * s) {
+                gfx::stroke_path(&mut pm, &p, theme::STROKE_CONTROL, 1.0);
+            }
+            let mid = sy + sh / 2.0;
+            if let Some(icons) = &fonts.icons {
+                gfx::draw_glyph_centered(&mut pm, icons, (theme::ICON_SIZE * s).round(), '\u{E721}', sx + 20.0 * s, mid, theme::TEXT_SECONDARY);
+            }
+            let bfs = (theme::FS_BODY * s).round();
+            gfx::draw_text(&mut pm, &fonts.regular, bfs, sx + 40.0 * s, (mid + bfs * 0.35).round(), "Tìm cài đặt", theme::TEXT_SECONDARY);
+        }
+        if let Some(body) = self.body_pm.as_ref() {
+            let paint = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
+            pm.draw_pixmap(0, m.title_h as i32, body.as_ref(), &paint, tiny_skia::Transform::identity(), None);
+        }
+        self.pm = Some(pm);
     }
 
     /// Windows 11 Settings Home (`Tổng quan`): top hero summary strip + 2-column Bento cards.
@@ -1751,6 +1824,11 @@ impl Settings {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        // client y -> body y (the body starts under the 48px title bar)
+        let y = y - settings_frame::frame_metrics(self.scale).title_h;
+        if y < 0.0 {
+            return None;
+        }
         let (sb_w, _, _) = pane_geometry(self.w as f32, self.scale);
         if x < sb_w {
             return self
@@ -2149,7 +2227,40 @@ fn choice_menu(f: Field, hwnd: HWND) {
 // ---------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // DWM draws and handles the caption buttons in the extended frame (incl. Snap Layouts).
+    let mut dwm_res = LRESULT(0);
+    if windows::Win32::Graphics::Dwm::DwmDefWindowProc(hwnd, msg, wp, lp, &mut dwm_res).as_bool() {
+        return dwm_res;
+    }
     match msg {
+        WM_NCCALCSIZE if wp.0 != 0 => {
+            // Keep the side and bottom frame, drop the caption: the client reaches the top edge.
+            let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+            let top = params.rgrc[0].top;
+            let _ = DefWindowProcW(hwnd, msg, wp, lp);
+            params.rgrc[0].top = top + settings_frame::maximized_inset(frame_thickness(hwnd), IsZoomed(hwnd).as_bool());
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            let def = DefWindowProcW(hwnd, msg, wp, lp);
+            if def.0 != HTCLIENT as isize {
+                return def; // side / bottom resize borders
+            }
+            let mut p = POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32 };
+            let _ = ScreenToClient(hwnd, &mut p);
+            let zoomed = IsZoomed(hwnd).as_bool();
+            let border = if zoomed { 0.0 } else { frame_thickness(hwnd) as f32 };
+            let hit = with(|s| {
+                let (m, search) = s.title_layout();
+                settings_frame::title_hit(p.x as f32, p.y as f32, s.w as f32, &m, search, border)
+            })
+            .unwrap_or(settings_frame::TitleHit::Client);
+            LRESULT(match hit {
+                settings_frame::TitleHit::Caption | settings_frame::TitleHit::CaptionButtons => HTCAPTION,
+                settings_frame::TitleHit::ResizeTop => HTTOP,
+                _ => HTCLIENT,
+            } as isize)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -2166,7 +2277,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => LRESULT(1),
         WM_GETMINMAXINFO => {
             let scale = with(|s| s.scale).unwrap_or_else(|| util::primary_monitor().1);
-            let mut r = RECT { left: 0, top: 0, right: (720.0 * scale) as i32, bottom: (500.0 * scale) as i32 };
+            let mut r = RECT { left: 0, top: 0, right: (640.0 * scale) as i32, bottom: (480.0 * scale) as i32 };
             let _ = AdjustWindowRectExForDpi(&mut r, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), (96.0 * scale) as u32);
             let mmi = &mut *(lp.0 as *mut MINMAXINFO);
             mmi.ptMinTrackSize.x = r.right - r.left;
@@ -2193,6 +2304,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|s| {
                 s.scale = (dpi as f32 / 96.0).max(1.0);
                 s.brand_icon = app_icon::render_pixmap((40.0 * s.scale).round() as u32);
+                s.title_icon = app_icon::render_pixmap(settings_frame::frame_metrics(s.scale).icon_size as u32);
+                extend_frame(hwnd, s.scale);
                 s.load_lists();
                 s.build();
             });
@@ -2255,6 +2368,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.slider_to(f, x as f32);
                     return;
                 }
+                let (_, search) = s.title_layout();
+                let on_search = search.is_some_and(|(sx, sy, sw, sh)| {
+                    (x as f32) >= sx && (x as f32) < sx + sw && (y as f32) >= sy && (y as f32) < sy + sh
+                });
+                if on_search != s.search_hover {
+                    s.search_hover = on_search;
+                    s.compose_window();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 let h = s.hit(x as f32, y as f32);
                 if h != s.hover {
                     s.hover = h;
@@ -2268,6 +2390,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSELEAVE => {
             with(|s| {
                 s.tracking = false;
+                if std::mem::take(&mut s.search_hover) {
+                    s.compose_window();
+                }
                 if s.hover.take().is_some() {
                     s.render();
                 }
@@ -2366,6 +2491,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_ACTIVATE => {
+            let active = (wp.0 & 0xFFFF) != 0;
+            with(|s| {
+                if s.window_active != active {
+                    s.window_active = active;
+                    s.compose_window();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            });
             if (wp.0 & 0xFFFF) != 0 {
                 let skip = with(|s| std::mem::take(&mut s.skip_next_activate)).unwrap_or(false);
                 if !skip {
@@ -2408,6 +2541,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Resize-frame thickness (sizing border + padded border) for the window's current DPI.
+fn frame_thickness(hwnd: HWND) -> i32 {
+    unsafe {
+        use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+        let dpi = GetDpiForWindow(hwnd);
+        GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
+/// Extend the DWM frame over the custom title bar so the system draws the caption buttons there.
+fn extend_frame(hwnd: HWND, scale: f32) {
+    let top = settings_frame::frame_metrics(scale).title_h as i32;
+    let margins = windows::Win32::UI::Controls::MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: top, cyBottomHeight: 0 };
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 }
 

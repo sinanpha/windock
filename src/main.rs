@@ -25,6 +25,7 @@ mod menu;
 mod menubar;
 mod preview;
 mod settings;
+mod settings_frame;
 mod sysinfo;
 mod taskbar;
 mod text;
