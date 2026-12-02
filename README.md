@@ -71,9 +71,16 @@ Mỗi tài khoản (profile) Chrome / Edge / Brave là một icon riêng trên d
 - Icon khay của các app này: lúc khởi động WinDock phát `TaskbarCreated` (2 lần, cách nhau 3 giây) để mọi app, kể cả PowerToys, đăng ký lại icon. Nếu icon của một app quyền admin vẫn không hiện (Windows có thể chặn tín hiệu từ chương trình thường tới app quyền admin), dùng **Chạy lại với quyền quản trị** (menu chuột phải hoặc Cài đặt), hoặc chọn *Khởi động cùng Windows, quyền quản trị*.
 - Khi WinDock chạy quyền admin, app mở từ dock vẫn chạy **quyền thường**: WinDock nhờ Explorer mở app (`IShellDispatch2::ShellExecute` qua cửa sổ desktop). Riêng *Chạy với quyền quản trị* thì mở quyền admin.
 
-## Cài đặt
+## Cửa sổ WinDock (kiểu Task Manager)
 
-Click phải nền dock › *Cài đặt WinDock…* (hoặc `windock.exe --settings`). Mọi thay đổi áp dụng ngay, không cần khởi động lại:
+Click phải nền dock › *Mở WinDock…* (hoặc `windock.exe --settings`). Giao diện theo Task Manager của Windows 11:
+- Thanh tiêu đề 48 px tự vẽ (nút thu nhỏ / phóng to / đóng vẫn do Windows vẽ, có Snap Layouts) với **ô tìm cài đặt** ở giữa: Ctrl+F để vào ô, gõ không dấu vẫn ra (“man hinh” tìm được “Màn hình”), Enter mở trang của kết quả đầu, Esc xoá tìm kiếm và quay lại trang cũ.
+- Thanh bên có nút ☰ thu gọn chỉ còn icon (tự thu gọn khi cửa sổ hẹp hơn 860 px; rê chuột vào icon để thấy tên).
+- Mỗi trang có thanh tiêu đề cố định (tên trang + nút thao tác), thẻ cài đặt và nút gạt / thanh trượt theo kích thước WinUI 3; App đã ghim và icon khay hiển thị dạng bảng như Task Manager.
+- Menu chuột phải của Dock, Menu bar và ngăn khay dùng chung bộ màu Windows 11 (`theme.rs`): nền #2C2C2C trên Acrylic, chữ 14 px, dòng 32 px, không tô đỏ mục nào; cửa sổ trong menu của một app hiện bằng icon của app.
+- Icon WinDock (exe, Start Menu, thanh tiêu đề, khay) vẽ từ một nguồn duy nhất `icon_art.rs`; `cargo run --example icon_preview` xuất ảnh xem trước ra `target/icon_preview/`.
+
+Mọi thay đổi cài đặt áp dụng ngay, không cần khởi động lại:
 - Dock: cỡ icon, khoảng cách giữa các icon, bật/tắt phóng to (tắt thì chỉ làm sáng icon như Windows 11), nút Start, thùng rác, độ đậm nền, xem trước cửa sổ, hiện app đang chạy.
 - Menu bar: chiều cao, độ đậm nền, icon khay, định dạng ngày / giờ.
 - Hệ thống: khởi động cùng Windows (thường qua `HKCU\…\Run`, hoặc quyền quản trị qua Task Scheduler, không bị giới hạn thời gian chạy / pin), chạy lại với quyền quản trị, ẩn taskbar, giữ chỗ màn hình.
@@ -124,11 +131,22 @@ pinned = ['C:\...\File Explorer.lnk', 'shell:AppsFolder\Microsoft.WindowsTermina
 | `elevation.rs` | Quyền quản trị, mở app bằng quyền thường, khởi động cùng Windows |
 | `taskbar.rs` | Ẩn / khôi phục taskbar gốc |
 | `gfx.rs`, `icons.rs`, `tooltip.rs`, `sysinfo.rs`, `util.rs` | Vẽ, icon, tooltip, pin/âm lượng/mạng, hàm Win32 dùng chung |
+| `host.rs` | Chạy / tạm tắt (trả lại taskbar Windows), lệnh `--settings` / `--quit`, icon khay khi tạm tắt |
+| `settings_frame.rs` | Hình học cửa sổ WinDock: thanh tiêu đề, ô tìm kiếm, thanh bên (thuần, có test) |
+| `search.rs` | Tìm kiếm không dấu và ô nhập một dòng |
+| `theme.rs` | Bộ màu, cỡ chữ, bo góc Windows 11 dùng chung |
+| `menu.rs` | Menu chuột phải kiểu Windows 11 |
+| `tray_overflow.rs` | Ngăn khay thu gọn (⌄) dưới Menu bar |
+| `explorer_tabs.rs` | Chế độ File Explorer một cửa sổ, gộp cửa sổ mới thành tab |
+| `text.rs` | Vẽ chữ bằng DirectWrite (Segoe UI Variable, Segoe Fluent Icons) |
+| `window_state.rs` | Nhớ trạng thái phóng to của app và vị trí cửa sổ WinDock |
+| `icon_art.rs`, `app_icon.rs` | Icon WinDock (một nguồn cho exe và app), shortcut Start Menu |
 
 ## Gỡ lỗi
 
 `set WINDOCK_DUMP=C:\tmp\frames` trước khi chạy để lưu mỗi khung hình ra PNG và ghi log các message khay vào `tray.log`.
 `set WINDOCK_FAKE_CURSOR=835,1722` để giả vị trí chuột cho dock (thử phóng to / xem trước mà không cần rê chuột).
+Khi có `WINDOCK_DUMP`, cửa sổ WinDock (`WinDock_Settings_<trang>.png`) và menu (`WinDock_Menu.png`) cũng được lưu ảnh.
 `cargo run --example overlay_test` mở một cửa sổ thử, gắn badge và nháy nó, để kiểm tra phần báo tin. Thêm `-- 10 progress` để nó báo tiến trình (đang chạy, tạm dừng, lỗi, không xác định, rồi chạy đầy trong 10 giây).
 
 ## Giới hạn hiện tại

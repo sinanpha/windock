@@ -17,7 +17,6 @@ pub use crate::text::FontFace;
 pub struct Fonts {
     pub regular: FontFace,
     pub bold: FontFace,
-    pub display: FontFace,
     pub icons: Option<FontFace>,
 }
 
@@ -27,7 +26,6 @@ pub fn fonts() -> &'static Fonts {
     FONTS.get_or_init(|| Fonts {
         regular: FontFace::Regular,
         bold: FontFace::SemiBold,
-        display: FontFace::Display,
         icons: crate::text::has_icons_font().then_some(FontFace::Icons),
     })
 }
@@ -561,4 +559,15 @@ mod tests {
         swap_rgba_bgra_inplace(&mut buf);
         assert_eq!(buf, [30, 20, 10, 200, 0, 128, 255, 255]);
     }
+}
+
+/// Debug aid: when `WINDOCK_DUMP=<dir>` is set, save `pm` composited over `bg` as `<dir>/<name>.png`
+/// (used for normal windows and popups, which `Canvas::present` does not cover).
+pub fn dump_png(name: &str, pm: &Pixmap, bg: Rgba) {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref() else { return };
+    let Some(mut out) = Pixmap::new(pm.width(), pm.height()) else { return };
+    out.fill(tiny_skia::Color::from_rgba8(bg[0], bg[1], bg[2], 255));
+    out.draw_pixmap(0, 0, pm.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    let _ = out.save_png(format!("{dir}/{name}.png"));
 }

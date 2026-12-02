@@ -366,6 +366,7 @@ impl MenuPanel {
                 }
             }
         }
+        gfx::dump_png("WinDock_Menu", pm, [32, 32, 32, 255]);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }

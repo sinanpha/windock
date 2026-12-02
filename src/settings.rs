@@ -923,7 +923,8 @@ impl Settings {
         let s = self.scale;
         let mut out = Lay { rows: vec![], y: (HEADER_H * s).round(), s };
         for tab in Tab::ALL {
-            let page_hit = search::matches(&query, tab.title()) || search::matches(&query, tab.subtitle());
+            // the page name matches: show the whole page (spec 5.6 matches title, description, page name)
+            let page_hit = search::matches(&query, tab.title());
             let matched: Vec<Row> = self
                 .layout_rows(tab)
                 .rows
@@ -1482,6 +1483,8 @@ impl Settings {
             let paint = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
             pm.draw_pixmap(0, m.title_h as i32, body.as_ref(), &paint, tiny_skia::Transform::identity(), None);
         }
+        let page = if self.searching() { "Search" } else { self.tab.title() };
+        gfx::dump_png(&format!("WinDock_Settings_{}", search::fold(page).replace(' ', "_")), &pm, theme::MICA_FALLBACK);
         self.pm = Some(pm);
     }
 
@@ -3113,6 +3116,7 @@ mod tests {
         s.start_search();
         s.search_type("phong to");
         assert!(s.rows.iter().any(|r| r.label == "Phóng to khi rê chuột"));
+        assert!(!s.rows.iter().any(|r| r.label == "Cỡ icon"), "only matching cards, not the whole page");
         assert!(s.rows.iter().any(|r| matches!(&r.kind, Kind::Section(t) if t == "Dock")));
     }
 

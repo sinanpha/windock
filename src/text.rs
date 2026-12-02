@@ -43,6 +43,7 @@ const MAX_GLYPH_CACHE: usize = 192;
 pub enum FontFace {
     Regular,
     SemiBold,
+    #[allow(dead_code)] // kept for large display titles; the Task Manager layout uses SemiBold
     Display,
     Icons,
 }
