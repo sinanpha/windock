@@ -1,20 +1,25 @@
 //! Embeds WinDock's multi-resolution application icon into `windock.exe` as a
-//! standard Win32 `.res` file (pure Rust, zero external build tools or crates).
+//! standard Win32 `.res` file (pure Rust). The artwork comes from `src/icon_art.rs`, the same
+//! code the app uses at runtime, so the exe icon and the in-app icon always match.
 
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "src/icon_art.rs"]
+mod icon_art;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/icon_art.rs");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os != "windows" || target_env != "msvc" {
         return;
     }
 
-    let sizes: [u32; 4] = [16, 32, 48, 256];
-    let icons: Vec<(u32, Vec<u8>)> = sizes.iter().map(|&sz| (sz, encode_icon_dib(sz))).collect();
+    let icons: Vec<(u32, Vec<u8>)> = icon_art::RESOURCE_SIZES
+        .iter().map(|&sz| (sz, encode_icon_dib(sz))).collect();
     let res = build_res_file(&icons);
 
     // Sanity check: 32-byte Win32 .res null header + non-empty payload
@@ -24,95 +29,6 @@ fn main() {
     let res_path = out_dir.join("windock.res");
     fs::write(&res_path, &res).expect("write windock.res");
     println!("cargo:rustc-link-arg-bin=windock={}", res_path.display());
-}
-
-fn sdf_rounded_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
-    let qx = (px - cx).abs() - (w * 0.5 - r);
-    let qy = (py - cy).abs() - (h * 0.5 - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-fn blend_over(dst: &mut [f32; 4], src: [u8; 4], cov: f32) {
-    let a = (src[3] as f32 / 255.0) * cov.clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return;
-    }
-    let out_a = a + dst[3] * (1.0 - a);
-    if out_a <= 0.0 {
-        return;
-    }
-    for i in 0..3 {
-        let sc = src[i] as f32 / 255.0;
-        dst[i] = (sc * a + dst[i] * dst[3] * (1.0 - a)) / out_a;
-    }
-    dst[3] = out_a;
-}
-
-fn sample_icon_pixel(x: f32, y: f32, s: f32) -> [u8; 4] {
-    let mut col = [0.0f32; 4]; // straight RGBA in 0..1
-    let pad = (s * 0.05).max(0.5);
-    let body = s - 2.0 * pad;
-    let rad = body * 0.24;
-
-    // Base rounded square + subtle rim
-    let d_body = sdf_rounded_rect(x, y, pad, pad, body, body, rad);
-    let body_cov = (0.5 - d_body).clamp(0.0, 1.0);
-    blend_over(&mut col, [26, 31, 48, 255], body_cov);
-    let stroke_w = (s * 0.03).max(1.0);
-    let rim_cov = (0.5 - (d_body.abs() - stroke_w * 0.5)).clamp(0.0, 1.0);
-    blend_over(&mut col, [120, 185, 255, 72], rim_cov);
-
-    // Top menu bar accent
-    let mb_x = pad + body * 0.14;
-    let mb_y = pad + body * 0.15;
-    let mb_w = body * 0.72;
-    let mb_h = (body * 0.09).max(1.5);
-    let d_mb = sdf_rounded_rect(x, y, mb_x, mb_y, mb_w, mb_h, mb_h * 0.5);
-    blend_over(&mut col, [255, 255, 255, 165], (0.5 - d_mb).clamp(0.0, 1.0));
-
-    // Soft glass window hint
-    let wx = pad + body * 0.18;
-    let wy = pad + body * 0.31;
-    let ww = body * 0.64;
-    let wh = body * 0.24;
-    let d_w = sdf_rounded_rect(x, y, wx, wy, ww, wh, (body * 0.06).max(1.0));
-    blend_over(&mut col, [76, 194, 255, 38], (0.5 - d_w).clamp(0.0, 1.0));
-
-    // Bottom frosted dock pill
-    let dx = pad + body * 0.10;
-    let dw = body * 0.80;
-    let dh = (body * 0.29).max(4.0);
-    let dy = pad + body - dh - body * 0.11;
-    let d_dock = sdf_rounded_rect(x, y, dx, dy, dw, dh, dh * 0.38);
-    blend_over(&mut col, [255, 255, 255, 42], (0.5 - d_dock).clamp(0.0, 1.0));
-    let dock_rim = (0.5 - (d_dock.abs() - (s * 0.022).max(0.75) * 0.5)).clamp(0.0, 1.0);
-    blend_over(&mut col, [255, 255, 255, 85], dock_rim);
-
-    // Three app tiles inside dock pill
-    let tile_colors = [[76, 194, 255, 255], [48, 209, 88, 255], [255, 159, 10, 255]];
-    let tw = (dw * 0.22).max(2.0);
-    let th = (dh * 0.64).max(2.0);
-    let gap = dw * 0.075;
-    let total_w = 3.0 * tw + 2.0 * gap;
-    let start_x = dx + (dw - total_w) / 2.0;
-    let ty = dy + (dh - th) / 2.0;
-    for (i, tc) in tile_colors.into_iter().enumerate() {
-        let tx = start_x + i as f32 * (tw + gap);
-        let d_t = sdf_rounded_rect(x, y, tx, ty, tw, th, (tw * 0.28).max(0.8));
-        blend_over(&mut col, tc, (0.5 - d_t).clamp(0.0, 1.0));
-    }
-
-    [
-        (col[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (col[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (col[2] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (col[3] * 255.0).round().clamp(0.0, 255.0) as u8,
-    ]
 }
 
 fn encode_icon_dib(size: u32) -> Vec<u8> {
@@ -133,14 +49,13 @@ fn encode_icon_dib(size: u32) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
     out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
 
-    let s = size as f32;
+    let pm = icon_art::render(size);
     let mut and_mask = vec![0u8; (and_stride * size) as usize];
     // Bottom-up 32-bit BGRA
     for row in 0..size {
-        let y = (size - 1 - row) as f32 + 0.5;
         for col in 0..size {
-            let x = col as f32 + 0.5;
-            let px = sample_icon_pixel(x, y, s);
+            let c = pm.pixel(col, size - 1 - row).expect("in bounds").demultiply();
+            let px = [c.red(), c.green(), c.blue(), c.alpha()];
             out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             if px[3] == 0 {
                 let byte_idx = (row * and_stride + col / 8) as usize;

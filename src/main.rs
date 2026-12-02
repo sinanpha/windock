@@ -19,6 +19,7 @@ mod explorer_tabs;
 mod filedrop;
 mod gfx;
 mod host;
+mod icon_art;
 mod icons;
 mod menu;
 mod menubar;

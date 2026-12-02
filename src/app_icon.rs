@@ -3,69 +3,17 @@
 
 use std::path::PathBuf;
 
-use tiny_skia::{Color, Pixmap};
+use tiny_skia::Pixmap;
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx;
 
 /// Render the WinDock application icon into a premultiplied RGBA pixmap.
 pub fn render_pixmap(size: u32) -> Pixmap {
-    let sz = size.max(1);
-    let mut pm = Pixmap::new(sz, sz).expect("valid pixmap size");
-    pm.fill(Color::TRANSPARENT);
-    let s = sz as f32;
-
-    // Rounded-square dark slate/indigo base
-    let pad = (s * 0.05).max(0.5);
-    let body = s - 2.0 * pad;
-    let rad = body * 0.24;
-    if let Some(p) = gfx::rounded_rect(pad, pad, body, body, rad) {
-        gfx::fill_path(&mut pm, &p, [26, 31, 48, 255]);
-        gfx::stroke_path(&mut pm, &p, [120, 185, 255, 72], (s * 0.03).max(1.0));
-    }
-
-    // Subtle top highlight / menu bar accent
-    let mb_x = pad + body * 0.14;
-    let mb_y = pad + body * 0.15;
-    let mb_w = body * 0.72;
-    let mb_h = (body * 0.09).max(1.5);
-    gfx::fill_rrect(&mut pm, mb_x, mb_y, mb_w, mb_h, mb_h / 2.0, [255, 255, 255, 165]);
-
-    // Soft glass desktop window hint in center
-    let wx = pad + body * 0.18;
-    let wy = pad + body * 0.31;
-    let ww = body * 0.64;
-    let wh = body * 0.24;
-    gfx::fill_rrect(&mut pm, wx, wy, ww, wh, (body * 0.06).max(1.0), [76, 194, 255, 38]);
-
-    // Bottom frosted dock pill
-    let dx = pad + body * 0.10;
-    let dw = body * 0.80;
-    let dh = (body * 0.29).max(4.0);
-    let dy = pad + body - dh - body * 0.11;
-    if let Some(p) = gfx::rounded_rect(dx, dy, dw, dh, dh * 0.38) {
-        gfx::fill_path(&mut pm, &p, [255, 255, 255, 42]);
-        gfx::stroke_path(&mut pm, &p, [255, 255, 255, 85], (s * 0.022).max(0.75));
-    }
-
-    // Three colorful app tiles sitting inside the dock pill
-    let tile_colors = [[76, 194, 255, 255], [48, 209, 88, 255], [255, 159, 10, 255]];
-    let tw = (dw * 0.22).max(2.0);
-    let th = (dh * 0.64).max(2.0);
-    let gap = dw * 0.075;
-    let total_w = 3.0 * tw + 2.0 * gap;
-    let start_x = dx + (dw - total_w) / 2.0;
-    let ty = dy + (dh - th) / 2.0;
-    for (i, col) in tile_colors.into_iter().enumerate() {
-        let tx = start_x + i as f32 * (tw + gap);
-        gfx::fill_rrect(&mut pm, tx, ty, tw, th, (tw * 0.28).max(0.8), col);
-    }
-
-    pm
+    crate::icon_art::render(size.max(1))
 }
 
 fn zero_mask_bytes(size: u32) -> Vec<u8> {
