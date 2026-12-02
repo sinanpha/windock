@@ -831,10 +831,9 @@ impl Settings {
     }
 
     fn select_tab(&mut self, tab: Tab) {
-        if self.search.take().is_some() {
-            self.tab = Tab::Overview; // force a rebuild below even when re-selecting the same page
-        }
-        if self.tab != tab {
+        // leaving a search always rebuilds, even when re-selecting the page it started from
+        let was_searching = self.search.take().is_some();
+        if was_searching || self.tab != tab {
             self.tab = tab;
             self.scroll = 0.0;
             self.hover = None;
@@ -3108,6 +3107,17 @@ mod tests {
         s.end_search();
         assert_eq!(s.tab, Tab::MenuBar);
         assert!(s.search.is_none());
+    }
+
+    #[test]
+    fn picking_overview_while_searching_from_overview_shows_the_page() {
+        let mut s = test_settings(Tab::Overview, 1.0);
+        let page: Vec<String> = s.rows.iter().map(|r| r.label.clone()).collect();
+        s.start_search();
+        s.search_type("phong to");
+        s.select_tab(Tab::Overview);
+        assert!(s.search.is_none());
+        assert_eq!(s.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>(), page, "Overview rebuilt, not stale results");
     }
 
     #[test]
