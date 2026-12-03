@@ -485,7 +485,7 @@ impl MenuBar {
         }
 
         // tray icons, newest on the left
-        let isz = (16.0 * s).min(hf - 6.0 * s).round();
+        let isz = (14.0 * s).min(hf - 8.0 * s).round();
         for (i, x0, x1) in layout.trays {
             region(pm, Hit::Tray(i), x0, x1);
             if let Some(img) = &self.tray[i].1 {
