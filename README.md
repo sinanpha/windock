@@ -1,6 +1,6 @@
 # WinDock
 
-Dock + Menu Bar kiểu macOS cho Windows 11, viết hoàn toàn bằng Rust (Win32 API qua crate `windows`, vẽ bằng `tiny-skia` và `ab_glyph`). Không dùng WebView hay Electron, file exe khoảng 1.5 MB.
+Dock + Menu Bar kiểu macOS cho Windows 11, viết hoàn toàn bằng Rust (Win32 API qua crate `windows`, vẽ hình bằng `tiny-skia`, vẽ chữ bằng DirectWrite với Segoe UI Variable và Segoe Fluent Icons). Không dùng WebView hay Electron, file exe khoảng 2.4 MB.
 
 | Vị trí | Nội dung |
 |---|---|
