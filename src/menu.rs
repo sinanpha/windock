@@ -549,7 +549,7 @@ pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
         items: items.to_vec(),
         scale,
         acrylic,
-        accent: gfx::windows_accent(),
+        accent: gfx::accent(),
         x,
         y,
         w,
