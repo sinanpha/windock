@@ -421,11 +421,12 @@ impl MenuBar {
             gfx::fill_rect(pm, lx + dx * (logo - q), ly + dy * (logo - q), q, q, white);
         }
         x += start_w + pill_gap;
-        let name = gfx::fit_text(&fonts.bold, fs, &self.app_name, 260.0 * s);
-        let tw = gfx::text_width(&fonts.bold, fs, &name);
+        let app_fg = [255, 255, 255, 224];
+        let name = gfx::fit_text(&fonts.regular, fs, &self.app_name, 260.0 * s);
+        let tw = gfx::text_width(&fonts.regular, fs, &name);
         let app_w = tw + left_pad * 2.0;
         region(pm, Hit::App, x, x + app_w);
-        gfx::draw_text(pm, &fonts.bold, fs, x + left_pad, base, &name, white);
+        gfx::draw_text(pm, &fonts.regular, fs, x + left_pad, base, &name, app_fg);
         x += app_w + 8.0 * s;
         let left_end = x;
 

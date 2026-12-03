@@ -10,6 +10,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -525,19 +526,49 @@ pub fn close_window(h: HWND) {
     }
 }
 
+/// True when `h` (or a window it owns) is currently the foreground window.
+fn is_foreground_of(h: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        fg == h || GetAncestor(fg, GA_ROOTOWNER) == h || GetAncestor(h, GA_ROOTOWNER) == GetAncestor(fg, GA_ROOTOWNER)
+    }
+}
+
 /// Bring a window to the front, restoring it if minimized.
+/// Never injects keystrokes (a synthetic ALT tap makes Office show KeyTips / opens classic menu bars).
 pub fn focus_window(h: HWND) {
     unsafe {
         restore_window(h);
-        let ok = SetForegroundWindow(h).as_bool();
-        let fg = GetForegroundWindow();
-        let already_active = fg == h || GetAncestor(fg, GA_ROOTOWNER) == h;
-        if !ok || !already_active {
-            // Classic workaround for the foreground lock: a synthetic ALT tap.
-            let inputs = [key_input(VK_MENU, false), key_input(VK_MENU, true)];
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-            let _ = SetForegroundWindow(h);
+        // 1. Plain SetForegroundWindow: succeeds whenever WinDock received the last input (dock/preview click).
+        if SetForegroundWindow(h).as_bool() || is_foreground_of(h) {
+            return;
         }
+        // 2. Share input state with the current foreground thread (no synthetic input at all).
+        let fg = GetForegroundWindow();
+        let my_tid = GetCurrentThreadId();
+        let fg_tid = if fg.is_invalid() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached {
+            let _ = AttachThreadInput(my_tid, fg_tid, false);
+        }
+        if is_foreground_of(h) {
+            return;
+        }
+        // 3. Last resort: a zero-distance mouse move (cursor is over WinDock's own dock/preview after a click),
+        //    which refreshes "last input" ownership without any visible effect or keystroke reaching other apps.
+        let mv = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 },
+            },
+        };
+        SendInput(&[mv], std::mem::size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(h);
     }
 }
 
