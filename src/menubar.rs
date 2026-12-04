@@ -433,11 +433,14 @@ impl MenuBar {
             }
             hits.push((hit, a, b));
         };
-        let lx = x + left_pad;
-        let q = ((logo - 1.5 * s) / 2.0).floor();
-        let ly = ((hf - logo) / 2.0).round();
+        // The glyph is a little smaller than its slot and softer than pure white, so it sits
+        // with the app name instead of outshining it.
+        let glyph = (11.0 * s).round();
+        let lx = (x + left_pad + (logo - glyph) / 2.0).round();
+        let q = ((glyph - 1.5 * s) / 2.0).floor();
+        let ly = ((hf - glyph) / 2.0).round();
         for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            gfx::fill_rect(pm, lx + dx * (logo - q), ly + dy * (logo - q), q, q, white);
+            gfx::fill_rect(pm, lx + dx * (glyph - q), ly + dy * (glyph - q), q, q, [255, 255, 255, 200]);
         }
         x += start_w + pill_gap;
         let app_fg = [255, 255, 255, 224];
