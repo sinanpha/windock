@@ -28,6 +28,7 @@ mod prof;
 mod search;
 mod settings;
 mod settings_frame;
+mod jumplist;
 mod shellview;
 mod sysinfo;
 mod taskbar;

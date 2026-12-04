@@ -198,7 +198,7 @@ pub fn exe_for_pid(pid: u32) -> String {
     s
 }
 
-unsafe fn read_string_prop(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+pub(crate) unsafe fn read_string_prop(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     let mut pv = store.GetValue(key).ok()?;
     let r = PropVariantToStringAlloc(&pv).ok().map(|p| take_pwstr(p));
     let _ = PropVariantClear(&mut pv);

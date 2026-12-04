@@ -22,6 +22,7 @@ use crate::browsers;
 use crate::filedrop::{self, Hint};
 use crate::config::{self, Config};
 use crate::gfx::{self, Canvas};
+use crate::jumplist;
 use crate::menu::{self, Anchor, Entry as MenuEntry};
 use crate::preview;
 use crate::util::{self, *};
@@ -1579,10 +1580,14 @@ fn browser_menu_info(d: &Dock, e: &Entry) -> Option<(browsers::Kind, String, Vec
 
 struct MenuInfo {
     key: String,
+    name: String,
     launch: Option<Launch>,
     pinned: bool,
     windows: Vec<HWND>,
-    location: Option<String>,
+    /// Jump list AppID inputs: explicit AppUserModelID and the pinned shortcut.
+    aumid: Option<String>,
+    pin: Option<String>,
+    exe: String,
     browser: Option<(browsers::Kind, String, Vec<(browsers::Profile, bool)>)>,
     /// The app's small icon, shown on its window entries like the Windows taskbar menu.
     icon: Option<Rc<tiny_skia::Pixmap>>,
@@ -1593,17 +1598,15 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
     let info = idx.and_then(|i| {
         with(|d| {
             let e = d.entries.get(i)?;
-            let location = if !e.exe.is_empty() {
-                Some(e.exe.clone())
-            } else {
-                e.pin.clone().filter(|p| !p.to_lowercase().starts_with("shell:"))
-            };
             Some(MenuInfo {
                 key: e.key.clone(),
+                name: e.name.clone(),
                 launch: e.launch.clone(),
                 pinned: e.pinned(),
                 windows: e.windows.clone(),
-                location,
+                aumid: e.aumid.clone(),
+                pin: e.pin.clone(),
+                exe: e.exe.clone(),
                 browser: browser_menu_info(d, e),
                 icon: e.icon.as_ref().map(|i| i.small.clone()),
             })
@@ -1611,18 +1614,38 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
         .flatten()
     });
     let mut items: Vec<MenuEntry> = vec![];
+    let mut targets: Vec<jumplist::Target> = vec![];
+    let mut app_id: Option<String> = None;
     match &info {
         Some(mi) => {
-            for (j, h) in mi.windows.iter().take(20).enumerate() {
-                let t = apps::title(*h);
-                let t: String = t.chars().take(60).collect();
-                let label = if t.is_empty() { "(cửa sổ)" } else { &t };
-                items.push(match &mi.icon {
-                    Some(img) => MenuEntry::image_item(100 + j, label, img.clone()),
-                    None => MenuEntry::item(100 + j, label, Some('\u{E737}')),
-                });
+            // Like the Windows taskbar: the app's jump list first.
+            app_id = jumplist::app_id(mi.aumid.as_deref(), mi.windows.first().copied(), mi.pin.as_deref());
+            let px = crate::theme::ICON_SIZE * with(|d| d.scale).unwrap_or(1.0);
+            let sections = app_id.as_deref().map(|id| jumplist::load(id, px)).unwrap_or_default();
+            for section in sections {
+                if !section.title.is_empty() {
+                    items.push(MenuEntry::header(section.title));
+                }
+                for item in section.items {
+                    match item {
+                        jumplist::Item::Separator => items.push(MenuEntry::Separator),
+                        jumplist::Item::Entry { name, icon, target } if targets.len() < 100 => {
+                            let id = 500 + targets.len();
+                            // A shortcut without an icon of its own shows the app's, as on the taskbar.
+                            let icon = icon.or_else(|| {
+                                matches!(target, jumplist::Target::Link(_)).then(|| mi.icon.clone()).flatten()
+                            });
+                            items.push(match icon {
+                                Some(img) => MenuEntry::image_item(id, name, img),
+                                None => MenuEntry::item(id, name, Some('\u{E8A5}')),
+                            });
+                            targets.push(target);
+                        }
+                        jumplist::Item::Entry { .. } => {}
+                    }
+                }
             }
-            if !mi.windows.is_empty() {
+            if !targets.is_empty() {
                 items.push(MenuEntry::Separator);
             }
             if let Some((kind, _, profiles)) = &mi.browser {
@@ -1649,12 +1672,12 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                 }
                 items.push(MenuEntry::Separator);
             }
+            // The app itself: opens a new instance.
             if mi.launch.is_some() {
-                items.push(MenuEntry::item(1, "Mở cửa sổ mới", Some('\u{E8A7}')));
-                items.push(MenuEntry::item(4, "Chạy với quyền quản trị", Some('\u{EA18}')));
-            }
-            if mi.location.is_some() {
-                items.push(MenuEntry::item(5, "Mở vị trí file", Some('\u{E8DA}')));
+                items.push(match &mi.icon {
+                    Some(img) => MenuEntry::image_item(1, &mi.name, img.clone()),
+                    None => MenuEntry::item(1, &mi.name, Some('\u{E8A7}')),
+                });
             }
             if mi.launch.is_some() || mi.pinned {
                 items.push(if mi.pinned {
@@ -1664,10 +1687,12 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                 });
             }
             if !mi.windows.is_empty() {
-                items.push(MenuEntry::Separator);
-                items.push(MenuEntry::danger_item(
+                if !end_task_pids(&mi.windows).is_empty() {
+                    items.push(MenuEntry::item(6, "Kết thúc tác vụ", Some('\u{E733}')));
+                }
+                items.push(MenuEntry::item(
                     3,
-                    if mi.windows.len() > 1 { "Đóng tất cả cửa sổ" } else { "Thoát" },
+                    if mi.windows.len() > 1 { "Đóng tất cả cửa sổ" } else { "Đóng cửa sổ" },
                     Some('\u{E711}'),
                 ));
             }
@@ -1695,20 +1720,16 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                 close_app(i);
             }
         }
-        4 => {
-            if let Some(l) = info.as_ref().and_then(|m| m.launch.clone()) {
-                util::launch_verb("runas", &l.path, l.args.as_deref());
-            }
-        }
-        5 => {
-            if let Some(p) = info.as_ref().and_then(|m| m.location.clone()) {
-                util::open_file_location(&p);
+        6 => {
+            if let Some(m) = info.as_ref() {
+                end_task(&m.windows);
             }
         }
         c @ 10..20 => crate::run_app_menu(c),
-        c @ 100..200 => {
-            if let Some(h) = info.as_ref().and_then(|m| m.windows.get(c - 100)) {
-                util::focus_window(*h);
+        c @ 500..600 => {
+            if let (Some(t), Some(m)) = (targets.get(c - 500), info.as_ref()) {
+                let app = jumplist::App { id: app_id.as_deref().unwrap_or(""), exe: &m.exe };
+                jumplist::open(t, hwnd, &app);
             }
         }
         c @ 200..300 => {
@@ -1726,6 +1747,46 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
             }
         }
         _ => {}
+    }
+}
+
+/// Processes "End task" would stop for these windows: the real app behind a UWP frame, never
+/// Explorer (the shell itself) or WinDock.
+fn end_task_pids(windows: &[HWND]) -> Vec<u32> {
+    let own = std::process::id();
+    let mut pids: Vec<u32> = vec![];
+    for &h in windows {
+        let mut pid = 0u32;
+        unsafe {
+            let core = if apps::window_meta(h).class == "ApplicationFrameWindow" {
+                FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None).ok()
+            } else {
+                None
+            };
+            GetWindowThreadProcessId(core.unwrap_or(h), Some(&mut pid));
+        }
+        let exe = apps::exe_for_pid(pid);
+        let name = exe.rsplit('\\').next().unwrap_or("");
+        let shell = ["explorer.exe", "ApplicationFrameHost.exe", "ShellHost.exe", "ShellExperienceHost.exe"]
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s));
+        if pid != 0 && pid != own && !shell && !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// "End task", as on the Windows taskbar: stop the app's processes without asking it first.
+fn end_task(windows: &[HWND]) {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    for pid in end_task_pids(windows) {
+        unsafe {
+            if let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(p, 1);
+                let _ = CloseHandle(p);
+            }
+        }
     }
 }
 

@@ -84,6 +84,8 @@ pub enum Entry {
         items: Vec<Entry>,
     },
     Separator,
+    /// Section title such as the shell jump list's "Recent": secondary text, not clickable.
+    Header(String),
 }
 
 impl Entry {
@@ -107,6 +109,10 @@ impl Entry {
         Entry::Item { id, label: label.into(), icon: None, checked: false, disabled: false, danger: false, image: Some(image) }
     }
 
+    pub fn header(label: impl Into<String>) -> Self {
+        Entry::Header(label.into())
+    }
+
     pub fn submenu(label: impl Into<String>, icon: Option<char>, items: Vec<Entry>) -> Self {
         Entry::Submenu { label: label.into(), icon, items }
     }
@@ -115,7 +121,7 @@ impl Entry {
         match self {
             Entry::Item { disabled, .. } => !disabled,
             Entry::Submenu { items, .. } => !items.is_empty(),
-            Entry::Separator => false,
+            Entry::Separator | Entry::Header(_) => false,
         }
     }
 }
@@ -214,7 +220,7 @@ fn has_gutter(items: &[Entry]) -> bool {
     items.iter().any(|e| match e {
         Entry::Item { icon, checked, image, .. } => icon.is_some() || image.is_some() || *checked,
         Entry::Submenu { icon, .. } => icon.is_some(),
-        Entry::Separator => false,
+        Entry::Separator | Entry::Header(_) => false,
     })
 }
 
@@ -269,6 +275,12 @@ impl MenuPanel {
                     rows.push((y, m.row_h));
                     y += m.row_h;
                 }
+                Entry::Header(label) => {
+                    // Starts at the icon column, so it may use the gutter as well.
+                    max_text = max_text.max(gfx::text_width(&fonts.regular, fs, label) - (text_x - m.icon_x));
+                    rows.push((y, m.row_h));
+                    y += m.row_h;
+                }
             }
         }
         let w = (text_x + max_text + right_pad).clamp(180.0 * s, 360.0 * s).ceil() as i32;
@@ -316,6 +328,11 @@ impl MenuPanel {
                 Entry::Separator => {
                     // Windows 11 MenuFlyoutSeparator spans the full width, 4px space above/below.
                     gfx::fill_rect(pm, 0.0, mid.floor(), wf, 1.0, DIVIDER);
+                }
+                Entry::Header(label) => {
+                    let x = if self.gutter { m.icon_x } else { text_x };
+                    let t = gfx::fit_text(&fonts.regular, fs, label, wf - m.side_margin - 12.0 * s - x);
+                    gfx::draw_text(pm, &fonts.regular, fs, x, mid + fs * 0.35, &t, theme::TEXT_SECONDARY);
                 }
                 Entry::Item { id: _, label, icon, checked, disabled, danger, image } => {
                     let (hover_bg, txt_col, ic_col) = item_colors(*danger, *disabled, *checked, hovered, self.accent);
