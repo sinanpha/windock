@@ -4,7 +4,7 @@
 //! windows are hidden. The original auto-hide state is written to disk first, so that
 //! even after a crash `windock --restore-taskbar` can put everything back.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -13,6 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ORIGINAL: AtomicIsize = AtomicIsize::new(-1);
+/// Taskbar edge on which the shell refused auto-hide (Windows offers it only at the bottom);
+/// -1 = none. Asking again there would only make the shell notify every app bar, which ask again.
+static AUTOHIDE_REFUSED_EDGE: AtomicI32 = AtomicI32::new(-1);
 
 fn state_file() -> std::path::PathBuf {
     crate::config::dir().join("taskbar_state.txt")
@@ -79,13 +82,96 @@ pub fn enforce() {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
+    let mut reshown = false;
     for h in taskbars() {
         unsafe {
             if IsWindowVisible(h).as_bool() {
                 let _ = ShowWindow(h, SW_HIDE);
+                reshown = true;
             }
         }
     }
+    if reshown {
+        // Explorer shows the taskbar again after its settings change (e.g. a new position),
+        // which also turns auto-hide off: a hidden taskbar would keep reserving its strip.
+        ensure_autohide();
+    }
+}
+
+/// Whether WinDock is hiding the native taskbar.
+pub fn is_hidden() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Rectangles of Explorer's taskbar windows (hidden ones keep their position).
+pub fn rects() -> Vec<RECT> {
+    taskbars()
+        .into_iter()
+        .filter_map(|h| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(h, &mut r) }.ok().map(|_| r)
+        })
+        .collect()
+}
+
+/// Thickness of a native taskbar (from `rects`) docked along the top edge of `mon`, 0 when
+/// there is none. It keeps reserving that strip even while hidden, because Windows offers
+/// auto-hide only for a taskbar at the bottom.
+pub fn top_strip(rects: &[RECT], mon: RECT) -> i32 {
+    let mut best = 0;
+    for &r in rects {
+        let spans = r.left <= mon.left + 1 && r.right >= mon.right - 1;
+        let thick = r.bottom - mon.top;
+        if spans && r.top <= mon.top && thick > 0 && thick < (mon.bottom - mon.top) / 3 {
+            best = best.max(thick);
+        }
+    }
+    best
+}
+
+/// An app bar moved or the taskbar state changed: Windows turns auto-hide off when the
+/// taskbar is moved to another edge in Settings, after which the hidden taskbar reserves
+/// its strip again and pushes the Menu Bar's reserved area below it. Coalesced, since every
+/// WinDock bar gets the same notification.
+pub fn recheck() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    ensure_autohide();
+}
+
+fn ensure_autohide() {
+    let state = get_state();
+    if state & ABS_AUTOHIDE as isize != 0 {
+        AUTOHIDE_REFUSED_EDGE.store(-1, Ordering::Relaxed);
+        return;
+    }
+    let edge = taskbar_edge();
+    if edge == AUTOHIDE_REFUSED_EDGE.load(Ordering::Relaxed) {
+        return;
+    }
+    set_state(state | ABS_AUTOHIDE as isize);
+    if get_state() & ABS_AUTOHIDE as isize == 0 {
+        AUTOHIDE_REFUSED_EDGE.store(edge, Ordering::Relaxed);
+    }
+}
+
+fn taskbar_edge() -> i32 {
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+    unsafe {
+        SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd);
+    }
+    abd.uEdge as i32
 }
 
 pub fn restore() {
@@ -97,13 +183,29 @@ pub fn restore() {
 }
 
 fn show_all(state: isize) {
-    for h in taskbars() {
+    let bars = taskbars();
+    for &h in &bars {
         unsafe {
             let _ = ShowWindow(h, SW_SHOWNA);
         }
     }
     set_state(state);
-    let _ = std::fs::remove_file(state_file());
+    // Keep the saved original while Explorer is not there (restarting / crashed): the restore
+    // did not reach it, and deleting the file would make the next run record auto-hide as the
+    // user's own setting.
+    if !bars.is_empty() {
+        let _ = std::fs::remove_file(state_file());
+    }
+}
+
+/// After Explorer (re)starts — also at logon when WinDock was faster than Explorer — the new
+/// taskbar has neither auto-hide nor our hiding: apply both again.
+pub fn reapply() {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    ensure_autohide();
+    enforce();
 }
 
 /// `windock --restore-taskbar`: recovery after a crash.
@@ -113,4 +215,24 @@ pub fn force_restore() {
         .and_then(|s| s.trim().parse::<isize>().ok())
         .unwrap_or(ABS_ALWAYSONTOP as isize);
     show_all(original);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn top_strip_finds_a_taskbar_on_the_top_edge_of_its_monitor() {
+        let mon = rc(0, 0, 2880, 1800);
+        assert_eq!(top_strip(&[rc(0, 0, 2880, 96)], mon), 96);
+        // Bottom taskbar (auto-hidden: pushed partly off screen), or one on another monitor.
+        assert_eq!(top_strip(&[rc(0, 1798, 2880, 1894), rc(2880, 0, 4560, 60)], mon), 0);
+        // A left/right taskbar spans the height, not the width.
+        assert_eq!(top_strip(&[rc(0, 0, 96, 1800)], mon), 0);
+        assert_eq!(top_strip(&[], mon), 0);
+    }
 }

@@ -91,26 +91,106 @@ pub fn path() -> PathBuf {
     dir().join("config.toml")
 }
 
+/// Set while `config.toml` exists but could not be read or parsed: saving is then refused, so
+/// a typo or a file locked by antivirus / OneDrive never gets overwritten with the defaults
+/// (that used to wipe the user's pinned apps).
+static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn load() -> Config {
+    use std::sync::atomic::Ordering;
     let p = path();
-    if let Ok(s) = std::fs::read_to_string(&p) {
-        match toml::from_str::<Config>(&s) {
-            Ok(c) => return c,
-            Err(e) => eprintln!("config.toml lỗi, dùng mặc định: {e}"),
+    match read_with_retry(&p) {
+        Ok(bytes) => match parse(&bytes) {
+            Ok(c) => {
+                BROKEN.store(false, Ordering::SeqCst);
+                c
+            }
+            Err(e) => {
+                BROKEN.store(true, Ordering::SeqCst);
+                let _ = std::fs::copy(&p, dir().join("config.toml.bad"));
+                warn_once(&format!(
+                    "File cấu hình có lỗi nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.
+
+{}
+
+Lỗi: {e}",
+                    p.display()
+                ));
+                Config::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // First run: start from the apps pinned to the Windows taskbar.
+            BROKEN.store(false, Ordering::SeqCst);
+            let mut c = Config::default();
+            c.pinned = default_pins();
+            save(&c);
+            c
         }
-        return Config::default();
+        Err(e) => {
+            BROKEN.store(true, Ordering::SeqCst);
+            warn_once(&format!(
+                "Không đọc được file cấu hình nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file.
+
+{}
+
+Lỗi: {e}",
+                p.display()
+            ));
+            Config::default()
+        }
     }
-    let mut c = Config::default();
-    c.pinned = default_pins();
-    save(&c);
-    c
+}
+
+/// Antivirus and sync clients briefly lock files: retry a sharing violation a few times.
+fn read_with_retry(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let mut last = None;
+    for _ in 0..5 {
+        match std::fs::read(p) {
+            Ok(b) => return Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("read failed")))
+}
+
+/// Parse the file's bytes, tolerating a UTF-8 BOM (Notepad) and stray non-UTF-8 bytes.
+fn parse(bytes: &[u8]) -> Result<Config, toml::de::Error> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    toml::from_str::<Config>(&String::from_utf8_lossy(bytes))
+}
+
+/// Tell the user once per run, without blocking the caller (config loads on the UI thread).
+fn warn_once(msg: &str) {
+    if WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+        MessageBoxW(None, windows::core::PCWSTR(text.as_ptr()), windows::core::w!("WinDock"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    });
 }
 
 pub fn save(c: &Config) {
+    if BROKEN.load(std::sync::atomic::Ordering::SeqCst) {
+        return; // never replace a file we could not read (see BROKEN)
+    }
     let _ = std::fs::create_dir_all(dir());
     if let Ok(s) = toml::to_string_pretty(c) {
         crate::util::atomic_write(&path(), &s);
     }
+}
+
+/// Load from disk, change one thing, save: each writer touches only its own field, so writers
+/// holding older copies (Dock, Settings, tray) no longer revert each other's changes.
+pub fn update(f: impl FnOnce(&mut Config)) {
+    let mut c = load();
+    f(&mut c);
+    save(&c);
 }
 
 /// Import the apps currently pinned to the Windows taskbar.

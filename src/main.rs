@@ -24,9 +24,11 @@ mod icons;
 mod menu;
 mod menubar;
 mod preview;
+mod prof;
 mod search;
 mod settings;
 mod settings_frame;
+mod shellview;
 mod sysinfo;
 mod taskbar;
 mod text;
@@ -180,7 +182,11 @@ fn main() {
         // Never leave the user without a taskbar, even if we panic.
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            taskbar::restore();
+            // A panic on a worker thread (Explorer tabs, launcher) leaves the app running: then
+            // restoring would show the native taskbar next to the Dock until a restart.
+            if GetCurrentThreadId() == MAIN_THREAD.load(Ordering::SeqCst) {
+                taskbar::restore();
+            }
             default_hook(info);
         }));
         let _ = SetConsoleCtrlHandler(Some(console_handler), true);
@@ -198,6 +204,9 @@ fn main() {
         }
 
         cleanup();
+        // COM objects held in thread-locals must go now, not inside ExitProcess.
+        sysinfo::shutdown();
+        text::shutdown();
         if let Some(m) = mutex {
             let _ = ReleaseMutex(m);
         }

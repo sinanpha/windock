@@ -2055,7 +2055,13 @@ fn merge_window(
 
     // Wait for the newly spawned Explorer window to register its PIDL in IShellWindows.
     let Some(src) = wait_for_location(secondary, Duration::from_millis(2500), cached_sw) else {
-        return None;
+        // No location to move (a special folder, or Explorer was slow): leave this window as it
+        // is, and remember it so each later activation does not wait 2.5 s for it again.
+        let snap = snapshot_cabinet_tabs();
+        if let Ok(mut tr) = tracker().lock() {
+            tr.admit(sec_raw, &snap, Instant::now());
+        }
+        return Some(snap);
     };
 
     // Re-check tear-out AFTER waiting in case Explorer created `secondary` right before
@@ -2080,7 +2086,8 @@ fn merge_window(
         s.suppress(primary_raw, now, Duration::from_secs(3));
     }
 
-    if open_location_in_primary(primary, &src, true, Some(secondary), cached_sw) {
+    let merged = open_location_in_primary(primary, &src, true, Some(secondary), cached_sw);
+    if merged {
         if unsafe { IsWindow(Some(secondary)).as_bool() } {
             close_cabinet_completely(secondary);
         }
@@ -2089,6 +2096,10 @@ fn merge_window(
     let post_snap = snapshot_cabinet_tabs();
     if let Ok(mut tr) = tracker().lock() {
         let now = Instant::now();
+        if !merged {
+            // Keep the window the merge could not move instead of retrying it forever.
+            tr.admit(sec_raw, &post_snap, now);
+        }
         tr.admit(primary_raw, &post_snap, now);
         tr.recent_loss.clear();
         tr.last_fg_cabinet = Some(primary_raw);

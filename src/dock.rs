@@ -32,6 +32,8 @@ const T_TASKBAR: usize = 3;
 const T_PROGRESS: usize = 4;
 const T_DISPLAY: usize = 5;
 const T_REFRESH_DEBOUNCE: usize = 6;
+/// Coalesces bursts of ABN_POSCHANGED (see `APPBAR_SETTLE_MS`).
+const T_APPBAR: usize = 7;
 const REFRESH_DEBOUNCE_MS: u32 = 50;
 const ATTN_SECS: f32 = 1.5;
 
@@ -543,7 +545,7 @@ impl Dock {
             self.progress_anim = any_indeterminate;
             unsafe {
                 if any_indeterminate {
-                    SetTimer(Some(self.hwnd), T_PROGRESS, 40, None);
+                    SetTimer(Some(self.hwnd), T_PROGRESS, 80, None);
                 } else {
                     let _ = KillTimer(Some(self.hwnd), T_PROGRESS);
                 }
@@ -906,6 +908,9 @@ impl Dock {
             wins.retain(|&h| util::monitor_of_window(h) == self.hmon);
         }
         let (small, large) = self.icon_px();
+        // Before the Dock is first shown, extract icons right away (the Dock appears complete);
+        // after that, a new app's icon is extracted on the icon thread so the UI never stalls.
+        let async_icons = self.last_render.is_some();
         let mut entries: Vec<Entry> = self
             .pins
             .iter()
@@ -946,13 +951,34 @@ impl Dock {
             // reuse what we already know about this app
             let old = self.entries.iter().find(|e| e.key == key);
             let (name, launch, icon, icon_tried) = match old {
-                Some(o) => (o.name.clone(), o.launch.clone(), o.icon.clone(), o.icon_tried),
-                None => {
+                // (an icon dropped by `invalidate_icons` is not "tried": fetch it again below)
+                Some(o) if o.icon.is_some() || o.icon_tried => (o.name.clone(), o.launch.clone(), o.icon.clone(), o.icon_tried),
+                _ => {
                     let launch = apps::launch_for(&m);
-                    let icon = apps::icon_source(&m, launch.as_ref())
-                        .and_then(|src| apps::icon_for(&src, small, large))
-                        .or_else(|| (!m.exe.is_empty()).then(|| apps::icon_for(&m.exe, small, large)).flatten())
-                        .or_else(|| apps::icon_for_window(h));
+                    let sources = [apps::icon_source(&m, launch.as_ref()), (!m.exe.is_empty()).then(|| m.exe.clone())];
+                    let mut icon = None;
+                    let mut pending = false;
+                    for src in sources.iter().flatten() {
+                        if async_icons {
+                            match apps::icon_for_async(src, small, large) {
+                                apps::IconLookup::Ready(set) => icon = Some(set),
+                                apps::IconLookup::Pending => pending = true,
+                                apps::IconLookup::Missing => continue,
+                            }
+                        } else {
+                            icon = apps::icon_for(src, small, large);
+                            if icon.is_none() {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if pending {
+                        // The icon is being extracted off the UI thread: the app joins the Dock
+                        // when it is ready (WM_APP_ICONS), without a letter placeholder first.
+                        continue;
+                    }
+                    let icon = icon.or_else(|| apps::icon_for_window(h));
                     (apps::app_name(&m), launch, icon, true)
                 }
             };
@@ -1060,7 +1086,10 @@ impl Dock {
 
     /// Persist `cfg.pinned` and rebuild the dock after pins were added, removed or moved.
     fn pins_changed(&mut self) {
-        config::save(&self.cfg);
+        // Write only the pins: this dock's copy of the other settings may be older than the
+        // file (a tray change, Settings), and saving it whole would revert those.
+        let pinned = self.cfg.pinned.clone();
+        config::update(|c| c.pinned = pinned);
         // the other docks (other monitors) pick the new pins up from config.toml
         if DOCKS.with(|d| d.try_borrow().map(|g| g.len() > 1).unwrap_or(true)) {
             util::post(&DOCK_HWND, WM_APP_RELOAD);
@@ -1068,6 +1097,8 @@ impl Dock {
         self.refresh();
         self.update_metrics();
         self.render();
+        // An open Settings window lists the pins too: keep its rows (and their indices) current.
+        crate::settings::refresh_lists();
     }
 
     fn check_fullscreen(&mut self) {
@@ -1224,10 +1255,13 @@ fn draw_badge<T: gfx::DrawTarget + ?Sized>(pm: &mut T, badge: &tiny_skia::Pixmap
 fn draw_label<T: gfx::DrawTarget + ?Sized>(pm: &mut T, s: f32, w: i32, cx: f32, top: f32, text: &str) {
     let fonts = gfx::fonts();
     let fs = 13.0 * s;
+    // Shorten names wider than the dock: a wider bubble also made `clamp` panic (min > max).
+    let text = gfx::fit_text(&fonts.regular, fs, text, (w as f32 - 26.0 * s).max(20.0 * s));
+    let text = text.as_str();
     let tw = gfx::text_width(&fonts.regular, fs, text);
     let bw = tw + 22.0 * s;
     let bh = 26.0 * s;
-    let bx = (cx - bw / 2.0).clamp(2.0, w as f32 - bw - 2.0);
+    let bx = (cx - bw / 2.0).clamp(2.0, (w as f32 - bw - 2.0).max(2.0));
     let by = (top - bh - 10.0 * s).max(1.0);
     if let Some(p) = gfx::rounded_rect(bx, by, bw, bh, 7.0 * s) {
         gfx::fill_path(pm, &p, [36, 36, 40, 235]);
@@ -1784,6 +1818,7 @@ fn perform_refresh_all() {
 // ---------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("dock", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     // messages of this window act on its dock; app-wide ones arrive at the hub (primary dock)
     let _g = CurrentGuard::enter(hwnd);
     match msg {
@@ -1869,7 +1904,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CAPTURECHANGED => {
             // our own ReleaseCapture happens after taking start_down/trash_down/drag (ignored here)
             with(|d| {
-                let had_edge = d.start_down.take().is_some() | d.trash_down.take().is_some();
+                let had_edge = d.start_down.take().is_some() | d.trash_down.take().is_some() | d.pressed.take().is_some();
                 d.cancel_drag();
                 if had_edge {
                     d.render();
@@ -2048,13 +2083,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         d.check_fullscreen();
                     });
                 }
-                T_TASKBAR => crate::taskbar::enforce(),
+                T_TASKBAR => {
+                    crate::taskbar::enforce();
+                    crate::menubar::recheck_taskbar_strip();
+                }
                 T_PROGRESS => {
                     with(|d| d.render());
                 }
                 T_DISPLAY => {
                     let _ = KillTimer(Some(hwnd), T_DISPLAY);
                     on_display_change();
+                }
+                T_APPBAR => {
+                    let _ = KillTimer(Some(hwnd), T_APPBAR);
+                    crate::taskbar::recheck();
+                    sync_appbar();
                 }
                 T_REFRESH_DEBOUNCE => {
                     let _ = KillTimer(Some(hwnd), T_REFRESH_DEBOUNCE);
@@ -2103,9 +2146,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_APP_ICONS => {
+            if apps::take_finished_icons() {
+                perform_refresh_all();
+            }
+            LRESULT(0)
+        }
         WM_APP_APPBAR => {
-            if wp.0 as u32 == ABN_POSCHANGED {
-                sync_appbar();
+            if matches!(wp.0 as u32, ABN_POSCHANGED | ABN_STATECHANGE) {
+                // Each check is a synchronous round trip to Explorer; one per burst is enough.
+                SetTimer(Some(hwnd), T_APPBAR, util::APPBAR_SETTLE_MS, None);
             }
             LRESULT(0)
         }
@@ -2159,8 +2209,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if util::SELF_BROADCAST.load(Ordering::SeqCst) {
                     return LRESULT(0); // our own broadcast (tray start), not an Explorer restart
                 }
-                // Explorer restarted: re-register our app bar and hide the new taskbar.
-                crate::taskbar::enforce();
+                // Explorer restarted: re-register our app bar, auto-hide and hide the new taskbar.
+                crate::taskbar::reapply();
                 let reserve = with(|d| d.cfg.reserve_space).unwrap_or(false);
                 if reserve {
                     util::appbar_register(hwnd);
@@ -2176,6 +2226,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // ---------------------------------------------------------------- win event hooks
 
 unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+    let _prof = crate::prof::Scope::new("winevent", event, (id_object == OBJID_WINDOW.0 && id_child == 0) as usize);
     if event == EVENT_SYSTEM_FOREGROUND {
         util::observe_start_window_event(hwnd, true, false);
         util::notify_window_activity();
@@ -2450,6 +2501,10 @@ pub fn destroy() {
     DOCKS.with(|d| d.borrow_mut().clear());
     DOCK_HWND.store(0, Ordering::SeqCst);
     REFRESH_PENDING.store(false, Ordering::SeqCst);
+    // A redraw / foreground request still queued for the destroyed hub would keep these set
+    // forever (badges, progress and fullscreen hiding would stop updating after Standby).
+    FG_PENDING.store(false, Ordering::SeqCst);
+    REDRAW_PENDING.store(false, Ordering::SeqCst);
 }
 
 /// Device names of the monitors that have a dock, to notice monitors being (dis)connected.

@@ -26,6 +26,7 @@ const T_CLOCK: usize = 1;
 const T_TIP: usize = 2;
 const T_VOL_TIP: usize = 3;
 const T_TITLE_DEBOUNCE: usize = 4;
+const T_APPBAR: usize = 5;
 const TITLE_DEBOUNCE_MS: u32 = 80;
 
 const BAR_EDGE_PAD: f32 = 6.0;
@@ -91,10 +92,22 @@ fn layout_right_items(
 
     let tray_slot = (TRAY_SLOT * s).round();
     let ov_w = (OVERFLOW_SLOT * s).round();
-    let overflow_reserve = if overflow_count > 0 { ov_w + pill_gap } else { 0.0 };
+    let floor = left_end + 120.0 * s;
+    let fit = |reserve: f32| {
+        let mut x = rx;
+        let mut n = 0;
+        while n < tray_count && x - tray_slot >= floor + reserve {
+            x -= tray_slot + pill_gap;
+            n += 1;
+        }
+        n
+    };
+    // Icons that do not fit move into the overflow drawer, so the chevron shows for them too.
+    let chevron = overflow_count > 0 || fit(0.0) < tray_count;
+    let overflow_reserve = if chevron { ov_w + pill_gap } else { 0.0 };
     let mut trays = Vec::new();
     for i in (0..tray_count).rev() {
-        if rx - tray_slot < left_end + 120.0 * s + overflow_reserve {
+        if rx - tray_slot < floor + overflow_reserve {
             break;
         }
         let x0 = rx - tray_slot;
@@ -102,7 +115,7 @@ fn layout_right_items(
         rx = x0 - pill_gap;
     }
 
-    let overflow = if overflow_count > 0 && rx - ov_w >= left_end + 80.0 * s {
+    let overflow = if chevron && rx - ov_w >= left_end + 80.0 * s {
         let x0 = rx - ov_w;
         let range = (x0, rx);
         rx = x0 - pill_gap;
@@ -129,6 +142,8 @@ enum Hit {
 struct MenuBar {
     hwnd: HWND,
     hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    /// Display device name: monitor handles can change on a display change, names do not.
+    device: String,
     canvas: Canvas,
     cfg: Config,
     mon: RECT,
@@ -140,8 +155,12 @@ struct MenuBar {
     pressed: Option<Hit>,
     captured: bool,
     start_down: Option<(f32, f32, StartClickIntent)>,
+    /// Last reservation decision: the Menu Bar sits inside a top taskbar's strip (see `sync_appbar`).
+    inside_taskbar: bool,
     tray: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>,
     overflow_count: usize,
+    /// Tray icons that did not fit on this bar: shown in the overflow drawer instead.
+    spill: Vec<TrayKey>,
     raw_fg_hwnd: HWND,
     fg_hwnd: HWND,
     app_name: String,
@@ -484,6 +503,9 @@ impl MenuBar {
             }
         }
 
+        let shown = layout.trays.len().min(self.tray.len());
+        self.spill = self.tray[..self.tray.len() - shown].iter().map(|t| t.0).collect();
+
         // tray icons, newest on the left
         let isz = (14.0 * s).min(hf - 8.0 * s).round();
         for (i, x0, x1) in layout.trays {
@@ -718,7 +740,7 @@ fn do_click(hit: Hit, kind: Click) {
                 with_all(|b| b.render());
                 return;
             }
-            if let Some((anchor, toggle_rect, s)) = with(|b| {
+            if let Some((anchor, toggle_rect, s, spill)) = with(|b| {
                 let r = b.hit_range(Hit::TrayOverflow)?;
                 let rect = RECT {
                     left: b.mon.left + r.0.floor() as i32,
@@ -726,11 +748,11 @@ fn do_click(hit: Hit, kind: Click) {
                     right: b.mon.left + r.1.ceil() as i32,
                     bottom: b.mon.top + b.h,
                 };
-                Some((tray_anchor(r, b), rect, b.scale))
+                Some((tray_anchor(r, b), rect, b.scale, b.spill.clone()))
             })
             .flatten()
             {
-                crate::tray_overflow::toggle(anchor.x, anchor.y + (6.0 * s).round() as i32, toggle_rect, s);
+                crate::tray_overflow::toggle(anchor.x, anchor.y + (6.0 * s).round() as i32, toggle_rect, s, spill);
                 with_all(|b| b.render());
             }
         }
@@ -742,11 +764,11 @@ fn do_click(hit: Hit, kind: Click) {
         }
         Hit::Volume | Hit::Network | Hit::Battery => {
             tooltip::hide();
-            util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x41)]); // Win+A (Windows 11 Quick Settings)
+            crate::shellview::toggle(crate::shellview::CONTROL_CENTER, VIRTUAL_KEY(0x41)); // Win+A
         }
         Hit::Clock => {
             tooltip::hide();
-            util::send_keys(&[VK_LWIN, VIRTUAL_KEY(0x4E)]); // Win+N
+            crate::shellview::toggle(crate::shellview::ACTION_CENTER, VIRTUAL_KEY(0x4E)); // Win+N
         }
     }
 }
@@ -786,6 +808,7 @@ fn bar_menu() {
 // ---------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("menubar", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     let _g = CurrentGuard::enter(hwnd);
     match msg {
         WM_MOUSEMOVE => {
@@ -847,6 +870,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 h
             })
             .flatten();
+            // A press cancels the pending hover tooltip; otherwise it pops up next to the menu or
+            // flyout the click opens.
+            let _ = KillTimer(Some(hwnd), T_TIP);
+            tooltip::hide();
             if msg == WM_LBUTTONDOWN && hit.is_some() {
                 if hit == Some(Hit::Start) {
                     let intent = util::capture_start_click_intent();
@@ -937,8 +964,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
             let p = util::cursor_pos();
             let over_volume = with(|b| b.hit_at((p.x - b.mon.left) as f32) == Some(Hit::Volume)).unwrap_or(false);
-            if over_volume {
-                sysinfo::change_volume(if delta > 0 { 0.04 } else { -0.04 });
+            // Touchpads send many small deltas: step 4% per notch (WHEEL_DELTA) of travel,
+            // not per message, so a light swipe no longer jumps the volume to 0 or 100.
+            static WHEEL_ACC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+            if !over_volume {
+                WHEEL_ACC.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            let steps = if over_volume {
+                let acc = WHEEL_ACC.load(std::sync::atomic::Ordering::Relaxed) + delta as i32;
+                let steps = acc / 120;
+                WHEEL_ACC.store(acc - steps * 120, std::sync::atomic::Ordering::Relaxed);
+                steps
+            } else {
+                0
+            };
+            if steps != 0 {
+                sysinfo::change_volume(0.04 * steps as f32);
                 let osd = with(|b| {
                     b.poll();
                     b.render();
@@ -960,6 +1001,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_CLOCK => {
                     with(|b| {
                         b.clock_ticks = b.clock_ticks.wrapping_add(1);
+                        if b.hidden {
+                            // Hidden under a full-screen app: no status polling or drawing, only
+                            // watch for the app to leave so the bar comes back promptly.
+                            b.check_fullscreen();
+                            if !b.hidden {
+                                b.poll();
+                                b.update_foreground();
+                                b.render();
+                            }
+                            return;
+                        }
                         let fg_every = if b.cfg.time_format.contains('s') { 6 } else { 3 };
                         let a = b.poll();
                         let c = b.clock_ticks % fg_every == 0 && b.update_foreground();
@@ -970,6 +1022,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             b.check_fullscreen();
                         }
                     });
+                }
+                T_APPBAR => {
+                    let _ = KillTimer(Some(hwnd), T_APPBAR);
+                    crate::taskbar::recheck();
+                    sync_appbar();
                 }
                 T_TITLE_DEBOUNCE => {
                     let _ = KillTimer(Some(hwnd), T_TITLE_DEBOUNCE);
@@ -986,7 +1043,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                 let live = tray::tip_for(key);
                                 if live.is_empty() { b.tray.get(i)?.2.clone() } else { live }
                             }
-                            _ => status_tooltip(hit, &b.sys, b.overflow_count)?,
+                            _ => status_tooltip(hit, &b.sys, b.overflow_count + b.spill.len())?,
                         };
                         (!text.is_empty()).then(|| (text, tray_anchor(r, b), b.scale))
                     })
@@ -1096,14 +1153,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_APPBAR => {
-            if wp.0 as u32 == windows::Win32::UI::Shell::ABN_POSCHANGED {
-                sync_appbar();
+            if matches!(wp.0 as u32, windows::Win32::UI::Shell::ABN_POSCHANGED | windows::Win32::UI::Shell::ABN_STATECHANGE) {
+                SetTimer(Some(hwnd), T_APPBAR, util::APPBAR_SETTLE_MS, None);
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            let mons = (msg == WM_DISPLAYCHANGE).then(util::monitors);
             with(|b| {
                 let old = (b.w, b.h, b.scale, b.clock.clone());
+                if let Some(m) = mons.as_ref().and_then(|v| v.iter().find(|m| m.device == b.device)) {
+                    b.hmon = m.handle;
+                }
                 b.update_metrics();
                 b.clock = clock_text(&b.cfg);
                 if msg != WM_SETTINGCHANGE || old != (b.w, b.h, b.scale, b.clock.clone()) {
@@ -1135,8 +1196,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn sync_appbar() {
     if let Some((hwnd, mon, h, reserve)) = with(|b| (b.hwnd, b.mon, b.h, b.cfg.reserve_space)) {
         if reserve {
-            util::appbar_set_pos(hwnd, ABE_TOP, mon, h);
+            // A taskbar moved to the top keeps its strip reserved (no auto-hide there), and the
+            // shell would stack our reservation below it: a second strip under the Menu Bar.
+            // The Menu Bar fits inside the taskbar's strip, so reserve nothing extra then.
+            let inside_taskbar = crate::taskbar::is_hidden() && crate::taskbar::top_strip(&crate::taskbar::rects(), mon) >= h;
+            with(|b| b.inside_taskbar = inside_taskbar);
+            util::appbar_set_pos(hwnd, ABE_TOP, mon, if inside_taskbar { 0 } else { h });
         }
+    }
+}
+
+/// Called periodically: the taskbar's move to another edge settles after the shell's
+/// notifications, so a reservation decided mid-move can be stale. Reading the taskbar's
+/// rectangle is cheap; the shell round trip happens only when the decision changes.
+pub fn recheck_taskbar_strip() {
+    if !crate::taskbar::is_hidden() {
+        return;
+    }
+    let rects = crate::taskbar::rects();
+    let mut stale = vec![];
+    with_all(|b| {
+        if b.cfg.reserve_space && (crate::taskbar::top_strip(&rects, b.mon) >= b.h) != b.inside_taskbar {
+            stale.push(b.hwnd);
+        }
+    });
+    for h in stale {
+        sync_appbar_of(h);
     }
 }
 
@@ -1172,6 +1257,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
         let bar = MenuBar {
             hwnd,
             hmon: m.handle,
+            device: m.device.clone(),
             canvas: Canvas::default(),
             cfg: cfg.clone(),
             mon: m.rect,
@@ -1182,9 +1268,11 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             hover: None,
             pressed: None,
             captured: false,
+            inside_taskbar: false,
             start_down: None,
             tray: tray::visible(),
             overflow_count: tray::overflow().len(),
+            spill: vec![],
             raw_fg_hwnd: HWND::default(),
             fg_hwnd: HWND::default(),
             app_name: "Desktop".into(),
@@ -1321,6 +1409,18 @@ mod tests {
         let text = clock_text(&cfg);
         assert!(text.contains("  "), "expected double-space separator in {text:?}");
         assert!(!text.contains("   "), "unexpected wide triple-space separator in {text:?}");
+    }
+
+    #[test]
+    fn tray_icons_that_do_not_fit_bring_the_overflow_chevron() {
+        // Narrow bar, nothing configured for the drawer: the chevron still appears for the spill.
+        let layout = layout_right_items(800.0, 1.0, 300.0, 110.0, Some(26.0), true, 20, 0);
+        assert!(layout.trays.len() < 20);
+        assert!(layout.overflow.is_some());
+        // Everything fits: no chevron.
+        let roomy = layout_right_items(1920.0, 1.0, 200.0, 110.0, Some(26.0), true, 2, 0);
+        assert_eq!(roomy.trays.len(), 2);
+        assert!(roomy.overflow.is_none());
     }
 
     #[test]

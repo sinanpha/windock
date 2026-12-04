@@ -379,8 +379,13 @@ fn forward_copydata_async(real: HWND, wp: WPARAM, cds: &COPYDATASTRUCT) {
 }
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("tray", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     match msg {
         WM_COPYDATA => {
+            // Any process can send this to the (topmost) Shell_TrayWnd: never trust lParam.
+            if lp.0 == 0 {
+                return LRESULT(0);
+            }
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
             if cds.dwData == 1 && !cds.lpData.is_null() && cds.cbData as usize >= 8 {
                 // copy what we got into a zeroed full-size struct
@@ -476,6 +481,7 @@ fn explorer_taskband() -> Option<HWND> {
 }
 
 unsafe extern "system" fn taskband_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("taskband", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     if (TB_FIRST..=TB_LAST).contains(&msg) {
         if let Some(dir) = dump_dir() {
             use std::io::Write;

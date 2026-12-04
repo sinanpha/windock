@@ -11,8 +11,10 @@ pub struct FrameMetrics {
     pub title_x: f32,
     pub search_h: f32,
     pub search_max_w: f32,
-    /// Width of the system caption buttons (minimize, maximize, close: 3 × 46).
+    /// Width of the caption buttons (minimize, maximize, close: 3 × 46).
     pub caption_w: f32,
+    /// Width of one caption button.
+    pub caption_button_w: f32,
     pub scale: f32,
 }
 
@@ -25,7 +27,8 @@ pub fn frame_metrics(scale: f32) -> FrameMetrics {
         title_x: (48.0 * s).round(),
         search_h: (32.0 * s).round(),
         search_max_w: (400.0 * s).round(),
-        caption_w: (138.0 * s).round(),
+        caption_w: 3.0 * (46.0 * s).round(),
+        caption_button_w: (46.0 * s).round(),
         scale: s,
     }
 }
@@ -45,13 +48,38 @@ pub fn search_rect(win_w: f32, title_text_right: f32, m: &FrameMetrics) -> Optio
     Some((x, y, w, m.search_h))
 }
 
+/// The window buttons WinDock draws itself in its title bar. (The system ones are sized for
+/// the standard caption, so in our 48px bar they sat high, and hugged the screen edge when
+/// the window was maximized.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl CaptionButton {
+    pub const ALL: [CaptionButton; 3] = [CaptionButton::Minimize, CaptionButton::Maximize, CaptionButton::Close];
+}
+
+/// `(x, y, w, h)` of a caption button: 46px wide and the full title bar tall, right-aligned
+/// in the order minimize, maximize, close.
+pub fn caption_button_rect(win_w: f32, m: &FrameMetrics, b: CaptionButton) -> (f32, f32, f32, f32) {
+    let from_right = match b {
+        CaptionButton::Close => 1.0,
+        CaptionButton::Maximize => 2.0,
+        CaptionButton::Minimize => 3.0,
+    };
+    (win_w - from_right * m.caption_button_w, 0.0, m.caption_button_w, m.title_h)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitleHit {
     /// Empty title bar: drag to move, double-click to maximize.
     Caption,
     Search,
-    /// The system-drawn minimize / maximize / close buttons (DWM handles them).
-    CaptionButtons,
+    /// One of WinDock's minimize / maximize / close buttons.
+    Button(CaptionButton),
     ResizeTop,
     Client,
 }
@@ -67,11 +95,19 @@ pub fn title_hit(
     if y >= m.title_h {
         return TitleHit::Client;
     }
+    // The buttons reach the top edge (like Windows' own): no resize strip above them.
+    if x >= win_w - m.caption_w {
+        let b = CaptionButton::ALL
+            .into_iter()
+            .find(|&b| {
+                let (bx, _, bw, _) = caption_button_rect(win_w, m, b);
+                x >= bx && x < bx + bw
+            })
+            .unwrap_or(CaptionButton::Close);
+        return TitleHit::Button(b);
+    }
     if y < resize_border {
         return TitleHit::ResizeTop;
-    }
-    if x >= win_w - m.caption_w {
-        return TitleHit::CaptionButtons;
     }
     if let Some((sx, sy, sw, sh)) = search {
         if x >= sx && x < sx + sw && y >= sy && y < sy + sh {
@@ -154,9 +190,23 @@ mod tests {
         let s = search_rect(1000.0, 110.0, &m);
         assert_eq!(title_hit(200.0, 10.0, 1000.0, &m, s, 6.0), TitleHit::Caption);
         assert_eq!(title_hit(500.0, 24.0, 1000.0, &m, s, 6.0), TitleHit::Search);
-        assert_eq!(title_hit(990.0, 10.0, 1000.0, &m, s, 6.0), TitleHit::CaptionButtons);
+        assert_eq!(title_hit(990.0, 10.0, 1000.0, &m, s, 6.0), TitleHit::Button(CaptionButton::Close));
+        assert_eq!(title_hit(930.0, 40.0, 1000.0, &m, s, 6.0), TitleHit::Button(CaptionButton::Maximize));
+        assert_eq!(title_hit(870.0, 2.0, 1000.0, &m, s, 6.0), TitleHit::Button(CaptionButton::Minimize));
         assert_eq!(title_hit(300.0, 2.0, 1000.0, &m, s, 6.0), TitleHit::ResizeTop);
         assert_eq!(title_hit(300.0, 60.0, 1000.0, &m, s, 6.0), TitleHit::Client);
+    }
+
+    #[test]
+    fn caption_buttons_fill_the_title_bar_and_tile_the_right_edge() {
+        let m = frame_metrics(1.5);
+        let close = caption_button_rect(1200.0, &m, CaptionButton::Close);
+        let max = caption_button_rect(1200.0, &m, CaptionButton::Maximize);
+        let min = caption_button_rect(1200.0, &m, CaptionButton::Minimize);
+        assert_eq!(close, (1200.0 - 69.0, 0.0, 69.0, 72.0));
+        assert_eq!(max.0 + max.2, close.0);
+        assert_eq!(min.0 + min.2, max.0);
+        assert_eq!(min.0, 1200.0 - m.caption_w);
     }
 
     #[test]

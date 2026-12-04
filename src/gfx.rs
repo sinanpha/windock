@@ -162,6 +162,42 @@ pub fn fill_rect<T: DrawTarget + ?Sized>(pm: &mut T, x: f32, y: f32, w: f32, h: 
     }
 }
 
+/// Set every pixel of the integer rect `[x0, x1) × [y0, y1)` to `c` (no blending, clipped).
+/// Much faster than `fill_rect` for large areas, e.g. clearing a window to its background.
+pub fn fill_rect_replace(pm: &mut Pixmap, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgba) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (x0, x1, y0, y1) = (x0.clamp(0, w), x1.clamp(0, w), y0.clamp(0, h), y1.clamp(0, h));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let px = tiny_skia::ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
+    let pixels = pm.pixels_mut();
+    for y in y0..y1 {
+        let row = (y * w) as usize;
+        pixels[row + x0 as usize..row + x1 as usize].fill(px);
+    }
+}
+
+/// Copy `src` into `dst` with its top-left corner at `(x, y)`, replacing pixels (clipped).
+/// A plain row copy: `draw_pixmap` runs the full raster pipeline for the same result.
+pub fn copy_pixmap(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let (cx0, cy0) = (x.max(0), y.max(0));
+    let (cx1, cy1) = ((x + sw).min(dw), (y + sh).min(dh));
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let n = (cx1 - cx0) as usize;
+    let sp = src.pixels();
+    let dp = dst.pixels_mut();
+    for dy in cy0..cy1 {
+        let s0 = ((dy - y) * sw + (cx0 - x)) as usize;
+        let d0 = (dy * dw + cx0) as usize;
+        dp[d0..d0 + n].copy_from_slice(&sp[s0..s0 + n]);
+    }
+}
+
 pub fn fill_rrect<T: DrawTarget + ?Sized>(pm: &mut T, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
     if let Some(p) = rounded_rect(x, y, w, h, r) {
         fill_path(pm, &p, c);
@@ -484,6 +520,34 @@ pub fn style_popup_acrylic(hwnd: HWND, border: Option<[u8; 3]>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_rect_replace_writes_premultiplied_pixels_and_clips() {
+        let mut pm = Pixmap::new(4, 3).unwrap();
+        fill_rect_replace(&mut pm, 0, 0, 4, 3, [9, 9, 9, 255]);
+        // Half-transparent white, partly outside the pixmap: replaces, does not blend.
+        fill_rect_replace(&mut pm, 2, -5, 10, 2, [255, 255, 255, 128]);
+        let px = |x: u32, y: u32| pm.pixel(x, y).unwrap();
+        assert_eq!((px(1, 0).red(), px(1, 0).alpha()), (9, 255));
+        assert_eq!((px(2, 0).red(), px(2, 0).alpha()), (128, 128));
+        assert_eq!((px(3, 1).red(), px(3, 1).alpha()), (128, 128));
+        assert_eq!(px(3, 2).alpha(), 255);
+    }
+
+    #[test]
+    fn copy_pixmap_copies_rows_at_offset_and_clips() {
+        let mut src = Pixmap::new(3, 2).unwrap();
+        fill_rect_replace(&mut src, 0, 0, 3, 2, [200, 0, 0, 255]);
+        let mut dst = Pixmap::new(4, 4).unwrap();
+        copy_pixmap(&mut dst, &src, 2, 3); // only (2..4, 3) is inside
+        assert_eq!(dst.pixel(2, 3).unwrap().red(), 200);
+        assert_eq!(dst.pixel(3, 3).unwrap().red(), 200);
+        assert_eq!(dst.pixel(1, 3).unwrap().alpha(), 0);
+        assert_eq!(dst.pixel(2, 2).unwrap().alpha(), 0);
+        copy_pixmap(&mut dst, &src, -2, -1); // (0, 0) gets src (2, 1)
+        assert_eq!(dst.pixel(0, 0).unwrap().red(), 200);
+        assert_eq!(dst.pixel(1, 0).unwrap().alpha(), 0);
+    }
 
     #[test]
     fn directwrite_measures_and_rasterizes_vietnamese_text() {

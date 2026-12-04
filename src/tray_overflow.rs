@@ -50,6 +50,20 @@ struct OverflowPopup {
 
 thread_local! {
     static POPUP: RefCell<Option<OverflowPopup>> = const { RefCell::new(None) };
+    /// Bar icons that did not fit on the Menu bar that opened the drawer: listed first.
+    static SPILL: RefCell<Vec<TrayKey>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What the drawer lists: the bar's spilled icons, then the ones placed in the drawer.
+fn drawer_items() -> Vec<(TrayKey, Option<Rc<Pixmap>>, String)> {
+    let spill = SPILL.with(|s| s.borrow().clone());
+    let mut v: Vec<_> = if spill.is_empty() {
+        vec![]
+    } else {
+        tray::visible().into_iter().filter(|t| spill.contains(&t.0)).collect()
+    };
+    v.extend(tray::overflow());
+    v
 }
 
 fn with<R>(f: impl FnOnce(&mut OverflowPopup) -> R) -> Option<R> {
@@ -138,12 +152,13 @@ pub fn is_visible() -> bool {
     with(|p| p.visible).unwrap_or(false)
 }
 
-pub fn toggle(anchor_x: i32, top: i32, toggle_rect: RECT, scale: f32) {
+pub fn toggle(anchor_x: i32, top: i32, toggle_rect: RECT, scale: f32, spill: Vec<TrayKey>) {
     if is_visible() {
         hide();
         return;
     }
-    let items = tray::overflow();
+    SPILL.with(|s| *s.borrow_mut() = spill);
+    let items = drawer_items();
     if items.is_empty() {
         return;
     }
@@ -161,12 +176,12 @@ pub fn refresh_if_visible() {
     if !is_visible() {
         return;
     }
-    let items = tray::overflow();
+    let items = drawer_items();
     if items.is_empty() {
         hide();
         return;
     }
-    with(|p| p.show(items));
+    with(|p| p.update(items));
 }
 
 pub fn hide() {
@@ -174,6 +189,21 @@ pub fn hide() {
 }
 
 impl OverflowPopup {
+    /// New icon list while open: keep the hover / press and the open-time state, so a tray
+    /// icon changing (a tooltip, a new icon) does not drop what the cursor is on.
+    fn update(&mut self, items: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>) {
+        let n = items.len();
+        let keep = (self.hover, self.pressed, self.was_btn_down, self.fg_at_open);
+        self.show(items);
+        self.hover = keep.0.filter(|&i| i < n);
+        self.pressed = keep.1.filter(|&i| i < n);
+        self.was_btn_down = keep.2;
+        self.fg_at_open = keep.3;
+        if self.hover.is_some() || self.pressed.is_some() {
+            self.render();
+        }
+    }
+
     fn show(&mut self, items: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>) {
         self.items = items;
         self.hover = None;
@@ -315,6 +345,7 @@ impl OverflowPopup {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("overflow", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),

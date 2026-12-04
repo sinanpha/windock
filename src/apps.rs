@@ -80,6 +80,10 @@ thread_local! {
     static NAMES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static SHELL_NAMES: RefCell<HashMap<String, Option<String>>> = RefCell::new(HashMap::new());
     static ICONS: RefCell<HashMap<String, Rc<IconSet>>> = RefCell::new(HashMap::new());
+    /// Icons being extracted on the icon thread, with when they were asked for.
+    static ICONS_PENDING: RefCell<HashMap<String, std::time::Instant>> = RefCell::new(HashMap::new());
+    /// Sources the shell had no icon for: not asked again until the cache is cleared.
+    static ICONS_FAILED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
 
 fn cached_shell_display_name(path: &str) -> Option<String> {
@@ -104,6 +108,8 @@ pub fn clear_icon_cache() {
         map.clear();
         map.shrink_to_fit();
     });
+    ICONS_PENDING.with(|p| p.borrow_mut().clear());
+    ICONS_FAILED.with(|f| f.borrow_mut().clear());
 }
 
 // ---------------------------------------------------------------- windows
@@ -396,28 +402,116 @@ pub fn icon_source(meta: &WinMeta, launch: Option<&Launch>) -> Option<String> {
 
 // ---------------------------------------------------------------- icons
 
-pub fn icon_for(source: &str, small_px: i32, large_px: i32) -> Option<Rc<IconSet>> {
+fn icon_key(source: &str, small_px: i32, large_px: i32) -> (String, i32, i32) {
     let small_px = small_px.max(1);
     let large_px = large_px.max(small_px);
-    let same_size = (small_px - large_px).abs() <= 1;
-    let key = if same_size {
+    let key = if (small_px - large_px).abs() <= 1 {
         format!("{source}|{small_px}")
     } else {
         format!("{source}|{small_px}|{large_px}")
     };
-    if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
-        return Some(v);
-    }
-    let (s, l) = icons::shell_icon_pair(source, small_px, large_px);
-    let set = IconSet::pair(s, l)?;
+    (key, small_px, large_px)
+}
+
+fn cache_icon(key: String, set: Rc<IconSet>) {
     ICONS.with(|c| {
         let mut map = c.borrow_mut();
         if map.len() >= 96 {
             map.clear();
         }
-        map.insert(key, set.clone());
+        map.insert(key, set);
     });
+}
+
+pub fn icon_for(source: &str, small_px: i32, large_px: i32) -> Option<Rc<IconSet>> {
+    let (key, small_px, large_px) = icon_key(source, small_px, large_px);
+    if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(v);
+    }
+    let (s, l) = icons::shell_icon_pair(source, small_px, large_px);
+    let set = IconSet::pair(s, l)?;
+    cache_icon(key, set.clone());
     Some(set)
+}
+
+pub enum IconLookup {
+    Ready(Rc<IconSet>),
+    /// Being extracted on the icon thread: `WM_APP_ICONS` reaches the Dock when it is done.
+    Pending,
+    /// No icon from this source (or it took too long): try the next one.
+    Missing,
+}
+
+/// After this long a pending icon counts as missing, so the app shows with a fallback.
+const ICON_PENDING_MAX: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Like `icon_for`, but a cache miss is extracted on the icon thread instead of the UI thread
+/// (the shell takes ~50 ms per new app, longer for packaged apps).
+pub fn icon_for_async(source: &str, small_px: i32, large_px: i32) -> IconLookup {
+    let (key, small_px, large_px) = icon_key(source, small_px, large_px);
+    if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
+        return IconLookup::Ready(v);
+    }
+    if ICONS_FAILED.with(|f| f.borrow().contains(&key)) {
+        return IconLookup::Missing;
+    }
+    if let Some(t) = ICONS_PENDING.with(|p| p.borrow().get(&key).copied()) {
+        return if t.elapsed() < ICON_PENDING_MAX { IconLookup::Pending } else { IconLookup::Missing };
+    }
+    if icon_thread().send(IconJob { key: key.clone(), source: source.to_string(), small_px, large_px }).is_err() {
+        return IconLookup::Missing;
+    }
+    ICONS_PENDING.with(|p| p.borrow_mut().insert(key, std::time::Instant::now()));
+    IconLookup::Pending
+}
+
+/// UI thread: move icons finished on the icon thread into the cache. True if any arrived.
+pub fn take_finished_icons() -> bool {
+    let done = std::mem::take(&mut *ICONS_DONE.lock().unwrap_or_else(|e| e.into_inner()));
+    let any = !done.is_empty();
+    for (key, small, large) in done {
+        ICONS_PENDING.with(|p| p.borrow_mut().remove(&key));
+        match IconSet::pair(small, large) {
+            Some(set) => cache_icon(key, set),
+            None => {
+                ICONS_FAILED.with(|f| f.borrow_mut().insert(key));
+            }
+        }
+    }
+    any
+}
+
+struct IconJob {
+    key: String,
+    source: String,
+    small_px: i32,
+    large_px: i32,
+}
+
+type FinishedIcon = (String, Option<Pixmap>, Option<Pixmap>);
+static ICONS_DONE: Mutex<Vec<FinishedIcon>> = Mutex::new(Vec::new());
+
+/// One background thread (its own COM apartment) that extracts shell icons in order.
+fn icon_thread() -> &'static std::sync::mpsc::Sender<IconJob> {
+    static TX: OnceLock<std::sync::mpsc::Sender<IconJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<IconJob>();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            while let Ok(job) = rx.recv() {
+                let (s, l) = icons::shell_icon_pair(&job.source, job.small_px, job.large_px);
+                let first = {
+                    let mut done = ICONS_DONE.lock().unwrap_or_else(|e| e.into_inner());
+                    done.push((job.key, s, l));
+                    done.len() == 1
+                };
+                if first {
+                    crate::util::post(&crate::util::DOCK_HWND, crate::util::WM_APP_ICONS);
+                }
+            }
+        });
+        tx
+    })
 }
 
 pub fn icon_for_window(h: HWND) -> Option<Rc<IconSet>> {

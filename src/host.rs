@@ -118,7 +118,7 @@ fn start_bars() {
     if cfg.tray_host {
         tray::start(&cfg.tray_hidden, &cfg.tray_overflow);
     }
-    explorer_tabs::set_enabled(cfg.explorer_single_window, cfg.explorer_single_window);
+    explorer_tabs::set_enabled(cfg.explorer_single_window, false); // only new windows: never regroup what the user already arranged
     elevation::warm_up_launcher();
     ACTIVE.store(true, Ordering::SeqCst);
 }
@@ -217,6 +217,7 @@ fn standby_menu(hwnd: HWND) {
 }
 
 unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("host", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     match msg {
         WM_APP_SETTINGS => {
             settings::open();

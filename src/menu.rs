@@ -598,8 +598,14 @@ pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
                             m.result = Some(0);
                         }
                     });
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    // A click on the window that opened the menu only closes it (like a native
+                    // menu): passing it on made the owner's button-up open the same menu again.
+                    if msg.hwnd != owner || owner.is_invalid() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    } else {
+                        swallow_button_up(owner, msg.message);
+                    }
                     break;
                 }
             }
@@ -621,6 +627,35 @@ pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
     });
     gfx::release_blit_scratch();
     chosen
+}
+
+/// Drop the button-up that belongs to a button-down we swallowed, so the owner never sees half a
+/// click (its right-button-up would open a context menu again). Waits at most one second.
+unsafe fn swallow_button_up(owner: HWND, down: u32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+    let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    let (vk, up) = match down {
+        WM_RBUTTONDOWN => (if swapped { VK_LBUTTON } else { VK_RBUTTON }, WM_RBUTTONUP),
+        WM_MBUTTONDOWN => (VK_MBUTTON, WM_MBUTTONUP),
+        WM_NCLBUTTONDOWN => (if swapped { VK_RBUTTON } else { VK_LBUTTON }, WM_NCLBUTTONUP),
+        _ => (if swapped { VK_RBUTTON } else { VK_LBUTTON }, WM_LBUTTONUP),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let mut m = MSG::default();
+    loop {
+        if PeekMessageW(&mut m, Some(owner), up, up, PM_REMOVE).as_bool() {
+            return;
+        }
+        if GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 == 0 {
+            // Released: its message may only now be queued.
+            let _ = PeekMessageW(&mut m, Some(owner), up, up, PM_REMOVE);
+            return;
+        }
+        if std::time::Instant::now() > deadline {
+            return;
+        }
+        let _ = MsgWaitForMultipleObjects(None, false, 15, QS_MOUSEBUTTON);
+    }
 }
 
 unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

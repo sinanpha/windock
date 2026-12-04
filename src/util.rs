@@ -25,6 +25,7 @@ pub const WM_APP_RELOAD: u32 = WM_APP + 7; // dock / menubar: config changed, re
 pub const WM_APP_HOST_TRAY: u32 = WM_APP + 8; // host: standby Explorer tray icon callback
 pub const WM_APP_SYSINFO: u32 = WM_APP + 9; // menubar: audio/network status changed asynchronously
 pub const WM_APP_TITLE: u32 = WM_APP + 10; // menubar: active window title text changed (no fullscreen scan)
+pub const WM_APP_ICONS: u32 = WM_APP + 11; // dock: app icons finished on the icon thread
 
 pub static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static MENUBAR_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -1010,6 +1011,12 @@ pub fn appbar_register(hwnd: HWND) {
         SHAppBarMessage(ABM_NEW, &mut abd);
     }
 }
+
+/// How long app bars wait after an `ABN_POSCHANGED` before checking their position again.
+/// Every check (`ABM_QUERYPOS`) is a synchronous round trip through Explorer (~15 ms on the UI
+/// thread), and the shell sends these in bursts (all four WinDock bars set their position at
+/// start, and each change notifies the others): one check per burst instead of one per message.
+pub const APPBAR_SETTLE_MS: u32 = 150;
 
 /// Reserve `thickness` px on the given edge (ABE_TOP / ABE_BOTTOM) of the monitor.
 pub fn appbar_set_pos(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {

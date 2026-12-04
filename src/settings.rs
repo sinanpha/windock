@@ -324,6 +324,11 @@ struct Settings {
     title_icon: Pixmap,
     window_active: bool,
     search_hover: bool,
+    /// Caption button under the mouse / held down (WinDock draws its own window buttons).
+    caption_hover: Option<settings_frame::CaptionButton>,
+    caption_pressed: Option<settings_frame::CaptionButton>,
+    /// `TrackMouseEvent` armed for the non-client caption buttons.
+    nc_tracking: bool,
     /// NavigationView collapsed to icons by the hamburger button.
     nav_compact: bool,
     search: Option<SearchState>,
@@ -465,7 +470,9 @@ fn open_at(initial_tab: Option<Tab>) {
         }
         let cw = ((960.0 * scale) as i32).min(work.right - work.left - (48.0 * scale) as i32);
         let ch = ((680.0 * scale) as i32).min(work.bottom - work.top - (60.0 * scale) as i32);
-        let style = WS_OVERLAPPEDWINDOW;
+        // No WS_SYSMENU: without it Windows draws no caption buttons, so only ours show.
+        // (Minimize / maximize still work: we call ShowWindow, and HTMAXBUTTON keeps Snap Layouts.)
+        let style = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_SYSMENU.0);
         let mut r = RECT { left: 0, top: 0, right: cw, bottom: ch };
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), (96.0 * scale) as u32);
         let (def_w, def_h) = (r.right - r.left, r.bottom - r.top);
@@ -497,8 +504,18 @@ fn open_at(initial_tab: Option<Tab>) {
         ) else {
             return;
         };
+        // The saved bounds may sit on a monitor with another DPI than the primary one, and no
+        // WM_DPICHANGED comes for where a window is created: draw at the window's own DPI.
+        let scale = {
+            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+            if dpi >= 96 {
+                dpi as f32 / 96.0
+            } else {
+                scale
+            }
+        };
         let mica = gfx::style_app_window_mica(hwnd, [BASE_BG_FALLBACK[0], BASE_BG_FALLBACK[1], BASE_BG_FALLBACK[2]]);
-        // Task Manager frame: our 48px title bar is client area; DWM keeps drawing the caption buttons.
+        // Task Manager frame: our 48px title bar is client area, caption buttons included.
         extend_frame(hwnd, scale, mica);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let hicon_big = app_icon::create_hicon((32.0 * scale).round() as u32);
@@ -542,6 +559,9 @@ fn open_at(initial_tab: Option<Tab>) {
             title_icon: app_icon::render_pixmap(settings_frame::frame_metrics(scale).icon_size as u32),
             window_active: true,
             search_hover: false,
+            caption_hover: None,
+            caption_pressed: None,
+            nc_tracking: false,
             nav_compact: false,
             search: None,
             brand_icon: app_icon::render_pixmap((40.0 * scale).round() as u32),
@@ -849,8 +869,13 @@ impl Settings {
             return;
         }
         let lay = self.layout_rows(self.tab);
-        self.content_h = lay.y + 24.0 * self.scale;
         self.rows = lay.rows;
+        if self.tab == Tab::Overview {
+            // Overview's height is measured by render_home (which also clamps the scroll): the
+            // row layout's height is not the page's, and clamping to it jumped to the top.
+            return;
+        }
+        self.content_h = lay.y + 24.0 * self.scale;
         self.clamp_scroll();
     }
 
@@ -1219,27 +1244,30 @@ impl Settings {
         // 1) Transparent Mica Alt base + Task Manager-style rounded top-left Layer pane
         let mica = self.mica;
         let paint_backdrop = |pm: &mut Pixmap| {
-            if mica {
-                pm.fill(tiny_skia::Color::TRANSPARENT);
-            } else {
-                gfx::fill_rect(pm, 0.0, 0.0, w as f32, h as f32, BASE_BG_FALLBACK);
-            }
+            // Plain row fills for the big areas; only the rounded top-left corner of the layer
+            // is rasterized (filling and stroking the whole layer path cost ~4 ms a frame).
+            let base = if mica { [0, 0, 0, 0] } else { BASE_BG_FALLBACK };
             let layer_bg = if mica { LAYER_BG } else { LAYER_BG_FALLBACK };
+            let x0 = sb_w.round() as i32;
             let r = 8.0 * s;
-            if let Some(p) = gfx::rounded_rect_corners(sb_w, 0.0, (w as f32 - sb_w).max(1.0), h as f32, r, 0.0, 0.0, 0.0) {
+            let ri = r.ceil() as i32;
+            gfx::fill_rect_replace(pm, 0, 0, x0, h, base);
+            gfx::fill_rect_replace(pm, x0, 0, x0 + ri, ri, base);
+            gfx::fill_rect_replace(pm, x0 + ri, 0, w, ri, layer_bg);
+            gfx::fill_rect_replace(pm, x0, ri, w, h, layer_bg);
+            let xf = x0 as f32;
+            if let Some(p) = gfx::rounded_rect_corners(xf, 0.0, ri as f32, ri as f32, r, 0.0, 0.0, 0.0) {
                 gfx::fill_path(pm, &p, layer_bg);
             }
-            // Crisp 1px top + left Fluent layer stroke (extend right/bottom past clip so only top-left shows)
-            if let Some(p) = gfx::rounded_rect_corners(
-                sb_w + 0.5,
-                0.5,
-                (w as f32 - sb_w + 4.0).max(1.0),
-                h as f32 + 4.0,
-                r,
-                0.0,
-                0.0,
-                0.0,
-            ) {
+            // Crisp 1px top + left Fluent layer stroke, following the corner.
+            gfx::fill_rect(pm, xf + ri as f32, 0.0, (w - x0 - ri).max(0) as f32, 1.0, LAYER_BORDER);
+            gfx::fill_rect(pm, xf, ri as f32, 1.0, (h - ri).max(0) as f32, LAYER_BORDER);
+            let mut pb = tiny_skia::PathBuilder::new();
+            let (ax, ay, k) = (xf + 0.5, 0.5, 0.447_7); // k = 1 - 0.5523 (cubic quarter circle)
+            let rr = r - 0.5;
+            pb.move_to(ax, ay + rr);
+            pb.cubic_to(ax, ay + rr * k, ax + rr * k, ay, ax + rr, ay);
+            if let Some(p) = pb.finish() {
                 gfx::stroke_path(pm, &p, LAYER_BORDER, 1.0);
             }
         };
@@ -1415,6 +1443,47 @@ impl Settings {
         (m, search)
     }
 
+    /// Windows 11 caption buttons, 46px wide and the full title bar tall: subtle fill on hover,
+    /// red behind the close glyph; glyphs dim while the window is inactive.
+    fn draw_caption_buttons(&self, pm: &mut Pixmap, m: &settings_frame::FrameMetrics) {
+        use settings_frame::CaptionButton;
+        let s = self.scale;
+        let Some(icons) = gfx::fonts().icons.as_ref() else { return };
+        let zoomed = !self.hwnd.is_invalid() && unsafe { IsZoomed(self.hwnd).as_bool() };
+        for b in CaptionButton::ALL {
+            let (x, y, w, h) = settings_frame::caption_button_rect(self.w as f32, m, b);
+            let hovered = self.caption_hover == Some(b);
+            let pressed = hovered && self.caption_pressed == Some(b);
+            let close = b == CaptionButton::Close;
+            let bg = match (close, hovered, pressed) {
+                (_, false, _) => None,
+                (true, true, false) => Some([196, 43, 28, 255]),
+                (true, true, true) => Some([196, 43, 28, 204]),
+                (false, true, false) => Some(theme::FILL_SUBTLE_HOVER),
+                (false, true, true) => Some(theme::FILL_SUBTLE_PRESSED),
+            };
+            if let Some(c) = bg {
+                gfx::fill_rect(pm, x, y, w, h, c);
+            }
+            let col = if close && hovered {
+                theme::TEXT_PRIMARY
+            } else if pressed {
+                theme::TEXT_SECONDARY
+            } else if self.window_active {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_TERTIARY
+            };
+            let glyph = match b {
+                CaptionButton::Minimize => '\u{E921}',
+                CaptionButton::Maximize if zoomed => '\u{E923}',
+                CaptionButton::Maximize => '\u{E922}',
+                CaptionButton::Close => '\u{E8BB}',
+            };
+            gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), glyph, x + w / 2.0, y + h / 2.0, col);
+        }
+    }
+
     /// Task Manager title bar (app icon, "WinDock", centered search box) over Mica, with the
     /// body composited below it. The caption buttons are drawn by DWM in the right corner.
     fn compose_window(&mut self) {
@@ -1426,10 +1495,10 @@ impl Settings {
         let s = self.scale;
         let fonts = gfx::fonts();
         let (m, search) = self.title_layout();
-        pm.fill(tiny_skia::Color::TRANSPARENT);
-        if !self.mica {
-            gfx::fill_rect(&mut pm, 0.0, 0.0, w as f32, m.title_h, theme::MICA_FALLBACK);
-        }
+        // Only the title strip needs clearing: the body copy below replaces everything under it.
+        let strip = if self.mica { [0, 0, 0, 0] } else { theme::MICA_FALLBACK };
+        let body_top = if self.body_pm.is_some() { m.title_h.ceil() as i32 } else { h };
+        gfx::fill_rect_replace(&mut pm, 0, 0, w, body_top, strip);
         // App icon + title (dimmed while the window is inactive, like Windows)
         gfx::draw_image(&mut pm, &self.title_icon, m.icon_x, ((m.title_h - m.icon_size) / 2.0).round(), m.icon_size, 1.0);
         let fs = (theme::FS_CAPTION * s).round();
@@ -1476,9 +1545,12 @@ impl Settings {
                 }
             }
         }
+        self.draw_caption_buttons(&mut pm, &m);
         if let Some(body) = self.body_pm.as_ref() {
-            let paint = tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
-            pm.draw_pixmap(0, m.title_h as i32, body.as_ref(), &paint, tiny_skia::Transform::identity(), None);
+            let top = m.title_h as i32;
+            gfx::copy_pixmap(&mut pm, body, 0, top);
+            // Rows the body does not reach (rounding, mid-resize) must not keep an old frame.
+            gfx::fill_rect_replace(&mut pm, 0, top + body.height() as i32, w, h, strip);
         }
         let page = if self.searching() { "Search" } else { self.tab.title() };
         gfx::dump_png(&format!("WinDock_Settings_{}", search::fold(page).replace(' ', "_")), &pm, theme::MICA_FALLBACK);
@@ -2332,9 +2404,13 @@ fn run(act: Act, hwnd: HWND, x: f32) {
         }
         Act::PinMove(i, d) => {
             with(|s| {
+                // The row index is from the list on screen; the Dock may have changed the pins
+                // since (drag, unpin), so find the app by its path in the current file.
+                let shown = s.pins_sig.0.get(i).cloned();
                 s.cfg = config::load();
-                let j = i as i32 + d;
-                if j >= 0 && (j as usize) < s.cfg.pinned.len() && i < s.cfg.pinned.len() {
+                let i = shown.and_then(|p| s.cfg.pinned.iter().position(|x| *x == p)).unwrap_or(usize::MAX);
+                let j = i as i64 + d as i64;
+                if i < s.cfg.pinned.len() && j >= 0 && (j as usize) < s.cfg.pinned.len() {
                     s.cfg.pinned.swap(i, j as usize);
                     config::save(&s.cfg);
                     if should_run_live_side_effects(host::is_active()) {
@@ -2353,7 +2429,9 @@ fn run(act: Act, hwnd: HWND, x: f32) {
         }
         Act::PinRemove(i) => {
             with(|s| {
+                let shown = s.pins_sig.0.get(i).cloned();
                 s.cfg = config::load();
+                let i = shown.and_then(|p| s.cfg.pinned.iter().position(|x| *x == p)).unwrap_or(usize::MAX);
                 if i < s.cfg.pinned.len() {
                     let p = s.cfg.pinned.remove(i);
                     crate::browsers::delete_own_shortcut(&p);
@@ -2441,11 +2519,8 @@ fn choice_menu(f: Field, hwnd: HWND) {
 // ---------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // DWM draws and handles the caption buttons in the extended frame (incl. Snap Layouts).
-    let mut dwm_res = LRESULT(0);
-    if windows::Win32::Graphics::Dwm::DwmDefWindowProc(hwnd, msg, wp, lp, &mut dwm_res).as_bool() {
-        return dwm_res;
-    }
+    let _prof = crate::prof::Scope::new("settings", msg, if msg == WM_TIMER { wp.0 } else { 0 });
+    use settings_frame::CaptionButton;
     match msg {
         WM_NCCALCSIZE if wp.0 != 0 => {
             // Keep the side and bottom frame, drop the caption: the client reaches the top edge.
@@ -2470,10 +2545,105 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .unwrap_or(settings_frame::TitleHit::Client);
             LRESULT(match hit {
-                settings_frame::TitleHit::Caption | settings_frame::TitleHit::CaptionButtons => HTCAPTION,
+                settings_frame::TitleHit::Caption => HTCAPTION,
+                // HTMAXBUTTON also makes Windows 11 offer Snap Layouts on hover.
+                settings_frame::TitleHit::Button(CaptionButton::Minimize) => HTMINBUTTON,
+                settings_frame::TitleHit::Button(CaptionButton::Maximize) => HTMAXBUTTON,
+                settings_frame::TitleHit::Button(CaptionButton::Close) => HTCLOSE,
                 settings_frame::TitleHit::ResizeTop => HTTOP,
                 _ => HTCLIENT,
             } as isize)
+        }
+        WM_NCMOUSEMOVE => {
+            let b = caption_button_of(wp.0 as u32);
+            with(|s| {
+                if b.is_some() && !s.nc_tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT_FLAGS(TME_LEAVE.0 | TME_NONCLIENT_FLAG),
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    s.nc_tracking = true;
+                }
+                if s.caption_hover != b {
+                    s.caption_hover = b;
+                    s.compose_window();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            });
+            if b.is_some() {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_NCMOUSELEAVE_MSG => {
+            with(|s| {
+                s.nc_tracking = false;
+                if s.caption_hover.take().is_some() | s.caption_pressed.take().is_some() {
+                    s.compose_window();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption_button_of(wp.0 as u32).is_some() => {
+            // Handled here: DefWindowProc would track (and paint) the classic buttons.
+            with(|s| {
+                s.caption_pressed = caption_button_of(wp.0 as u32);
+                s.compose_window();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            });
+            LRESULT(0)
+        }
+        WM_NCLBUTTONUP if caption_button_of(wp.0 as u32).is_some() => {
+            let b = caption_button_of(wp.0 as u32);
+            let clicked = with(|s| {
+                let was = s.caption_pressed.take();
+                s.compose_window();
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                was
+            })
+            .flatten();
+            if clicked.is_some() && clicked == b {
+                match clicked {
+                    Some(CaptionButton::Minimize) => {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    Some(CaptionButton::Maximize) => {
+                        let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                    }
+                    Some(CaptionButton::Close) => {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    None => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCRBUTTONUP if wp.0 as u32 == HTCAPTION => {
+            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+            window_menu(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_SYSCHAR if wp.0 == 0x20 => {
+            // Alt+Space: the window menu (the window has no system menu of its own).
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let title_h = with(|s| settings_frame::frame_metrics(s.scale).title_h).unwrap_or(48.0) as i32;
+            window_menu(hwnd, r.left + 8, r.top + title_h);
+            LRESULT(0)
+        }
+        WM_NCLBUTTONUP => {
+            // Released somewhere else after pressing a caption button: cancel the press.
+            with(|s| {
+                if s.caption_pressed.take().is_some() {
+                    s.compose_window();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            });
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -2604,6 +2774,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.tracking = false;
                 if std::mem::take(&mut s.search_hover) {
                     s.compose_window();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 if s.hover.take().is_some() {
                     s.render();
@@ -2649,6 +2820,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            with(|s| {
+                if s.caption_pressed.take().is_some() {
+                    s.compose_window();
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            });
             let done = with(|s| finish_slider_drag(&mut s.slider, &mut s.pending_apply)).unwrap_or(false);
             if done {
                 let _ = ReleaseCapture();
@@ -2854,9 +3031,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ACTIVATE => {
             let active = (wp.0 & 0xFFFF) != 0;
+            if !active {
+                crate::tooltip::hide();
+                let _ = KillTimer(Some(hwnd), T_NAV_TIP);
+            }
             with(|s| {
-                if s.window_active != active {
-                    s.window_active = active;
+                let mut dirty = s.window_active != active;
+                s.window_active = active;
+                if !active {
+                    dirty |= s.caption_pressed.take().is_some();
+                    // No blinking caret (a 530 ms timer) while the window is in the background.
+                    if let Some(q) = s.search.as_mut() {
+                        if q.caret_on {
+                            q.caret_on = false;
+                            dirty = true;
+                        }
+                    }
+                    let _ = KillTimer(Some(hwnd), T_CARET);
+                } else if s.search.as_ref().is_some_and(|q| q.focused) {
+                    SetTimer(Some(hwnd), T_CARET, 530, None);
+                }
+                if dirty {
                     s.compose_window();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -2881,7 +3076,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             save_window_bounds(hwnd);
-            let _ = KillTimer(Some(hwnd), T_APPLY);
+            crate::tooltip::hide();
+            for t in [T_APPLY, T_CARET, T_NAV_TIP] {
+                let _ = KillTimer(Some(hwnd), t);
+            }
             S.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(mut s) = g.take() {
@@ -2903,6 +3101,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The window menu (Restore / Minimize / Maximize / Close) on a title-bar right-click or Alt+Space,
+/// drawn like WinDock's other menus.
+fn window_menu(hwnd: HWND, x: i32, y: i32) {
+    use crate::menu::{self, Anchor, Entry};
+    let (zoomed, iconic) = unsafe { (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
+    let pick = |on: bool, id: usize, label: &str, glyph: char| {
+        if on {
+            Entry::item(id, label, Some(glyph))
+        } else {
+            Entry::disabled_item(id, label, Some(glyph))
+        }
+    };
+    let items = vec![
+        pick(zoomed || iconic, 1, "Khôi phục", '\u{E923}'),
+        pick(!iconic, 2, "Thu nhỏ", '\u{E921}'),
+        pick(!zoomed, 3, "Phóng to", '\u{E922}'),
+        Entry::Separator,
+        Entry::item(4, "Đóng", Some('\u{E8BB}')),
+    ];
+    let cmd = menu::show(hwnd, Anchor::BelowLeft { x, top: y }, &items);
+    unsafe {
+        match cmd {
+            1 => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            2 => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            3 => {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            4 => {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            _ => {}
+        }
+    }
+}
+
+const WM_NCMOUSELEAVE_MSG: u32 = 0x02A2;
+const TME_NONCLIENT_FLAG: u32 = 0x0000_0010;
+
+/// The caption button behind a non-client hit-test code (`wParam` of `WM_NC*` mouse messages).
+fn caption_button_of(ht: u32) -> Option<settings_frame::CaptionButton> {
+    use settings_frame::CaptionButton;
+    match ht {
+        HTMINBUTTON => Some(CaptionButton::Minimize),
+        HTMAXBUTTON => Some(CaptionButton::Maximize),
+        HTCLOSE => Some(CaptionButton::Close),
+        _ => None,
     }
 }
 
@@ -2977,6 +3228,9 @@ mod tests {
             title_icon: px(),
             window_active: true,
             search_hover: false,
+            caption_hover: None,
+            caption_pressed: None,
+            nc_tracking: false,
             nav_compact: false,
             search: None,
             brand_icon: px(),

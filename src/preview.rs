@@ -604,6 +604,7 @@ fn show_card_menu(owner: HWND, target: HWND, scale: f32) {
 // ---------------------------------------------------------------- window procedure
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("preview", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {

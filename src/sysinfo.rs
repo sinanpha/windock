@@ -2,13 +2,13 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, NO_ERROR, PROPERTYKEY};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -112,16 +112,50 @@ impl IMMNotificationClient_Impl for AudioDeviceWatcher_Impl {
     }
 }
 
+/// Volume / mute changes of the default output device, pushed by Windows (volume keys, the
+/// mixer, other apps): the Menu bar updates at once and the clock tick needs no COM calls.
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeWatcher;
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeWatcher_Impl {
+    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        if let Some(d) = unsafe { data.as_ref() } {
+            store_volume(d.fMasterVolume, d.bMuted.as_bool());
+            util::post(&util::MENUBAR_HWND, util::WM_APP_SYSINFO);
+        }
+        Ok(())
+    }
+}
+
+/// Last pushed volume: level as f32 bits, plus mute and "known" flags.
+static VOL_LEVEL: AtomicU32 = AtomicU32::new(0);
+static VOL_MUTED: AtomicBool = AtomicBool::new(false);
+static VOL_KNOWN: AtomicBool = AtomicBool::new(false);
+
+fn store_volume(level: f32, muted: bool) {
+    VOL_LEVEL.store(level.to_bits(), Ordering::Relaxed);
+    VOL_MUTED.store(muted, Ordering::Relaxed);
+    VOL_KNOWN.store(true, Ordering::Release);
+}
+
+fn pushed_volume() -> Option<(f32, bool)> {
+    VOL_KNOWN
+        .load(Ordering::Acquire)
+        .then(|| (f32::from_bits(VOL_LEVEL.load(Ordering::Relaxed)), VOL_MUTED.load(Ordering::Relaxed)))
+}
+
 struct AudioCache {
     enumerator: Option<IMMDeviceEnumerator>,
     _watcher: Option<IMMNotificationClient>,
     endpoint: Option<IAudioEndpointVolume>,
+    /// Registered on `endpoint`; unregistered when the default device changes.
+    volume_cb: Option<IAudioEndpointVolumeCallback>,
     checked_at: Option<Instant>,
 }
 
 impl Default for AudioCache {
     fn default() -> Self {
-        Self { enumerator: None, _watcher: None, endpoint: None, checked_at: None }
+        Self { enumerator: None, _watcher: None, endpoint: None, volume_cb: None, checked_at: None }
     }
 }
 
@@ -140,7 +174,8 @@ static NET_WATCHER_OK: OnceLock<bool> = OnceLock::new();
 /// alive on the UI thread so switching headphones / Bluetooth / speakers invalidates immediately.
 fn endpoint(force_refresh: bool) -> (Option<IAudioEndpointVolume>, bool) {
     VOL.with(|v| {
-        let mut v = v.borrow_mut();
+        let mut guard = v.borrow_mut();
+        let v = &mut *guard;
         let dirty = AUDIO_DIRTY.swap(false, Ordering::AcqRel);
         let expired = v.checked_at.map(|t| t.elapsed() > Duration::from_secs(AUDIO_REFRESH_SECS)).unwrap_or(true);
         if force_refresh || dirty || expired {
@@ -154,11 +189,24 @@ fn endpoint(force_refresh: bool) -> (Option<IAudioEndpointVolume>, bool) {
                         v.enumerator = Some(en);
                     }
                 }
+                if let (Some(ep), Some(cb)) = (v.endpoint.as_ref(), v.volume_cb.take()) {
+                    let _ = ep.UnregisterControlChangeNotify(&cb);
+                }
+                VOL_KNOWN.store(false, Ordering::Release);
                 v.endpoint = v
                     .enumerator
                     .as_ref()
                     .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok())
                     .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok());
+                if let Some(ep) = v.endpoint.as_ref() {
+                    let cb: IAudioEndpointVolumeCallback = VolumeWatcher.into();
+                    if ep.RegisterControlChangeNotify(&cb).is_ok() {
+                        v.volume_cb = Some(cb);
+                        if let Some((lvl, muted)) = read_volume(ep) {
+                            store_volume(lvl, muted);
+                        }
+                    }
+                }
             }
             v.checked_at = Some(Instant::now());
             return (v.endpoint.clone(), true);
@@ -311,9 +359,26 @@ unsafe fn query_network() -> Net {
     Net::None
 }
 
+/// Unregister the audio callbacks and release the COM objects while COM and the audio stack are
+/// still up (thread-local destructors would only run inside `ExitProcess`).
+pub fn shutdown() {
+    VOL.with(|v| {
+        let Ok(mut c) = v.try_borrow_mut() else { return };
+        unsafe {
+            if let (Some(ep), Some(cb)) = (c.endpoint.as_ref(), c.volume_cb.as_ref()) {
+                let _ = ep.UnregisterControlChangeNotify(cb);
+            }
+            if let (Some(en), Some(w)) = (c.enumerator.as_ref(), c._watcher.as_ref()) {
+                let _ = en.UnregisterEndpointNotificationCallback(w);
+            }
+        }
+        *c = AudioCache::default();
+    });
+}
+
 pub fn poll() -> Status {
     let (ep, refreshed) = endpoint(false);
-    let volume = ep.and_then(|e| read_volume(&e)).or_else(|| {
+    let volume = pushed_volume().or_else(|| ep.and_then(|e| read_volume(&e))).or_else(|| {
         if refreshed {
             None
         } else {
@@ -331,6 +396,11 @@ pub fn change_volume(delta: f32) {
             let _ = ep.SetMasterVolumeLevelScalar((v + delta).clamp(0.0, 1.0), std::ptr::null());
             if delta > 0.0 {
                 let _ = ep.SetMute(false, std::ptr::null());
+            }
+            // The change notification arrives later on another thread: record the new level now
+            // so the Menu bar and its volume tooltip show it right away.
+            if let Some((lvl, muted)) = read_volume(ep) {
+                store_volume(lvl, muted);
             }
             true
         }

@@ -27,8 +27,10 @@ pub fn set_overlay(h: HWND, icon: Option<Pixmap>) -> bool {
         let mut o = o.borrow_mut();
         match icon {
             Some(p) => {
+                // Apps such as Teams re-set the same badge often: no redraw for an identical one.
+                let same = o.get(&key(h)).is_some_and(|old| old.data() == p.data() && old.width() == p.width());
                 o.insert(key(h), Rc::new(p));
-                true
+                !same
             }
             None => o.remove(&key(h)).is_some(),
         }
