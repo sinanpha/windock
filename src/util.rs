@@ -351,6 +351,17 @@ pub fn foreground_in_move_size() -> bool {
     }
 }
 
+/// The window of `wins` that is highest in `z_order` (top to bottom), else the first of `wins`.
+pub fn frontmost(z_order: impl IntoIterator<Item = HWND>, wins: &[HWND]) -> Option<HWND> {
+    z_order.into_iter().find(|h| wins.contains(h)).or_else(|| wins.first().copied())
+}
+
+/// Top-level windows from the top of the z-order down.
+pub fn z_order() -> impl Iterator<Item = HWND> {
+    let first = unsafe { GetTopWindow(None) }.ok();
+    std::iter::successors(first, |&h| unsafe { GetWindow(h, GW_HWNDNEXT) }.ok())
+}
+
 pub fn any_mouse_button_down() -> bool {
     is_vk_down(VK_LBUTTON) || is_vk_down(VK_RBUTTON) || is_vk_down(VK_MBUTTON)
 }
@@ -1077,6 +1088,17 @@ pub fn appbar_remove(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frontmost_of_an_apps_windows_is_the_first_one_in_z_order() {
+        let h = |n: isize| HWND(n as *mut _);
+        let app = [h(7), h(3), h(5)];
+        // desktop z-order, top to bottom: another app's window, then 5, then 7
+        assert_eq!(frontmost(vec![h(1), h(5), h(9), h(7)], &app), Some(h(5)));
+        // none found in z-order (closed meanwhile): the first known window
+        assert_eq!(frontmost(vec![h(1), h(2)], &app), Some(h(7)));
+        assert_eq!(frontmost(vec![h(1)], &[]), None);
+    }
 
     #[test]
     fn promote_launch_respects_latest_launch_and_user_switch() {

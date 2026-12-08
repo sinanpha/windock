@@ -9,19 +9,41 @@
 
 /// How long the drag must rest over one icon.
 pub const SPRING_MS: u64 = 900;
+/// How long it must rest over one window thumbnail of an app with several windows.
+pub const PICK_MS: u64 = 500;
 
-#[derive(Debug, Default)]
-pub struct Spring {
-    target: Option<usize>,
+/// Waits for a drag to rest on one target (`T`: an icon index, a window…).
+#[derive(Debug)]
+pub struct Spring<T = usize> {
+    delay: u64,
+    target: Option<T>,
     since: u64,
     sprung: bool,
 }
 
-impl Spring {
+/// Milliseconds on a monotonic clock, for `Spring::poll`.
+pub fn now_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+impl<T> Default for Spring<T> {
+    fn default() -> Self {
+        Self::new(SPRING_MS)
+    }
+}
+
+impl<T> Spring<T> {
+    pub fn new(delay: u64) -> Self {
+        Self { delay, target: None, since: 0, sprung: false }
+    }
+}
+
+impl<T: Copy + PartialEq> Spring<T> {
     /// One poll at time `now` (ms). `dragging`: a mouse button is held down for a drag that
-    /// did not start on the dock itself. `over`: the running app's icon under the cursor.
-    /// Returns the icon whose window should come up (once per icon per rest).
-    pub fn poll(&mut self, now: u64, dragging: bool, over: Option<usize>) -> Option<usize> {
+    /// did not start on the dock itself. `over`: the target under the cursor.
+    /// Returns the target to bring up (once per target per rest).
+    pub fn poll(&mut self, now: u64, dragging: bool, over: Option<T>) -> Option<T> {
         let over = if dragging { over } else { None };
         if over != self.target {
             self.target = over;
@@ -29,9 +51,9 @@ impl Spring {
             self.sprung = false;
         }
         match self.target {
-            Some(i) if !self.sprung && now.saturating_sub(self.since) >= SPRING_MS => {
+            Some(t) if !self.sprung && now.saturating_sub(self.since) >= self.delay => {
                 self.sprung = true;
-                Some(i)
+                Some(t)
             }
             _ => None,
         }
@@ -79,5 +101,17 @@ mod tests {
         s.poll(5500, false, Some(1));
         assert_eq!(s.poll(5600, true, Some(1)), None, "a new drag starts a new wait");
         assert_eq!(s.poll(5600 + SPRING_MS, true, Some(1)), Some(1));
+    }
+
+    #[test]
+    fn a_window_thumbnail_rests_for_a_shorter_time_and_is_tracked_by_window() {
+        let (a, b) = (11_isize, 22_isize);
+        let mut s = Spring::new(PICK_MS);
+        assert_eq!(s.poll(0, true, Some(a)), None);
+        assert_eq!(s.poll(PICK_MS - 1, true, Some(a)), None);
+        assert_eq!(s.poll(PICK_MS, true, Some(a)), Some(a));
+        assert_eq!(s.poll(PICK_MS + 50, true, Some(b)), None);
+        assert_eq!(s.poll(2 * PICK_MS + 50, true, Some(b)), Some(b));
+        assert!(PICK_MS < SPRING_MS);
     }
 }

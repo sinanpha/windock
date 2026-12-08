@@ -138,6 +138,11 @@ fn main() {
         taskbar::force_restore();
         return;
     }
+    if let Some((aumid, files)) = filedrop::parse_activate_args(&args) {
+        // helper started by an elevated WinDock: open dropped files with a packaged app
+        let ok = filedrop::run_activate(&aumid, &files);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if args.iter().any(|a| a == "--quit") {
         // ask a running instance to exit cleanly (restores the taskbar) and wait briefly for exit
         if let Some(h) = find_running_host() {

@@ -102,6 +102,8 @@ struct Preview {
     tracking: bool,
     menu_open: bool,
     poll_ticks: u32,
+    /// Shown for a drag from another app: resting on a card brings that window up.
+    pick: Option<crate::spring::Spring<HWND>>,
 }
 
 thread_local! {
@@ -167,6 +169,7 @@ fn ensure() {
                 tracking: false,
                 menu_open: false,
                 poll_ticks: 0,
+                pick: None,
             })
         });
     }
@@ -248,6 +251,33 @@ pub fn hide() {
     with(|p| p.hide());
 }
 
+/// Hide a hover or click preview, but not one a drag is picking a window from.
+pub fn hide_hover() {
+    with(|p| {
+        if p.pick.is_none() {
+            p.hide();
+        }
+    });
+}
+
+/// A drag from another app rested on the icon of an app with several windows: show them at
+/// once; resting the drag on one brings that window up (see `poll`).
+pub fn show_for_drag(t: Target) {
+    ensure();
+    with(|p| {
+        p.pending = None;
+        unsafe {
+            let _ = KillTimer(Some(p.hwnd), T_SHOW);
+        }
+        p.pinned = false;
+        p.pinned_at = None;
+        p.show(t);
+        if p.visible {
+            p.pick = Some(crate::spring::Spring::new(crate::spring::PICK_MS));
+        }
+    });
+}
+
 pub fn is_visible() -> bool {
     with(|p| p.visible).unwrap_or(false)
 }
@@ -286,6 +316,7 @@ impl Preview {
         self.pinned_at = None;
         self.target = None;
         self.hover = None;
+        self.pick = None;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -462,6 +493,25 @@ impl Preview {
         }
         let over_popup = p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
         let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+        if self.pick.is_some() {
+            // the popup gets no mouse messages during a drag: follow the cursor ourselves
+            if !any_mouse_down() || esc {
+                self.hide(); // dropped, or the drag was cancelled
+                return;
+            }
+            let hit = if over_popup { self.hit((p.x - r.left) as f32, (p.y - r.top) as f32).0 } else { None };
+            if hit != self.hover || self.hover_close {
+                self.hover = hit;
+                self.hover_close = false;
+                self.render();
+            }
+            let win = hit.map(|i| self.cards[i].hwnd);
+            if let Some(h) = self.pick.as_mut().and_then(|s| s.poll(crate::spring::now_ms(), true, win)) {
+                self.hide();
+                util::focus_window(h);
+                return;
+            }
+        }
         if self.pinned {
             let btn_down = any_mouse_down();
             let over_dock = crate::dock::is_point_over_dock(p);

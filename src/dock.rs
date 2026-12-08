@@ -576,7 +576,7 @@ impl Dock {
 
     /// Tell the preview popup which app (if any) the mouse is over.
     fn update_preview(&self) {
-        if self.drag.is_none() && self.file_drag.is_none() && self.cfg.window_previews {
+        if previews_shown(self.cfg.window_previews, self.drag.is_some(), self.file_drag.is_some(), self.dragging_from_other_app()) {
             if let Some(t) = self.hovered.and_then(|i| self.preview_target(i)) {
                 preview::hover(t);
                 return;
@@ -605,7 +605,7 @@ impl Dock {
 
     fn file_drag_over(&mut self, sx: i32, files: &[String]) -> Hint {
         self.ensure_anim();
-        preview::hide();
+        preview::hide_hover();
         let x = (sx - self.win_x) as f32;
         let hit = if files.is_empty() { None } else { self.hit_x(x) };
         let on_trash = !files.is_empty() && self.hit_trash(x);
@@ -635,25 +635,47 @@ impl Dock {
         hint
     }
 
+    fn dragging_from_other_app(&self) -> bool {
+        drag_from_other_app(
+            util::any_mouse_button_down(),
+            self.pressed.is_some(),
+            self.drag.is_some(),
+            util::foreground_in_move_size,
+        )
+    }
+
     /// Spring-loading poll (`T_SPRING`): a drag from another app resting on a running app's
     /// icon brings its window up so the drag can be dropped into it, like the taskbar.
+    /// Runs ten times a second, so with no button held it only reads the button state.
     fn spring_poll(&mut self, now_ms: u64) {
+        let dragging = self.dragging_from_other_app();
+        if !dragging {
+            self.spring.poll(now_ms, false, None);
+            return;
+        }
         let p = cursor_pos();
         let (px, py, pw, _) = self.panel;
         let (x, y) = ((p.x - self.win_x) as f32, (p.y - self.win_y) as f32);
         let on_dock = !self.hidden && x >= px && x <= px + pw && y >= py - self.mag_room && y <= self.win_h as f32;
-        // a press on the dock itself is WinDock's own click or icon drag, not a drag from an app
-        let dragging = util::any_mouse_button_down()
-            && self.pressed.is_none()
-            && self.drag.is_none()
-            && !util::foreground_in_move_size();
         let over = if on_dock { self.hit_x(x).filter(|&i| self.entries.get(i).is_some_and(|e| !e.windows.is_empty())) } else { None };
-        if dragging && on_dock {
+        if on_dock {
             self.ensure_anim(); // hover magnification and labels follow the drag
+            preview::hide_hover();
         }
-        let raise = self.spring.poll(now_ms, dragging, over);
-        if let Some(h) = raise.and_then(|i| self.entries.get(i)).and_then(|e| e.windows.first().copied()) {
-            util::focus_window(h);
+        let Some(i) = self.spring.poll(now_ms, true, over) else { return };
+        let Some(e) = self.entries.get(i) else { return };
+        match spring_action(e.windows.len(), self.cfg.window_previews) {
+            // the app's window the user last had in front, not whichever was enumerated first
+            SpringAct::Raise => {
+                if let Some(h) = util::frontmost(util::z_order(), &e.windows) {
+                    util::focus_window(h);
+                }
+            }
+            SpringAct::Pick => {
+                if let Some(t) = self.preview_target(i) {
+                    preview::show_for_drag(t);
+                }
+            }
         }
     }
 
@@ -1151,6 +1173,38 @@ fn should_render_mousemove(anim_ms: u32, last_render_ms: Option<u128>) -> bool {
     last_render_ms.map(|ms| ms >= 16).unwrap_or(true)
 }
 
+/// A mouse button is held but the press was not WinDock's own (an icon click or icon drag) nor a
+/// window being moved or sized: something is being dragged from another app, e.g. a file from the
+/// desktop. An elevated dock gets no OLE drag events for it, so this is how it notices.
+fn drag_from_other_app(button_down: bool, dock_press: bool, icon_drag: bool, move_size: impl FnOnce() -> bool) -> bool {
+    button_down && !dock_press && !icon_drag && !move_size()
+}
+
+/// Whether hovering an icon may open the window preview. Never during a drag: the popup would
+/// cover the window the drag is meant for, and it cannot take a drop itself.
+#[derive(Debug, PartialEq)]
+enum SpringAct {
+    /// Bring the app's window up.
+    Raise,
+    /// Show its windows' previews: the drag picks one by resting on it.
+    Pick,
+}
+
+/// What a drag resting on a running app's icon does. With several windows WinDock cannot know
+/// which one the drag is meant for (a Chrome profile's Drive window or its other one), so the
+/// user picks, like on the taskbar.
+fn spring_action(windows: usize, previews: bool) -> SpringAct {
+    if windows > 1 && previews {
+        SpringAct::Pick
+    } else {
+        SpringAct::Raise
+    }
+}
+
+fn previews_shown(enabled: bool, icon_drag: bool, file_drag: bool, other_drag: bool) -> bool {
+    enabled && !icon_drag && !file_drag && !other_drag
+}
+
 /// Keep launch bounce for up to 1.5s while the app starts, stopping cleanly as soon as the first
 /// hop finishes (>=0.5s) once the app's window is open (never missing a narrow phase window).
 fn should_keep_bounce(elapsed_secs: f32, running: bool) -> bool {
@@ -1301,7 +1355,7 @@ enum DropAct {
     Pin(usize),
 }
 
-pub fn file_drop(hwnd: HWND, x: i32, _y: i32, files: Vec<String>, data: &windows::Win32::System::Com::IDataObject) {
+pub fn file_drop(hwnd: HWND, x: i32, _y: i32, files: Vec<String>) {
     let _g = CurrentGuard::enter(hwnd);
     let act = with(|d| {
         let pin_at = d.file_drag.as_ref().and_then(|f| f.pin_at);
@@ -1322,7 +1376,7 @@ pub fn file_drop(hwnd: HWND, x: i32, _y: i32, files: Vec<String>, data: &windows
     .flatten();
     match act {
         Some(DropAct::Open(launch, key)) => {
-            if filedrop::open_with(&launch, &files, data) {
+            if filedrop::open_with(&launch, &files) {
                 bounce(key);
             }
         }
@@ -2158,8 +2212,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with(|d| d.render());
                 }
                 T_SPRING => {
-                    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-                    let now = T0.get_or_init(Instant::now).elapsed().as_millis() as u64;
+                    let now = crate::spring::now_ms();
                     with(|d| d.spring_poll(now));
                 }
                 T_DISPLAY => {
@@ -2178,6 +2231,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            filedrop::handle_dropfiles(hwnd, windows::Win32::UI::Shell::HDROP(wp.0 as *mut _));
             LRESULT(0)
         }
         WM_APP_REFRESH => {
@@ -2537,7 +2594,8 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             sync_appbar_of(hwnd);
         }
         SetTimer(Some(hwnd), T_REFRESH, 10_000, None);
-        SetTimer(Some(hwnd), T_SPRING, 100, None);
+        // coalescable: Windows may batch this wake-up with others (it only watches for drags)
+        SetCoalescableTimer(Some(hwnd), T_SPRING, 100, None, 50);
         if std::env::var_os("WINDOCK_FAKE_CURSOR").is_some() && primary {
             with_hwnd(hwnd, |d| d.ensure_anim());
         }
@@ -2607,6 +2665,34 @@ mod tests {
         let thickness = dock_appbar_thickness(panel_h, margin, 1.0);
         assert!(top_pad >= 5.0 && bot_pad >= 7.0);
         assert!(thickness <= 49, "thickness={thickness}");
+    }
+
+    #[test]
+    fn a_drag_from_another_app_is_a_held_button_that_did_not_start_on_the_dock() {
+        assert!(drag_from_other_app(true, false, false, || false));
+        assert!(!drag_from_other_app(false, false, false, || false), "no button held");
+        assert!(!drag_from_other_app(true, true, false, || false), "press on a dock icon");
+        assert!(!drag_from_other_app(true, false, true, || false), "dragging a dock icon");
+        assert!(!drag_from_other_app(true, false, false, || true), "moving or sizing a window");
+    }
+
+    #[test]
+    fn a_drag_resting_on_a_multi_window_app_offers_its_windows_to_pick() {
+        assert_eq!(spring_action(1, true), SpringAct::Raise);
+        assert_eq!(spring_action(3, true), SpringAct::Pick);
+        // with previews turned off there is nothing to pick from: bring up the frontmost
+        assert_eq!(spring_action(3, false), SpringAct::Raise);
+    }
+
+    #[test]
+    fn no_window_preview_while_something_is_dragged_over_the_dock() {
+        assert!(previews_shown(true, false, false, false));
+        assert!(!previews_shown(false, false, false, false), "previews turned off");
+        assert!(!previews_shown(true, true, false, false), "dragging a dock icon");
+        assert!(!previews_shown(true, false, true, false), "OLE file drag");
+        // a file dragged from the desktop to an elevated dock: the preview would cover the
+        // window the file is meant for, and it cannot take the drop itself
+        assert!(!previews_shown(true, false, false, true), "drag from another app");
     }
 
     #[test]

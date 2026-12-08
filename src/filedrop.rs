@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use windows::core::{implement, Interface, Ref, Result, HSTRING, PCWSTR};
+use windows::core::{implement, Interface, Ref, Result, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
@@ -21,6 +21,7 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::{WM_COPYDATA, WM_DROPFILES};
 
 use crate::apps::Launch;
 use crate::util;
@@ -48,7 +49,20 @@ struct DockDrop {
     last_hint: RefCell<Option<Hint>>,
 }
 
+/// Accept files dropped on the dock window `hwnd`.
+///
+/// Normally through OLE (`IDropTarget`), which also tells the drag source what a drop would
+/// do while it is over the dock. When WinDock runs as administrator Windows (UIPI) blocks OLE
+/// drag events from normal apps, and a registered OLE target also stops Windows from falling
+/// back to the classic `WM_DROPFILES` drop; so in that mode the window accepts `WM_DROPFILES`
+/// instead (and lets normal apps send it), handled by `handle_dropfiles`.
 pub fn register(hwnd: HWND) {
+    if crate::elevation::is_elevated() {
+        // WM_DROPFILES, WM_COPYDATA and WM_COPYGLOBALDATA carry the classic drop
+        crate::elevation::allow_messages(hwnd, &[WM_DROPFILES, WM_COPYDATA, 0x0049]);
+        unsafe { DragAcceptFiles(hwnd, true) };
+        return;
+    }
     unsafe {
         let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
         let target: IDropTarget = DockDrop {
@@ -66,7 +80,40 @@ pub fn register(hwnd: HWND) {
 pub fn unregister(hwnd: HWND) {
     unsafe {
         let _ = RevokeDragDrop(hwnd);
+        DragAcceptFiles(hwnd, false);
     }
+}
+
+/// Files of a classic drop (`WM_DROPFILES`).
+fn files_of_hdrop(hdrop: HDROP) -> Vec<String> {
+    unsafe {
+        let n = DragQueryFileW(hdrop, u32::MAX, None);
+        (0..n)
+            .map(|i| {
+                let len = DragQueryFileW(hdrop, i, None);
+                let mut buf = vec![0u16; len as usize + 1];
+                DragQueryFileW(hdrop, i, Some(&mut buf));
+                util::from_wide(&buf)
+            })
+            .collect()
+    }
+}
+
+/// `WM_DROPFILES` on dock `hwnd` (the elevated mode of `register`): act like an OLE drop there.
+pub fn handle_dropfiles(hwnd: HWND, hdrop: HDROP) {
+    let files = files_of_hdrop(hdrop);
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = DragQueryPoint(hdrop, &mut pt);
+        DragFinish(hdrop);
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+    }
+    if files.is_empty() {
+        return;
+    }
+    // what the drop means there (also where a program would be pinned), then do it
+    let _ = crate::dock::file_drag_over(hwnd, pt.x, pt.y, &files);
+    crate::dock::file_drop(hwnd, pt.x, pt.y, files);
 }
 
 /// Paths of the files in a drag (CF_HDROP), empty if it carries no files.
@@ -78,20 +125,12 @@ fn files_of(data: &IDataObject) -> Vec<String> {
         lindex: -1,
         tymed: TYMED_HGLOBAL.0 as u32,
     };
-    let mut out = vec![];
     unsafe {
-        let Ok(mut medium) = data.GetData(&fmt) else { return out };
-        let hdrop = HDROP(medium.u.hGlobal.0);
-        let n = DragQueryFileW(hdrop, u32::MAX, None);
-        for i in 0..n {
-            let len = DragQueryFileW(hdrop, i, None);
-            let mut buf = vec![0u16; len as usize + 1];
-            DragQueryFileW(hdrop, i, Some(&mut buf));
-            out.push(util::from_wide(&buf));
-        }
+        let Ok(mut medium) = data.GetData(&fmt) else { return vec![] };
+        let out = files_of_hdrop(HDROP(medium.u.hGlobal.0));
         ReleaseStgMedium(&mut medium);
+        out
     }
-    out
 }
 
 /// Text under the drag image ("Mở bằng Zalo"), shown by the drag source's image manager.
@@ -222,7 +261,7 @@ impl IDropTarget_Impl for DockDrop_Impl {
         *self.last_hint.borrow_mut() = None;
         self.data.borrow_mut().take();
         self.files.borrow_mut().clear();
-        crate::dock::file_drop(self.hwnd, pt.x, pt.y, files, &data);
+        crate::dock::file_drop(self.hwnd, pt.x, pt.y, files);
         Ok(())
     }
 }
@@ -233,16 +272,103 @@ fn quote_all(files: &[String]) -> String {
     files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ")
 }
 
-/// Packaged / Store apps (shell:AppsFolder\<AUMID>) are opened through the activation manager.
-fn activate_for_files(aumid: &str, data: &IDataObject) -> bool {
-    unsafe {
-        let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
-        else {
-            return false;
-        };
-        let Ok(items) = SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(data) else { return false };
-        mgr.ActivateForFile(&HSTRING::from(aumid), &items, PCWSTR::null()).is_ok()
+/// The files as a shell item array (what the activation manager takes), `None` if empty or
+/// a path cannot be parsed.
+fn shell_items(files: &[String]) -> Option<IShellItemArray> {
+    if files.is_empty() {
+        return None;
     }
+    unsafe {
+        let mut pidls: Vec<*mut Common::ITEMIDLIST> = vec![];
+        for f in files {
+            let mut p = std::ptr::null_mut();
+            if SHParseDisplayName(&HSTRING::from(f.as_str()), None, &mut p, 0, None).is_ok() && !p.is_null() {
+                pidls.push(p);
+            }
+        }
+        let items = if pidls.len() == files.len() {
+            let refs: Vec<*const Common::ITEMIDLIST> = pidls.iter().map(|&p| p as *const _).collect();
+            SHCreateShellItemArrayFromIDLists(&refs).ok()
+        } else {
+            None
+        };
+        for p in pidls {
+            ILFree(Some(p as *const _));
+        }
+        items
+    }
+}
+
+/// Packaged apps (shell:AppsFolder\<AUMID>): store apps take the files through the
+/// activation manager; packaged desktop apps (Notepad, the new Outlook…) do not support that
+/// contract, so they get them the way Explorer's "Open with" does (`open_with_handler`).
+fn activate_for_files(aumid: &str, files: &[String]) -> bool {
+    let Some(items) = shell_items(files) else { return false };
+    let activated = unsafe {
+        CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+            .and_then(|mgr| mgr.ActivateForFile(&HSTRING::from(aumid), &items, windows::core::w!("open")))
+            .is_ok()
+    };
+    activated || open_with_handler(aumid, files, &items)
+}
+
+/// An "Open with" handler (its executable path, as `IAssocHandler::GetName` gives it) belongs
+/// to the package of `aumid`: the path has the package's install folder,
+/// `<name>_<version>_<arch>__<publisher id>`, for the family `<name>_<publisher id>`.
+fn handler_is_package(handler_path: &str, aumid: &str) -> bool {
+    let Some((family, _app)) = aumid.split_once('!') else { return false };
+    let Some((name, publisher)) = family.rsplit_once('_') else { return false };
+    let (prefix, suffix) = (format!("{name}_").to_lowercase(), format!("_{publisher}").to_lowercase());
+    handler_path.split('\\').any(|seg| {
+        let seg = seg.to_lowercase();
+        seg.starts_with(&prefix) && seg.ends_with(&suffix)
+    })
+}
+
+/// Open `files` with the packaged app `aumid` through its "Open with" handler for their type.
+fn open_with_handler(aumid: &str, files: &[String], items: &IShellItemArray) -> bool {
+    let Some(ext) = files.first().and_then(|f| std::path::Path::new(f).extension()).map(|e| format!(".{}", e.to_string_lossy())) else {
+        return false;
+    };
+    unsafe {
+        let Ok(handlers) = SHAssocEnumHandlers(&HSTRING::from(ext), ASSOC_FILTER_NONE) else { return false };
+        loop {
+            let mut h: [Option<IAssocHandler>; 1] = [None];
+            let mut n = 0u32;
+            if handlers.Next(&mut h, Some(&mut n)).is_err() || n == 0 {
+                return false;
+            }
+            let Some(h) = h[0].take() else { return false };
+            let name = h.GetName().ok().and_then(|p| p.to_string().ok()).unwrap_or_default();
+            if handler_is_package(&name, aumid) {
+                let Ok(data) = items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return false };
+                return h.Invoke(&data).is_ok();
+            }
+        }
+    }
+}
+
+const ACTIVATE_FLAG: &str = "--activate-for-files";
+
+/// Command line for `windock.exe` to open `files` with packaged app `aumid` and exit.
+fn activate_args(aumid: &str, files: &[String]) -> String {
+    format!("{ACTIVATE_FLAG} \"{aumid}\" {}", quote_all(files))
+}
+
+/// `(aumid, files)` when this process was started with `activate_args`.
+pub fn parse_activate_args(args: &[String]) -> Option<(String, Vec<String>)> {
+    let at = args.iter().position(|a| a == ACTIVATE_FLAG)?;
+    let aumid = args.get(at + 1)?.clone();
+    let files: Vec<String> = args[at + 2..].to_vec();
+    (!files.is_empty()).then_some((aumid, files))
+}
+
+/// The helper side of `activate_args`: open the files with the packaged app.
+pub fn run_activate(aumid: &str, files: &[String]) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    activate_for_files(aumid, files)
 }
 
 /// Target, arguments and AppUserModelID of a shortcut.
@@ -294,9 +420,16 @@ fn open_command(launch: &Launch, files: &[String]) -> Option<OpenCmd> {
 }
 
 /// Open `files` with the app started by `launch`. Returns false if it does not know how.
-pub fn open_with(launch: &Launch, files: &[String], data: &IDataObject) -> bool {
+pub fn open_with(launch: &Launch, files: &[String]) -> bool {
     match open_command(launch, files) {
-        Some(OpenCmd::Activate(aumid)) => activate_for_files(&aumid, data),
+        // Windows refuses to activate packaged apps for an elevated caller: hand it to a
+        // normal-rights WinDock started through Explorer (see `parse_activate_args`)
+        Some(OpenCmd::Activate(aumid)) if crate::elevation::is_elevated() => {
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            util::launch(&exe, Some(&activate_args(&aumid, files)));
+            true
+        }
+        Some(OpenCmd::Activate(aumid)) => activate_for_files(&aumid, files),
         Some(OpenCmd::Exec(exe, args)) => {
             util::launch(&exe, Some(&args));
             true
@@ -346,6 +479,29 @@ mod tests {
     }
 
     #[test]
+    fn activation_handoff_arguments_round_trip() {
+        let aumid = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+        let line = activate_args(aumid, &files());
+        assert_eq!(line, format!(r#"--activate-for-files "{aumid}" "C:\a b\report.pdf" "D:\x.txt""#));
+        // what std::env::args() hands the helper process for that command line
+        let argv: Vec<String> =
+            ["windock.exe", "--activate-for-files", aumid, r"C:\a b\report.pdf", r"D:\x.txt"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse_activate_args(&argv), Some((aumid.to_string(), files())));
+        assert_eq!(parse_activate_args(&["windock.exe".into(), "--settings".into()]), None);
+        assert_eq!(parse_activate_args(&["windock.exe".into(), "--activate-for-files".into(), "X!App".into()]), None, "no files");
+    }
+
+    #[test]
+    fn open_with_handler_is_matched_to_the_packaged_app() {
+        let notepad = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe";
+        assert!(handler_is_package(notepad, "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"));
+        assert!(!handler_is_package(notepad, "Microsoft.WindowsNotepadPlus_8wekyb3d8bbwe!App"), "other package, same prefix");
+        assert!(!handler_is_package(notepad, "Microsoft.WindowsNotepad_abcdefghijklm!App"), "other publisher");
+        assert!(!handler_is_package(r"C:\Program Files\Adobe\Photoshop.exe", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"));
+        assert!(!handler_is_package(notepad, "no-family"));
+    }
+
+    #[test]
     fn store_app_is_activated() {
         let cmd = open_command(&Launch::path(r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), &files());
         assert_eq!(cmd, Some(OpenCmd::Activate("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into())));
@@ -361,6 +517,25 @@ mod tests {
         assert!(pinnable(&[r"C:\x\App.EXE".into(), r"C:\y\z.lnk".into()]));
         assert!(!pinnable(&[r"C:\x\App.exe".into(), r"C:\notes.txt".into()]));
         assert!(!pinnable(&[]));
+    }
+
+    #[test]
+    fn shell_item_array_holds_every_dropped_file() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::temp_dir();
+        let paths: Vec<String> = ["windock_items_a.txt", "windock_items_b.txt"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(n);
+                std::fs::write(&p, "x").unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+        let items = shell_items(&paths).expect("array for existing files");
+        assert_eq!(unsafe { items.GetCount() }.unwrap(), 2);
+        assert!(shell_items(&[]).is_none());
     }
 
     /// Reads a real shortcut of this machine (skipped when it is not there).
