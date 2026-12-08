@@ -337,7 +337,21 @@ fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-fn any_mouse_button_down() -> bool {
+/// The foreground window is being moved or resized by the mouse (its button is held for that,
+/// not for a drag & drop).
+pub fn foreground_in_move_size() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(tid, &mut gti).is_ok() && (gti.flags.0 & GUI_INMOVESIZE.0) != 0
+    }
+}
+
+pub fn any_mouse_button_down() -> bool {
     is_vk_down(VK_LBUTTON) || is_vk_down(VK_RBUTTON) || is_vk_down(VK_MBUTTON)
 }
 

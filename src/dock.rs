@@ -35,6 +35,8 @@ const T_DISPLAY: usize = 5;
 const T_REFRESH_DEBOUNCE: usize = 6;
 /// Coalesces bursts of ABN_POSCHANGED (see `APPBAR_SETTLE_MS`).
 const T_APPBAR: usize = 7;
+/// Polls for a drag resting on a running app's icon (spring-loading, see `spring.rs`).
+const T_SPRING: usize = 8;
 const REFRESH_DEBOUNCE_MS: u32 = 50;
 const ATTN_SECS: f32 = 1.5;
 
@@ -66,10 +68,8 @@ impl Entry {
 
 /// Files dragged over the dock from another app.
 struct FileDrag {
-    /// Icon under the cursor, and since when (held long enough: bring its window up).
+    /// Icon under the cursor.
     target: Option<usize>,
-    since: Instant,
-    sprung: bool,
     /// Programs dropped between icons get pinned at this position among the pinned apps.
     pin_at: Option<usize>,
     /// Over the Recycle Bin: dropping moves the files there.
@@ -137,6 +137,7 @@ struct Dock {
     notified: std::collections::HashSet<isize>,
     /// Files being dragged over the dock (from Explorer…).
     file_drag: Option<FileDrag>,
+    spring: crate::spring::Spring,
     /// Timer running for an "indeterminate" progress bar animation.
     progress_anim: bool,
     // last layout: (x, y, size) per entry, panel rect, separator x
@@ -620,12 +621,10 @@ impl Dock {
             None => Hint::None,
             }
         };
-        let fd = self.file_drag.get_or_insert(FileDrag { target: None, since: Instant::now(), sprung: false, pin_at: None, on_trash: false });
+        let fd = self.file_drag.get_or_insert(FileDrag { target: None, pin_at: None, on_trash: false });
         let target_changed = fd.target != hit;
         if target_changed {
             fd.target = hit;
-            fd.since = Instant::now();
-            fd.sprung = false;
         }
         let changed = target_changed || fd.pin_at != pin_at || fd.on_trash != on_trash;
         fd.pin_at = pin_at;
@@ -636,16 +635,24 @@ impl Dock {
         hint
     }
 
-    /// Held over a running app for a moment: bring its window up so the files can be
-    /// dropped into it. Called from the animation tick.
-    fn file_drag_spring(&mut self) {
-        let Some(fd) = self.file_drag.as_mut() else { return };
-        if fd.sprung || fd.since.elapsed().as_millis() < 900 {
-            return;
+    /// Spring-loading poll (`T_SPRING`): a drag from another app resting on a running app's
+    /// icon brings its window up so the drag can be dropped into it, like the taskbar.
+    fn spring_poll(&mut self, now_ms: u64) {
+        let p = cursor_pos();
+        let (px, py, pw, _) = self.panel;
+        let (x, y) = ((p.x - self.win_x) as f32, (p.y - self.win_y) as f32);
+        let on_dock = !self.hidden && x >= px && x <= px + pw && y >= py - self.mag_room && y <= self.win_h as f32;
+        // a press on the dock itself is WinDock's own click or icon drag, not a drag from an app
+        let dragging = util::any_mouse_button_down()
+            && self.pressed.is_none()
+            && self.drag.is_none()
+            && !util::foreground_in_move_size();
+        let over = if on_dock { self.hit_x(x).filter(|&i| self.entries.get(i).is_some_and(|e| !e.windows.is_empty())) } else { None };
+        if dragging && on_dock {
+            self.ensure_anim(); // hover magnification and labels follow the drag
         }
-        let win = fd.target.and_then(|i| self.entries.get(i)).and_then(|e| e.windows.first().copied());
-        if let Some(h) = win {
-            fd.sprung = true;
+        let raise = self.spring.poll(now_ms, dragging, over);
+        if let Some(h) = raise.and_then(|i| self.entries.get(i)).and_then(|e| e.windows.first().copied()) {
             util::focus_window(h);
         }
     }
@@ -874,7 +881,6 @@ impl Dock {
         if changed {
             self.render();
         }
-        self.file_drag_spring();
         // Once hover settles at target (0 or 1), stop the timer (0 Hz idle CPU);
         // run smooth 60 FPS (16ms) for hover/drag, and lighter 30 FPS (33ms) for launch bounce.
         let hover_animating = (target - self.hover).abs() > 0.0;
@@ -2151,6 +2157,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_PROGRESS => {
                     with(|d| d.render());
                 }
+                T_SPRING => {
+                    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                    let now = T0.get_or_init(Instant::now).elapsed().as_millis() as u64;
+                    with(|d| d.spring_poll(now));
+                }
                 T_DISPLAY => {
                     let _ = KillTimer(Some(hwnd), T_DISPLAY);
                     on_display_change();
@@ -2497,6 +2508,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             attn_bounce: vec![],
             notified: Default::default(),
             file_drag: None,
+            spring: Default::default(),
             progress_anim: false,
             layout: vec![],
             panel: (0.0, 0.0, 0.0, 0.0),
@@ -2525,6 +2537,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             sync_appbar_of(hwnd);
         }
         SetTimer(Some(hwnd), T_REFRESH, 10_000, None);
+        SetTimer(Some(hwnd), T_SPRING, 100, None);
         if std::env::var_os("WINDOCK_FAKE_CURSOR").is_some() && primary {
             with_hwnd(hwnd, |d| d.ensure_anim());
         }

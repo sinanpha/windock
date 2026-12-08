@@ -1,0 +1,83 @@
+//! Spring-loading, like the Windows taskbar: hold a drag (a file, an image, text…) over the
+//! dock icon of a running app for a moment and its window comes to the front, so the drag
+//! can be dropped straight into it.
+//!
+//! Driven by polled cursor and mouse-button state rather than OLE drag events: when WinDock
+//! runs as administrator, Windows (UIPI) never delivers drag events from normal apps such as
+//! File Explorer, Chrome or Outlook to it, but the cursor and the button state are still
+//! visible to it.
+
+/// How long the drag must rest over one icon.
+pub const SPRING_MS: u64 = 900;
+
+#[derive(Debug, Default)]
+pub struct Spring {
+    target: Option<usize>,
+    since: u64,
+    sprung: bool,
+}
+
+impl Spring {
+    /// One poll at time `now` (ms). `dragging`: a mouse button is held down for a drag that
+    /// did not start on the dock itself. `over`: the running app's icon under the cursor.
+    /// Returns the icon whose window should come up (once per icon per rest).
+    pub fn poll(&mut self, now: u64, dragging: bool, over: Option<usize>) -> Option<usize> {
+        let over = if dragging { over } else { None };
+        if over != self.target {
+            self.target = over;
+            self.since = now;
+            self.sprung = false;
+        }
+        match self.target {
+            Some(i) if !self.sprung && now.saturating_sub(self.since) >= SPRING_MS => {
+                self.sprung = true;
+                Some(i)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raises_once_after_resting_on_an_icon() {
+        let mut s = Spring::default();
+        assert_eq!(s.poll(0, true, Some(3)), None);
+        assert_eq!(s.poll(SPRING_MS - 1, true, Some(3)), None);
+        assert_eq!(s.poll(SPRING_MS, true, Some(3)), Some(3));
+        assert_eq!(s.poll(SPRING_MS + 500, true, Some(3)), None, "only once");
+    }
+
+    #[test]
+    fn moving_to_another_icon_restarts_the_wait() {
+        let mut s = Spring::default();
+        s.poll(0, true, Some(1));
+        assert_eq!(s.poll(800, true, Some(2)), None);
+        assert_eq!(s.poll(1000, true, Some(2)), None);
+        assert_eq!(s.poll(800 + SPRING_MS, true, Some(2)), Some(2));
+    }
+
+    #[test]
+    fn leaving_and_coming_back_raises_again() {
+        let mut s = Spring::default();
+        s.poll(0, true, Some(1));
+        assert_eq!(s.poll(SPRING_MS, true, Some(1)), Some(1));
+        s.poll(1000, true, None);
+        s.poll(1100, true, Some(1));
+        assert_eq!(s.poll(1100 + SPRING_MS, true, Some(1)), Some(1));
+    }
+
+    #[test]
+    fn no_drag_no_raise_and_release_resets() {
+        let mut s = Spring::default();
+        s.poll(0, false, Some(1));
+        assert_eq!(s.poll(SPRING_MS * 2, false, Some(1)), None, "plain hover never raises");
+        s.poll(5000, true, Some(1));
+        s.poll(5500, false, Some(1));
+        assert_eq!(s.poll(5600, true, Some(1)), None, "a new drag starts a new wait");
+        assert_eq!(s.poll(5600 + SPRING_MS, true, Some(1)), Some(1));
+    }
+}

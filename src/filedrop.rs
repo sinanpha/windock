@@ -2,8 +2,8 @@
 //!
 //! * on an app icon: open the files with that app ("Mở bằng Zalo")
 //! * on File Explorer: open the folder of the file
-//! * held over a running app for a moment: its window comes to the front, so the files can
-//!   be dropped into it (like the Windows taskbar)
+//! * (held over a running app for a moment, its window comes to the front: `spring.rs`, which
+//!   also works when WinDock runs as administrator and gets no OLE drag events)
 //! * .exe / .lnk dropped between icons: pin them there
 //!
 //! The dock decides what a drop means (`dock::file_drag_over`); this module talks OLE:
