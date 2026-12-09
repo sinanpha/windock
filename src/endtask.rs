@@ -16,6 +16,7 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
 
@@ -66,41 +67,45 @@ pub fn plan(app: &App, running: Option<&[(u32, String)]>) -> Plan {
         return if app.windows.is_empty() { Plan::Nothing } else { Plan::Close(app.windows.to_vec()) };
     }
     let own = std::process::id();
+    let system = std::env::var("SystemRoot").map(|s| format!("{}\\", s.to_ascii_lowercase())).unwrap_or_default();
+    let in_system = |p: &str| !system.is_empty() && p.starts_with(&system);
     let exe = app.exe.to_ascii_lowercase();
-    let root = app
-        .aumid
-        .filter(|a| a.contains('!'))
-        .and_then(crate::jumplist::package_path)
-        .map(|p| format!("{}\\", p.trim_end_matches('\\').to_ascii_lowercase()));
-    let belongs = |path: &str| -> bool {
-        let p = path.to_ascii_lowercase();
-        (!exe.is_empty() && p == exe) || root.as_deref().is_some_and(|r| p.starts_with(r))
-    };
+    let root = package_root(&exe, app.aumid);
+    let session = session_of(own);
     let mut pids: Vec<u32> = vec![];
     let mut push = |pid: u32, path: &str| {
         let name = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-        if pid > 4 && pid != own && !SHELL.contains(&name.as_str()) && !pids.contains(&pid) {
+        // Only the user's own processes: never a service an app installs (session 0).
+        if pid > 4
+            && pid != own
+            && !SHELL.contains(&name.as_str())
+            && !pids.contains(&pid)
+            && session.is_some()
+            && session_of(pid) == session
+        {
             pids.push(pid);
         }
     };
-    // The processes behind its windows. One that runs another program (a launcher, a host)
-    // counts only when the entry knows nothing better to go by.
+    // Executables whose every instance is the app's: its own, and the ones behind its windows
+    // (an app that updated itself into a new folder runs from there, not from the pinned path).
+    let mut exes: Vec<String> = vec![];
+    if !exe.is_empty() && !in_system(&exe) {
+        exes.push(exe.clone());
+    }
+    // The processes behind its windows, as the taskbar's End task stops.
     for &h in app.windows {
         let pid = window_pid(h);
-        let path = apps::exe_for_pid(pid);
-        if (exe.is_empty() && root.is_none()) || belongs(&path) {
-            push(pid, &path);
+        let path = apps::exe_for_pid(pid).to_ascii_lowercase();
+        push(pid, &path);
+        let name = path.rsplit('\\').next().unwrap_or("");
+        if !path.is_empty() && !in_system(&path) && !SHELL.contains(&name) && !exes.contains(&path) {
+            exes.push(path);
         }
     }
-    // Its other processes, also windowless ones.
-    let system = std::env::var("SystemRoot").map(|s| format!("{}\\", s.to_ascii_lowercase())).unwrap_or_default();
-    let in_system = |p: &str| !system.is_empty() && p.starts_with(&system);
-    // Executable names to look for: opening a process to read its path costs far more than
-    // comparing names, so only processes with one of these names are opened.
-    let mut names: Vec<String> = vec![];
-    if !exe.is_empty() && !in_system(&exe) {
-        names.push(exe.rsplit('\\').next().unwrap_or("").to_string());
-    }
+    let belongs = |p: &str| exes.iter().any(|e| e == p) || root.as_deref().is_some_and(|r| p.starts_with(r));
+    // Its other processes, also windowless ones. Executable names to look for first: opening a
+    // process to read its path costs far more than comparing names.
+    let mut names: Vec<String> = exes.iter().map(|e| e.rsplit('\\').next().unwrap_or("").to_string()).collect();
     if let Some(r) = &root {
         names.extend(package_exes(r));
     }
@@ -117,8 +122,8 @@ pub fn plan(app: &App, running: Option<&[(u32, String)]>) -> Plan {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
                 continue;
             }
-            let path = apps::exe_for_pid(pid);
-            if !path.is_empty() && !in_system(&path.to_ascii_lowercase()) && belongs(&path) {
+            let path = apps::exe_for_pid(pid).to_ascii_lowercase();
+            if !path.is_empty() && !in_system(&path) && belongs(&path) {
                 push(pid, &path);
             }
         }
@@ -157,6 +162,30 @@ pub fn run(plan: Plan) {
 /// id, and its shortcut starts the browser with --app-id.
 fn is_web_app(aumid: Option<&str>, args: Option<&str>) -> bool {
     aumid.is_some_and(|a| a.contains("_crx_")) || args.is_some_and(|a| a.contains("--app-id="))
+}
+
+/// Install folder of a packaged app (lower case, with a trailing backslash): from its
+/// executable when that lies in WindowsApps (no lookup), else asked of the shell. An update
+/// installs into a new versioned folder, so a remembered path whose folder is gone is not used.
+fn package_root(exe: &str, aumid: Option<&str>) -> Option<String> {
+    if let Some(i) = exe.find(r"\windowsapps\") {
+        let start = i + r"\windowsapps\".len();
+        if let Some(end) = exe[start..].find('\\') {
+            let root = &exe[..start + end + 1];
+            if std::path::Path::new(root).is_dir() {
+                return Some(root.to_string());
+            }
+        }
+    }
+    aumid
+        .filter(|a| a.contains('!'))
+        .and_then(crate::jumplist::package_path)
+        .map(|p| format!("{}\\", p.trim_end_matches('\\').to_ascii_lowercase()))
+}
+
+fn session_of(pid: u32) -> Option<u32> {
+    let mut s = 0u32;
+    unsafe { ProcessIdToSessionId(pid, &mut s) }.ok().map(|_| s)
 }
 
 /// The process of a window; for a UWP frame, the app inside it.
@@ -202,63 +231,9 @@ fn package_exes(root: &str) -> Vec<String> {
     v
 }
 
-/// SYSTEM_PROCESS_INFORMATION, up to the process id.
-#[repr(C)]
-struct ProcessInfo {
-    next: u32,
-    threads: u32,
-    _times: [i64; 6],
-    name_len: u16,
-    name_max: u16,
-    name: *const u16,
-    _base_priority: i32,
-    pid: usize,
-}
-
-#[link(name = "ntdll")]
-extern "system" {
-    fn NtQuerySystemInformation(class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
-}
-
-/// Every running process: id and executable file name. One system call (the Toolhelp
-/// snapshot takes several times as long with a few hundred processes).
+/// Every running process: id and executable file name. (Takes about 10 ms with a few hundred
+/// processes, so the Dock runs it off its window thread.)
 pub fn processes() -> Vec<(u32, String)> {
-    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
-    let mut buf: Vec<u64> = vec![0; 64 * 1024];
-    loop {
-        let mut needed = 0u32;
-        let bytes = (buf.len() * 8) as u32;
-        let status = unsafe { NtQuerySystemInformation(SYSTEM_PROCESS_INFORMATION, buf.as_mut_ptr().cast(), bytes, &mut needed) };
-        if status == STATUS_INFO_LENGTH_MISMATCH && buf.len() < 8 * 1024 * 1024 {
-            buf = vec![0; (needed as usize).max(bytes as usize * 2) / 8 + 4096];
-            continue;
-        }
-        if status < 0 {
-            return toolhelp_processes();
-        }
-        break;
-    }
-    let mut out = vec![];
-    let base = buf.as_ptr() as *const u8;
-    let mut off = 0usize;
-    unsafe {
-        loop {
-            let p = &*(base.add(off) as *const ProcessInfo);
-            if !p.name.is_null() && p.name_len > 0 {
-                let name = std::slice::from_raw_parts(p.name, p.name_len as usize / 2);
-                out.push((p.pid as u32, String::from_utf16_lossy(name)));
-            }
-            if p.next == 0 {
-                break;
-            }
-            off += p.next as usize;
-        }
-    }
-    out
-}
-
-fn toolhelp_processes() -> Vec<(u32, String)> {
     let mut out = vec![];
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
