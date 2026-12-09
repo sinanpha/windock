@@ -367,7 +367,7 @@ thread_local! {
 }
 
 /// Install folder of a packaged app (what ms-appx:/// refers to), from its AppUserModelID.
-fn package_path(app: &str) -> Option<String> {
+pub(crate) fn package_path(app: &str) -> Option<String> {
     // An update installs the package in a new versioned folder: look again when the old one
     // is gone.
     if let Some(v) = PACKAGE_PATHS.with(|c| c.borrow().get(app).cloned()) {

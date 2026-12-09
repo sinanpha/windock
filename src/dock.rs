@@ -22,6 +22,7 @@ use crate::browsers;
 use crate::filedrop::{self, Hint};
 use crate::config::{self, Config};
 use crate::gfx::{self, Canvas};
+use crate::endtask;
 use crate::jumplist;
 use crate::menu::{self, Anchor, Entry as MenuEntry};
 use crate::preview;
@@ -1673,6 +1674,9 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
         })
         .flatten()
     });
+    // Whether a windowless app still runs (for "End task") takes a scan of all processes:
+    // done on another thread while the jump list loads.
+    let scan = info.as_ref().filter(|m| m.windows.is_empty()).map(|_| std::thread::spawn(endtask::processes));
     let mut items: Vec<MenuEntry> = vec![];
     let mut targets: Vec<jumplist::Target> = vec![];
     let mut app_id: Option<String> = None;
@@ -1746,10 +1750,25 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                     MenuEntry::item(2, "Giữ trong Dock", Some('\u{E718}'))
                 });
             }
+            // "End task" is always offered (greyed when nothing of the app runs), also for an
+            // app without a window: one closed to the tray keeps running in the background.
+            if !mi.exe.to_ascii_lowercase().ends_with(r"\explorer.exe") {
+                let label = "Kết thúc tác vụ";
+                let running = match scan {
+                    Some(t) => {
+                        let list = t.join().unwrap_or_default();
+                        !endtask::plan(&end_task_app(mi), Some(&list)).is_empty()
+                    }
+                    // Its windows are open: it runs.
+                    None => true,
+                };
+                items.push(if !running {
+                    MenuEntry::disabled_item(6, label, Some('\u{E733}'))
+                } else {
+                    MenuEntry::item(6, label, Some('\u{E733}'))
+                });
+            }
             if !mi.windows.is_empty() {
-                if !end_task_pids(&mi.windows).is_empty() {
-                    items.push(MenuEntry::item(6, "Kết thúc tác vụ", Some('\u{E733}')));
-                }
                 items.push(MenuEntry::item(
                     3,
                     if mi.windows.len() > 1 { "Đóng tất cả cửa sổ" } else { "Đóng cửa sổ" },
@@ -1782,7 +1801,8 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
         }
         6 => {
             if let Some(m) = info.as_ref() {
-                end_task(&m.windows);
+                // Looked up again: processes may have come or gone while the menu was open.
+                endtask::run(endtask::plan(&end_task_app(m), None));
             }
         }
         c @ 10..20 => crate::run_app_menu(c),
@@ -1810,43 +1830,12 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
     }
 }
 
-/// Processes "End task" would stop for these windows: the real app behind a UWP frame, never
-/// Explorer (the shell itself) or WinDock.
-fn end_task_pids(windows: &[HWND]) -> Vec<u32> {
-    let own = std::process::id();
-    let mut pids: Vec<u32> = vec![];
-    for &h in windows {
-        let mut pid = 0u32;
-        unsafe {
-            let core = if apps::window_meta(h).class == "ApplicationFrameWindow" {
-                FindWindowExW(Some(h), None, w!("Windows.UI.Core.CoreWindow"), None).ok()
-            } else {
-                None
-            };
-            GetWindowThreadProcessId(core.unwrap_or(h), Some(&mut pid));
-        }
-        let exe = apps::exe_for_pid(pid);
-        let name = exe.rsplit('\\').next().unwrap_or("");
-        let shell = ["explorer.exe", "ApplicationFrameHost.exe", "ShellHost.exe", "ShellExperienceHost.exe"]
-            .iter()
-            .any(|s| name.eq_ignore_ascii_case(s));
-        if pid != 0 && pid != own && !shell && !pids.contains(&pid) {
-            pids.push(pid);
-        }
-    }
-    pids
-}
-
-/// "End task", as on the Windows taskbar: stop the app's processes without asking it first.
-fn end_task(windows: &[HWND]) {
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    for pid in end_task_pids(windows) {
-        unsafe {
-            if let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                let _ = TerminateProcess(p, 1);
-                let _ = CloseHandle(p);
-            }
-        }
+fn end_task_app(m: &MenuInfo) -> endtask::App<'_> {
+    endtask::App {
+        windows: &m.windows,
+        exe: &m.exe,
+        aumid: m.aumid.as_deref(),
+        args: m.launch.as_ref().and_then(|l| l.args.as_deref()),
     }
 }
 
