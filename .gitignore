@@ -1,1 +1,6 @@
 /target
+
+# Data another app (a Zalo tool) leaves when it runs with this folder as its working directory
+/app_settings.json
+/ctdozlite.lock
+/zalo_history.db
