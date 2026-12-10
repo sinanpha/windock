@@ -89,6 +89,18 @@ fn is_class_w(h: HWND, want: &[u16]) -> bool {
     n == want.len() && &buf[..n] == want
 }
 
+/// The File Explorer window `h` belongs to (itself, its root, or its root owner), else `h`.
+fn explorer_window_of(h: HWND) -> HWND {
+    unsafe {
+        for top in [GetAncestor(h, GA_ROOT), GetAncestor(h, GA_ROOTOWNER)] {
+            if !top.is_invalid() && is_class_w(top, CABINET_CLASS_W) {
+                return top;
+            }
+        }
+    }
+    h
+}
+
 fn post_sync_tabs(tid: u32) {
     if !SYNC_PENDING.swap(true, Ordering::AcqRel) {
         unsafe {
@@ -147,6 +159,8 @@ struct TabTracker {
     cabinets: HashMap<isize, Vec<isize>>,
     recent_loss: HashMap<isize, Instant>,
     last_fg_cabinet: Option<isize>,
+    /// When each File Explorer window was last in front: new folders open in the latest one.
+    activated: HashMap<isize, Instant>,
 }
 
 impl TabTracker {
@@ -155,6 +169,7 @@ impl TabTracker {
     fn sync(&mut self, cur: &HashMap<isize, Vec<isize>>, now: Instant) {
         self.recent_loss.retain(|k, t| cur.contains_key(k) && now.saturating_duration_since(*t) <= TAB_LOSS_WINDOW);
         self.cabinets.retain(|k, _| cur.contains_key(k));
+        self.activated.retain(|k, _| cur.contains_key(k));
         for (&cab, prev_tabs) in &mut self.cabinets {
             if let Some(now_tabs) = cur.get(&cab) {
                 if now_tabs.len() < prev_tabs.len() {
@@ -178,6 +193,7 @@ impl TabTracker {
     fn on_foreground(&mut self, fg_cabinet: Option<isize>, cur: &HashMap<isize, Vec<isize>>, now: Instant) {
         if let Some(cab) = fg_cabinet {
             self.admit(cab, cur, now);
+            self.activated.insert(cab, now);
         } else {
             self.sync(cur, now);
             // Focus left File Explorer (e.g. user clicked Desktop to open a folder): clear prior tab-close history.
@@ -293,15 +309,15 @@ fn is_genuine_tear_drag_motion(win_start: RECT, win_now: RECT, cur_start: POINT,
     cursor_moved && window_moved_significantly(win_start, win_now)
 }
 
-/// Choose the primary `CabinetWClass` window to absorb tabs into.
-/// `candidates` is ordered topmost-first in Z-order as `(hwnd, is_minimized, tab_count)`.
-/// Prefers the window with the most tabs, then non-minimized, then topmost in Z-order.
-fn pick_primary_window(candidates: &[(isize, bool, usize)], exclude: isize) -> Option<isize> {
+/// The File Explorer window a new folder opens in: the one used most recently, else the
+/// frontmost one that is not minimized, else the frontmost. `candidates` are in Z-order as
+/// `(hwnd, minimized, tab count)`; `activated` says when each window was last in front.
+fn pick_primary_window(candidates: &[(isize, bool, usize)], exclude: isize, activated: &HashMap<isize, Instant>) -> Option<isize> {
     candidates
         .iter()
         .enumerate()
         .filter(|&(_, &(h, _, _))| h != 0 && h != exclude)
-        .max_by_key(|&(idx, &(_, iconic, tabs))| (tabs, !iconic, usize::MAX - idx))
+        .max_by_key(|&(idx, &(h, iconic, _))| (activated.get(&h).copied(), !iconic, usize::MAX - idx))
         .map(|(_, &(h, _, _))| h)
 }
 
@@ -403,6 +419,9 @@ fn worker_main() {
             tr.reset(&initial_snap);
             let fg = GetForegroundWindow();
             tr.last_fg_cabinet = (!fg.is_invalid() && is_class_w(fg, CABINET_CLASS_W)).then_some(fg.0 as isize);
+            if let Some(cab) = tr.last_fg_cabinet {
+                tr.activated.insert(cab, Instant::now());
+            }
             FG_IS_CABINET.store(tr.last_fg_cabinet.is_some(), Ordering::Release);
         }
         let mut neutralizer = ShellWindowsNeutralizer::default();
@@ -558,6 +577,9 @@ unsafe extern "system" fn win_event_cb(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
+        // Explorer hands the foreground to windows inside or owned by its window (the XAML input
+        // site of the tab row, a tab being dragged): those still mean File Explorer is in use.
+        let hwnd = explorer_window_of(hwnd);
         let is_cab = is_class_w(hwnd, CABINET_CLASS_W);
         let was_cab = FG_IS_CABINET.load(Ordering::Acquire);
         if should_forward_fg_to_explorer_worker(is_cab, was_cab) {
@@ -1822,27 +1844,15 @@ fn open_blank_tab(primary: HWND) -> Option<HWND> {
     new_tab
 }
 
-/// Close one tab and wait until it is gone, so the tab lists read next do not count it and
-/// later mistake its closing for a tab being dragged out.
-fn close_tab(tab: HWND) {
-    unsafe {
-        let _ = PostMessageW(Some(tab), WM_CLOSE, WPARAM(0), LPARAM(0));
-    }
-    wait_for_window_closed(tab, Duration::from_millis(500));
-}
-
-/// `blank_tab`: an empty tab opened in `primary` ahead of time, used for the new location or
-/// closed when the location is already open in another tab.
+/// `known_tabs`: `primary`'s tabs read beforehand, else they are read here.
 fn open_location_in_primary(
     primary: HWND,
     src: &CapturedLocation,
     dedupe_all_tabs: bool,
     secondary_to_close_on_focus: Option<HWND>,
-    blank_tab: Option<HWND>,
     known_tabs: Option<&PrimaryTabs>,
     cached_sw: Option<&IShellWindows>,
 ) -> bool {
-    let blank_tab = blank_tab.filter(|&t| unsafe { IsWindow(Some(t)).as_bool() && IsChild(primary, t).as_bool() });
     let read_now;
     let tabs = match known_tabs {
         Some(t) => Some(t),
@@ -1855,9 +1865,6 @@ fn open_location_in_primary(
 
     match decide_merge_plan(matched.is_some()) {
         MergePlan::FocusExisting => {
-            if let Some(t) = blank_tab {
-                close_tab(t);
-            }
             // Fire WM_CLOSE asynchronously immediately so secondary begins vanishing in parallel
             // with UIA tab activation (saves 40-180ms vs blocking before UIA).
             if let Some(sec) = secondary_to_close_on_focus {
@@ -1872,7 +1879,7 @@ fn open_location_in_primary(
             true
         }
         MergePlan::OpenNewTab => {
-            let new_tab = blank_tab.or_else(|| open_blank_tab(primary));
+            let new_tab = open_blank_tab(primary);
             let Some(tab_hwnd) = new_tab else {
                 return false; // Keep secondary open rather than losing the user's folder.
             };
@@ -1885,8 +1892,10 @@ fn open_location_in_primary(
             };
 
             let mut nav_ok = unsafe { browser.BrowseObject(src.folder.0 as *const _, SBSP_SAMEBROWSER | SBSP_ABSOLUTE).is_ok() };
-            if !nav_ok {
-                std::thread::sleep(Duration::from_millis(100));
+            // A tab that has only just finished loading can refuse the first navigation.
+            let retry_until = Instant::now() + Duration::from_millis(300);
+            while !nav_ok && Instant::now() < retry_until {
+                std::thread::sleep(Duration::from_millis(15));
                 nav_ok = unsafe { browser.BrowseObject(src.folder.0 as *const _, SBSP_SAMEBROWSER | SBSP_ABSOLUTE).is_ok() };
             }
             if !nav_ok {
@@ -1934,7 +1943,8 @@ fn merge_all_existing(cached_sw: Option<&IShellWindows>) -> Option<HashMap<isize
         return None;
     }
     let cabs: Vec<(isize, bool, usize)> = cabs_full.iter().map(|(h, iconic, t)| (*h, *iconic, t.len())).collect();
-    let Some(primary_raw) = pick_primary_window(&cabs, 0) else { return None };
+    let activated = tracker().lock().map(|tr| tr.activated.clone()).unwrap_or_default();
+    let Some(primary_raw) = pick_primary_window(&cabs, 0, &activated) else { return None };
     let primary = HWND(primary_raw as *mut _);
 
     if let Ok(mut s) = suppressor().lock() {
@@ -1955,7 +1965,7 @@ fn merge_all_existing(cached_sw: Option<&IShellWindows>) -> Option<HashMap<isize
         };
         let mut all_ok = true;
         for loc in &locs {
-            if !open_location_in_primary(primary, loc, true, None, None, None, cached_sw) {
+            if !open_location_in_primary(primary, loc, true, None, None, cached_sw) {
                 all_ok = false;
                 break;
             }
@@ -1995,66 +2005,88 @@ fn check_and_mark_tear_out_in(sec_raw: isize, snap: &HashMap<isize, Vec<isize>>)
     false
 }
 
-/// A new File Explorer window on its way into a tab: kept off screen while Explorer loads
-/// its folder, with the tab it becomes already open in the main window. Dropped before `done`,
-/// it puts things back: the window shows again and the empty tab closes.
+/// A new File Explorer window on its way into a tab. It is moved off screen the moment it comes
+/// up, while Explorer loads its folder: neither an empty window region (Explorer's backdrop and
+/// XAML content still draw) nor WS_EX_LAYERED (Explorer clears it) nor DWM cloaking (refused for
+/// other processes) keeps it from flashing. Dropped before `done`, it shows the window again
+/// where it was.
 struct Handoff {
-    primary: HWND,
     secondary: HWND,
-    veiled: bool,
-    blank_tab: Option<HWND>,
-    /// The main window's tabs as they were before the blank tab, read while Explorer is idle.
+    /// Where the window was before it was moved off screen.
+    home: Option<RECT>,
+    /// The main window's tabs, read while Explorer loads the new window's folder.
     tabs: Option<PrimaryTabs>,
 }
 
+const OFF_SCREEN: i32 = -32000;
+
 impl Handoff {
     fn begin(primary: HWND, secondary: HWND, cached_sw: Option<&IShellWindows>) -> Self {
-        // An empty window region: nothing of the window reaches the screen. (Explorer clears
-        // WS_EX_LAYERED right after it is set, and DWM cloaking is refused for other processes.)
-        let veiled = unsafe {
-            use windows::Win32::Graphics::Gdi::*;
-            let probe = CreateRectRgn(0, 0, 0, 0);
-            let has_region = GetWindowRgn(secondary, probe) != RGN_ERROR;
-            let _ = DeleteObject(probe.into());
-            if has_region {
-                false
-            } else {
-                let empty = CreateRectRgn(0, 0, 0, 0);
-                let ok = SetWindowRgn(secondary, Some(empty), false) != 0;
-                if !ok {
-                    let _ = DeleteObject(empty.into());
-                }
-                ok
-            }
+        let home = unsafe {
+            let mut r = RECT::default();
+            (GetWindowRect(secondary, &mut r).is_ok()
+                && SetWindowPos(
+                    secondary,
+                    None,
+                    OFF_SCREEN,
+                    OFF_SCREEN,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .is_ok())
+            .then_some(r)
         };
-        // Answer the click at once: the main window comes forward with a new tab while the
-        // new window loads its folder out of sight.
         let tabs = read_primary_tabs(primary, cached_sw);
-        util::focus_window(primary);
-        let blank_tab = open_blank_tab(primary);
-        Handoff { primary, secondary, veiled, blank_tab, tabs }
+        Handoff { secondary, home, tabs }
     }
 
-    fn blank_tab(&self) -> Option<HWND> {
-        self.blank_tab
+    /// The folder is captured: hide the window and put it back in place (still hidden), so that
+    /// Explorer remembers its real position when it closes.
+    fn park(&mut self) {
+        if let Some(r) = self.home {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.secondary,
+                    None,
+                    r.left,
+                    r.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
+            }
+        }
     }
 
-    /// The folder moved into the tab and `secondary` was asked to close.
+    /// The folder moved into a tab and the window was asked to close.
     fn done(mut self) {
-        self.blank_tab = None;
         wait_for_window_closed(self.secondary, Duration::from_millis(800));
         if unsafe { !IsWindow(Some(self.secondary)).as_bool() } {
-            self.veiled = false;
+            self.home = None;
         }
     }
+}
 
-    fn unveil(&mut self) {
-        if !std::mem::take(&mut self.veiled) {
-            return;
-        }
+impl Handoff {
+    /// The window stays a window of its own: show it again where it was, and bring it to the
+    /// front when `focus` (a tab dragged out stays behind its window, as Explorer leaves it).
+    fn show_again(mut self, focus: bool) {
+        let Some(r) = self.home.take() else { return };
         unsafe {
             if IsWindow(Some(self.secondary)).as_bool() {
-                let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.secondary, None, true);
+                let _ = SetWindowPos(
+                    self.secondary,
+                    None,
+                    r.left,
+                    r.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                if focus {
+                    util::focus_window(self.secondary);
+                }
             }
         }
     }
@@ -2062,16 +2094,141 @@ impl Handoff {
 
 impl Drop for Handoff {
     fn drop(&mut self) {
-        let shown_again = self.veiled;
-        self.unveil();
-        if let Some(t) = self.blank_tab.take() {
-            if unsafe { IsWindow(Some(t)).as_bool() && IsChild(self.primary, t).as_bool() } {
-                close_tab(t);
+        if let Some(r) = self.home.take() {
+            unsafe {
+                if IsWindow(Some(self.secondary)).as_bool() {
+                    let _ = SetWindowPos(
+                        self.secondary,
+                        None,
+                        r.left,
+                        r.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
             }
         }
-        if shown_again && unsafe { IsWindow(Some(self.secondary)).as_bool() } {
-            util::focus_window(self.secondary);
+    }
+}
+
+/// Watches the window a tab may have been dragged out of, from a thread of its own (the worker can
+/// sit in a COM call to a busy Explorer for a while), and puts the new window back on screen the
+/// moment Explorer removes that tab.
+struct TearOutWatch {
+    stop: std::sync::Arc<AtomicBool>,
+    torn: std::sync::Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TearOutWatch {
+    fn start(secondary: HWND, home: RECT, source: HWND, tabs_before: usize) -> Self {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let torn = std::sync::Arc::new(AtomicBool::new(false));
+        let (stop2, torn2) = (stop.clone(), torn.clone());
+        let (sec, src) = (secondary.0 as isize, source.0 as isize);
+        let thread = std::thread::spawn(move || {
+            let (sec, src) = (HWND(sec as *mut _), HWND(src as *mut _));
+            let deadline = Instant::now() + Duration::from_millis(2600);
+            while !stop2.load(Ordering::Acquire) && Instant::now() < deadline {
+                if shell_tab_children(src).len() < tabs_before {
+                    torn2.store(true, Ordering::Release);
+                    unsafe {
+                        let _ = SetWindowPos(
+                            sec,
+                            None,
+                            home.left,
+                            home.top,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        TearOutWatch { stop, torn, thread: Some(thread) }
+    }
+
+    fn torn(&self) -> bool {
+        self.torn.load(Ordering::Acquire)
+    }
+
+    /// Stop watching; true when the tab did leave its window.
+    fn finish(mut self) -> bool {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
+        self.torn()
+    }
+}
+
+/// What came of waiting on a new File Explorer window.
+enum NewWindow {
+    /// The folder it opened, to move into a tab.
+    Folder(CapturedLocation),
+    /// It is a tab dragged out of `source`: Explorer removed that tab from it.
+    TornOut,
+    /// It closed, or never registered a folder in time.
+    Nothing,
+}
+
+/// Wait for `secondary` to register its folder, watching `source` (the File Explorer window in
+/// use before it, with its tab count then) for the tab Explorer removes when one is dragged out.
+/// A dragged-out tab shows a folder `source` still has open until Explorer removes it about
+/// 0.2 s later, so a folder `source` already shows is held back that long before it counts.
+fn wait_for_new_window(
+    secondary: HWND,
+    source: Option<(HWND, usize)>,
+    watch: Option<&TearOutWatch>,
+    source_tabs: Option<&PrimaryTabs>,
+    cached_sw: Option<&IShellWindows>,
+) -> NewWindow {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let mut owned_sw: Option<IShellWindows> = None;
+    let mut found: Option<(CapturedLocation, Instant)> = None;
+    loop {
+        if unsafe { !IsWindow(Some(secondary)).as_bool() } {
+            return NewWindow::Nothing;
+        }
+        if watch.is_some_and(TearOutWatch::torn) {
+            return NewWindow::TornOut;
+        }
+        if let Some((src, tabs_before)) = source {
+            if shell_tab_children(src).len() < tabs_before {
+                return NewWindow::TornOut;
+            }
+        }
+        if found.is_none() {
+            let sw = match cached_sw {
+                Some(sw) => Some(sw),
+                None => {
+                    if owned_sw.is_none() {
+                        owned_sw = open_shell_windows();
+                    }
+                    owned_sw.as_ref()
+                }
+            };
+            if let Some(loc) = sw.and_then(|sw| find_shell_browser_in(sw, secondary, None)).and_then(|b| capture_browser_location(&b)) {
+                found = Some((loc, Instant::now()));
+            }
+        }
+        if let Some((loc, at)) = &found {
+            let open_in_source = source.is_some() && source_tabs.is_some_and(|t| find_matching_tab(t, &loc.folder, true).is_some());
+            if !open_in_source || at.elapsed() >= Duration::from_millis(500) {
+                return NewWindow::Folder(found.take().unwrap().0);
+            }
+        }
+        if Instant::now() >= deadline {
+            return match found {
+                Some((loc, _)) => NewWindow::Folder(loc),
+                None => NewWindow::Nothing,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -2146,7 +2303,8 @@ fn merge_window(
 
     let cabs_full = initial_cabs.unwrap_or_else(enum_cabinets_with_tabs);
     let cabs: Vec<(isize, bool, usize)> = cabs_full.iter().map(|(h, iconic, t)| (*h, *iconic, t.len())).collect();
-    let Some(primary_raw) = pick_primary_window(&cabs, sec_raw) else {
+    let activated = tracker().lock().map(|tr| tr.activated.clone()).unwrap_or_default();
+    let Some(primary_raw) = pick_primary_window(&cabs, sec_raw, &activated) else {
         // This is the only File Explorer window: remember it so later tab tear-outs can compare against it.
         let snap: HashMap<isize, Vec<isize>> = cabs_full.into_iter().map(|(h, _, t)| (h, t)).collect();
         if let Ok(mut tr) = tracker().lock() {
@@ -2159,22 +2317,57 @@ fn merge_window(
     };
     let primary = HWND(primary_raw as *mut _);
 
+    // The File Explorer window in use before this one appeared: the one a tab leaves when it is
+    // dragged out (its tab count from before, as the tracker last saw it).
+    let source = (!ignore_bypass)
+        .then(|| tracker().lock().ok().and_then(|tr| {
+            let src = tr.last_fg_cabinet.filter(|&c| c != sec_raw)?;
+            let before = tr.cabinets.get(&src).map_or(0, Vec::len);
+            Some((src, before))
+        }))
+        .flatten()
+        .filter(|&(src, _)| unsafe { IsWindow(Some(HWND(src as *mut _))).as_bool() })
+        .map(|(src, before)| (HWND(src as *mut _), before, shell_tab_children(HWND(src as *mut _)).len()));
+    let keep_as_torn_out = || {
+        mark_detached(sec_raw);
+        let snap = snapshot_cabinet_tabs();
+        if let Ok(mut tr) = tracker().lock() {
+            tr.admit(sec_raw, &snap, Instant::now());
+        }
+        Some(snap)
+    };
+    if source.is_some_and(|(_, before, now)| now < before) {
+        // Explorer can remove the dragged tab before it even shows the window it became.
+        return keep_as_torn_out();
+    }
+    let source = source.map(|(src, before, now)| (src, before.max(now)));
+
     if let Ok(mut s) = suppressor().lock() {
         let now = Instant::now();
         s.suppress(sec_raw, now, Duration::from_secs(4));
         s.suppress(primary_raw, now, Duration::from_secs(4));
     }
-    let handoff = Handoff::begin(primary, secondary, cached_sw);
-    // Wait for the newly spawned Explorer window to register its PIDL in IShellWindows.
-    let Some(src) = wait_for_location(secondary, Duration::from_millis(2500), cached_sw) else {
-        // No location to move (a special folder, or Explorer was slow): leave this window as it
-        // is, and remember it so each later activation does not wait 2.5 s for it again.
-        drop(handoff);
-        let snap = snapshot_cabinet_tabs();
-        if let Ok(mut tr) = tracker().lock() {
-            tr.admit(sec_raw, &snap, Instant::now());
+    let mut handoff = Handoff::begin(primary, secondary, cached_sw);
+    let source_tabs = handoff.tabs.as_ref().filter(|_| source.is_some_and(|(src, _)| src == primary));
+    let watch = source.zip(handoff.home).map(|((src, before), home)| TearOutWatch::start(secondary, home, src, before));
+    let waited = wait_for_new_window(secondary, source, watch.as_ref(), source_tabs, cached_sw);
+    let waited = if watch.is_some_and(TearOutWatch::finish) { NewWindow::TornOut } else { waited };
+    let src = match waited {
+        NewWindow::Folder(loc) => loc,
+        NewWindow::TornOut => {
+            handoff.show_again(false);
+            return keep_as_torn_out();
         }
-        return Some(snap);
+        NewWindow::Nothing => {
+            // No location to move (a special folder, or Explorer was slow): leave this window as it
+            // is, and remember it so each later activation does not wait 2.5 s for it again.
+            handoff.show_again(true);
+            let snap = snapshot_cabinet_tabs();
+            if let Ok(mut tr) = tracker().lock() {
+                tr.admit(sec_raw, &snap, Instant::now());
+            }
+            return Some(snap);
+        }
     };
 
     // Re-check tear-out AFTER waiting in case Explorer created `secondary` right before
@@ -2182,7 +2375,7 @@ fn merge_window(
     if !ignore_bypass {
         let post_wait_snap = snapshot_cabinet_tabs();
         if post_wait_snap.get(&sec_raw).is_some_and(|t| t.len() > 1) {
-            drop(handoff);
+            handoff.show_again(false);
             let post_wait_snap = snapshot_cabinet_tabs();
             mark_detached(sec_raw);
             if let Ok(mut tr) = tracker().lock() {
@@ -2191,12 +2384,13 @@ fn merge_window(
             return Some(post_wait_snap);
         }
         if check_and_mark_tear_out_in(sec_raw, &post_wait_snap) {
-            drop(handoff);
+            handoff.show_again(false);
             return Some(snapshot_cabinet_tabs());
         }
     }
 
-    let merged = open_location_in_primary(primary, &src, true, Some(secondary), handoff.blank_tab(), handoff.tabs.as_ref(), cached_sw);
+    handoff.park();
+    let merged = open_location_in_primary(primary, &src, true, Some(secondary), handoff.tabs.as_ref(), cached_sw);
     if merged {
         if unsafe { IsWindow(Some(secondary)).as_bool() } {
             close_cabinet_completely(secondary);
@@ -2204,7 +2398,7 @@ fn merge_window(
         util::focus_window(primary);
         handoff.done();
     } else {
-        drop(handoff);
+        handoff.show_again(true);
     }
     let post_snap = snapshot_cabinet_tabs();
     if let Ok(mut tr) = tracker().lock() {
@@ -2216,6 +2410,7 @@ fn merge_window(
         tr.admit(primary_raw, &post_snap, now);
         tr.recent_loss.clear();
         tr.last_fg_cabinet = Some(primary_raw);
+        tr.activated.insert(primary_raw, now);
         FG_IS_CABINET.store(true, Ordering::Release);
     }
     Some(post_snap)
@@ -2245,12 +2440,18 @@ mod tests {
     }
 
     #[test]
-    fn pick_primary_prefers_most_tabs_then_non_minimized_then_topmost() {
-        assert_eq!(pick_primary_window(&[(10, false, 1)], 10), None);
-        assert_eq!(pick_primary_window(&[(10, false, 1), (20, true, 1), (30, false, 1)], 10), Some(30));
-        assert_eq!(pick_primary_window(&[(10, false, 1), (20, true, 1), (30, true, 1)], 10), Some(20));
-        // Multi-tab primary wins even if minimized behind a 1-tab window
-        assert_eq!(pick_primary_window(&[(10, false, 1), (20, false, 1), (30, true, 3)], 10), Some(30));
+    fn pick_primary_prefers_last_used_then_non_minimized_then_topmost() {
+        let none = HashMap::new();
+        assert_eq!(pick_primary_window(&[(10, false, 1)], 10, &none), None);
+        // Nothing used yet: the frontmost window that is not minimized, whatever its tab count.
+        assert_eq!(pick_primary_window(&[(10, false, 1), (20, true, 5), (30, false, 1)], 10, &none), Some(30));
+        assert_eq!(pick_primary_window(&[(10, false, 1), (20, true, 1), (30, true, 1)], 10, &none), Some(20));
+        // The window used last wins over a frontmost or bigger one, even when minimized.
+        let t0 = Instant::now();
+        let used = HashMap::from([(20, t0), (30, t0 + Duration::from_secs(1))]);
+        assert_eq!(pick_primary_window(&[(20, false, 9), (40, false, 1), (30, true, 1)], 0, &used), Some(30));
+        // The new window itself is never the target, even if it was in front.
+        assert_eq!(pick_primary_window(&[(20, false, 1), (30, false, 1)], 30, &used), Some(20));
     }
 
     #[test]
