@@ -48,6 +48,28 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static MERGE_ON_START: AtomicBool = AtomicBool::new(false);
 static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 static FG_IS_CABINET: AtomicBool = AtomicBool::new(false);
+/// Until when WinDock leaves File Explorer's windows alone (no COM calls into them): a window a
+/// tab was just dragged out into is still being built, and calls into it only slow it down.
+static QUIET_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn keep_quiet_for(d: Duration) {
+    if let Ok(mut q) = QUIET_UNTIL.lock() {
+        *q = Some(Instant::now() + d);
+    }
+    // Catch up on the tab lists once the quiet time is over.
+    let tid = WORKER_TID.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        std::thread::sleep(d + Duration::from_millis(20));
+        if tid != 0 {
+            post_sync_tabs(tid);
+        }
+    });
+}
+
+fn is_quiet() -> bool {
+    QUIET_UNTIL.lock().ok().and_then(|q| *q).is_some_and(|t| Instant::now() < t)
+}
+
 /// When WinDock itself last opened something (an app, a file, a folder).
 static OWN_LAUNCH: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -487,13 +509,13 @@ fn worker_main() {
                     let h = HWND(msg.wParam.0 as *mut _);
                     let sw = neutralizer.shell_windows();
                     if let Some(post_snap) = merge_window(h, false, sw.as_ref()) {
-                        neutralizer.sync(&post_snap, false);
+                        neutralizer.sync_soon(&post_snap);
                     }
                 }
                 WM_MERGE_ALL => {
                     let sw = neutralizer.shell_windows();
                     if let Some(post_snap) = merge_all_existing(sw.as_ref()) {
-                        neutralizer.sync(&post_snap, false);
+                        neutralizer.sync_soon(&post_snap);
                     }
                 }
                 WM_SYNC_TABS => {
@@ -502,7 +524,7 @@ fn worker_main() {
                     if let Ok(mut tr) = tracker().lock() {
                         tr.sync(&snap, Instant::now());
                     }
-                    neutralizer.sync(&snap, false);
+                    neutralizer.sync_soon(&snap);
                 }
                 WM_FG_CHANGED => {
                     let h = HWND(msg.wParam.0 as *mut _);
@@ -520,7 +542,7 @@ fn worker_main() {
                             }
                             // Ensure any newly-inactive tabs are neutralized right as focus leaves Explorer
                             // (zero COM calls if all inactive tabs are already neutralized).
-                            neutralizer.sync(&snap, false);
+                            neutralizer.sync_soon(&snap);
                         }
                         continue;
                     }
@@ -539,10 +561,10 @@ fn worker_main() {
                     if should_merge_new {
                         let sw = neutralizer.shell_windows();
                         if let Some(post_snap) = merge_window(h, false, sw.as_ref()) {
-                            neutralizer.sync(&post_snap, false);
+                            neutralizer.sync_soon(&post_snap);
                         }
                     } else {
-                        neutralizer.sync(&snap, false);
+                        neutralizer.sync_soon(&snap);
                     }
                 }
                 _ => {
@@ -931,6 +953,13 @@ impl ShellWindowsNeutralizer {
             self.desktop_var = desktop_pidl_variant();
         }
         self.desktop_var.as_ref()
+    }
+
+    /// `sync`, unless File Explorer is to be left alone for now (it is caught up on afterwards).
+    fn sync_soon(&mut self, snap: &HashMap<isize, Vec<isize>>) {
+        if !is_quiet() {
+            self.sync(snap, false);
+        }
     }
 
     fn sync(&mut self, snap: &HashMap<isize, Vec<isize>>, force: bool) {
@@ -2047,8 +2076,10 @@ impl Handoff {
         let mut handoff = Handoff { secondary, home: None, tabs: None };
         if hide {
             handoff.move_off_screen();
+            // Read while Explorer loads the new window's folder. (A window that may be a dragged-out
+            // tab is left alone: its old window is busy giving the tab up, and is read later.)
+            handoff.tabs = read_primary_tabs(primary, cached_sw);
         }
-        handoff.tabs = read_primary_tabs(primary, cached_sw);
         handoff
     }
 
@@ -2203,13 +2234,18 @@ fn wait_for_new_window(
     secondary: HWND,
     source: Option<(HWND, usize)>,
     watch: Option<&TearOutWatch>,
-    source_tabs: Option<&PrimaryTabs>,
+    source_is_primary: Option<HWND>,
     cached_sw: Option<&IShellWindows>,
 ) -> NewWindow {
     let deadline = Instant::now() + Duration::from_millis(2500);
+    // A dragged-out tab leaves its window within about 0.25 s: until then only watch the tab
+    // count, without calling into the new window while Explorer builds it.
+    let quiet_until = source.map(|_| Instant::now() + Duration::from_millis(300));
     let mut owned_sw: Option<IShellWindows> = None;
     let mut found: Option<(CapturedLocation, Instant)> = None;
+    let mut source_tabs: Option<Option<PrimaryTabs>> = None;
     loop {
+        let quiet = quiet_until.is_some_and(|t| Instant::now() < t);
         if unsafe { !IsWindow(Some(secondary)).as_bool() } {
             return NewWindow::Nothing;
         }
@@ -2221,7 +2257,7 @@ fn wait_for_new_window(
                 return NewWindow::TornOut;
             }
         }
-        if found.is_none() {
+        if found.is_none() && !quiet {
             let sw = match cached_sw {
                 Some(sw) => Some(sw),
                 None => {
@@ -2236,7 +2272,12 @@ fn wait_for_new_window(
             }
         }
         if let Some((loc, at)) = &found {
-            let open_in_source = source.is_some() && source_tabs.is_some_and(|t| find_matching_tab(t, &loc.folder, true).is_some());
+            let open_in_source = source_is_primary.is_some_and(|p| {
+                source_tabs
+                    .get_or_insert_with(|| read_primary_tabs(p, cached_sw))
+                    .as_ref()
+                    .is_some_and(|t| find_matching_tab(t, &loc.folder, true).is_some())
+            });
             if !open_in_source || at.elapsed() >= Duration::from_millis(500) {
                 return NewWindow::Folder(found.take().unwrap().0);
             }
@@ -2247,7 +2288,7 @@ fn wait_for_new_window(
                 None => NewWindow::Nothing,
             };
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(if quiet { 5 } else { 15 }));
     }
 }
 
@@ -2348,6 +2389,7 @@ fn merge_window(
         .filter(|&(src, _)| unsafe { IsWindow(Some(HWND(src as *mut _))).as_bool() })
         .map(|(src, before)| (HWND(src as *mut _), before, shell_tab_children(HWND(src as *mut _)).len()));
     let keep_as_torn_out = || {
+        keep_quiet_for(Duration::from_millis(700));
         mark_detached(sec_raw);
         let snap = snapshot_cabinet_tabs();
         if let Ok(mut tr) = tracker().lock() {
@@ -2367,9 +2409,9 @@ fn merge_window(
         s.suppress(primary_raw, now, Duration::from_secs(4));
     }
     let mut handoff = Handoff::begin(primary, secondary, cached_sw, source.is_none());
-    let source_tabs = handoff.tabs.as_ref().filter(|_| source.is_some_and(|(src, _)| src == primary));
+    let source_is_primary = source.filter(|&(src, _)| src == primary).map(|_| primary);
     let watch = source.zip(handoff.home).map(|((src, before), home)| TearOutWatch::start(secondary, home, src, before));
-    let waited = wait_for_new_window(secondary, source, watch.as_ref(), source_tabs, cached_sw);
+    let waited = wait_for_new_window(secondary, source, watch.as_ref(), source_is_primary, cached_sw);
     let waited = if watch.is_some_and(TearOutWatch::finish) { NewWindow::TornOut } else { waited };
     let src = match waited {
         NewWindow::Folder(loc) => loc,
