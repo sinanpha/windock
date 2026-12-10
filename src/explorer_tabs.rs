@@ -1822,10 +1822,13 @@ fn open_blank_tab(primary: HWND) -> Option<HWND> {
     new_tab
 }
 
+/// Close one tab and wait until it is gone, so the tab lists read next do not count it and
+/// later mistake its closing for a tab being dragged out.
 fn close_tab(tab: HWND) {
     unsafe {
         let _ = PostMessageW(Some(tab), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
+    wait_for_window_closed(tab, Duration::from_millis(500));
 }
 
 /// `blank_tab`: an empty tab opened in `primary` ahead of time, used for the new location or
@@ -2166,6 +2169,7 @@ fn merge_window(
     let Some(src) = wait_for_location(secondary, Duration::from_millis(2500), cached_sw) else {
         // No location to move (a special folder, or Explorer was slow): leave this window as it
         // is, and remember it so each later activation does not wait 2.5 s for it again.
+        drop(handoff);
         let snap = snapshot_cabinet_tabs();
         if let Ok(mut tr) = tracker().lock() {
             tr.admit(sec_raw, &snap, Instant::now());
@@ -2178,6 +2182,8 @@ fn merge_window(
     if !ignore_bypass {
         let post_wait_snap = snapshot_cabinet_tabs();
         if post_wait_snap.get(&sec_raw).is_some_and(|t| t.len() > 1) {
+            drop(handoff);
+            let post_wait_snap = snapshot_cabinet_tabs();
             mark_detached(sec_raw);
             if let Ok(mut tr) = tracker().lock() {
                 tr.admit(sec_raw, &post_wait_snap, Instant::now());
@@ -2185,7 +2191,8 @@ fn merge_window(
             return Some(post_wait_snap);
         }
         if check_and_mark_tear_out_in(sec_raw, &post_wait_snap) {
-            return Some(post_wait_snap);
+            drop(handoff);
+            return Some(snapshot_cabinet_tabs());
         }
     }
 
