@@ -2021,12 +2021,27 @@ struct Handoff {
 const OFF_SCREEN: i32 = -32000;
 
 impl Handoff {
-    fn begin(primary: HWND, secondary: HWND, cached_sw: Option<&IShellWindows>) -> Self {
-        let home = unsafe {
+    /// `hide`: move the window off screen now. Not for a window that may be a tab dragged out
+    /// of the window in use: Explorer shows that one under the mouse and removes the tab from its
+    /// old window about 0.25 s later, and hiding it until then would make it blink.
+    fn begin(primary: HWND, secondary: HWND, cached_sw: Option<&IShellWindows>, hide: bool) -> Self {
+        let mut handoff = Handoff { secondary, home: None, tabs: None };
+        if hide {
+            handoff.move_off_screen();
+        }
+        handoff.tabs = read_primary_tabs(primary, cached_sw);
+        handoff
+    }
+
+    fn move_off_screen(&mut self) {
+        if self.home.is_some() {
+            return;
+        }
+        self.home = unsafe {
             let mut r = RECT::default();
-            (GetWindowRect(secondary, &mut r).is_ok()
+            (GetWindowRect(self.secondary, &mut r).is_ok()
                 && SetWindowPos(
-                    secondary,
+                    self.secondary,
                     None,
                     OFF_SCREEN,
                     OFF_SCREEN,
@@ -2037,8 +2052,6 @@ impl Handoff {
                 .is_ok())
             .then_some(r)
         };
-        let tabs = read_primary_tabs(primary, cached_sw);
-        Handoff { secondary, home, tabs }
     }
 
     /// The folder is captured: hide the window and put it back in place (still hidden), so that
@@ -2075,15 +2088,7 @@ impl Handoff {
         let Some(r) = self.home.take() else { return };
         unsafe {
             if IsWindow(Some(self.secondary)).as_bool() {
-                let _ = SetWindowPos(
-                    self.secondary,
-                    None,
-                    r.left,
-                    r.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                show_window_back(self.secondary, r);
                 if focus {
                     util::focus_window(self.secondary);
                 }
@@ -2092,20 +2097,25 @@ impl Handoff {
     }
 }
 
+/// Show a window that was moved off screen. It goes back to `home` only while it is still off
+/// screen: Explorer may have placed it since (a dragged-out tab ends up under the mouse), and that
+/// place is the right one.
+fn show_window_back(h: HWND, home: RECT) {
+    unsafe {
+        let mut now = RECT::default();
+        let off_screen = GetWindowRect(h, &mut now).is_ok() && now.left <= OFF_SCREEN / 2;
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let flags = if off_screen { flags } else { flags | SWP_NOMOVE };
+        let _ = SetWindowPos(h, None, home.left, home.top, 0, 0, flags);
+    }
+}
+
 impl Drop for Handoff {
     fn drop(&mut self) {
         if let Some(r) = self.home.take() {
             unsafe {
                 if IsWindow(Some(self.secondary)).as_bool() {
-                    let _ = SetWindowPos(
-                        self.secondary,
-                        None,
-                        r.left,
-                        r.top,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                    show_window_back(self.secondary, r);
                 }
             }
         }
@@ -2133,17 +2143,7 @@ impl TearOutWatch {
             while !stop2.load(Ordering::Acquire) && Instant::now() < deadline {
                 if shell_tab_children(src).len() < tabs_before {
                     torn2.store(true, Ordering::Release);
-                    unsafe {
-                        let _ = SetWindowPos(
-                            sec,
-                            None,
-                            home.left,
-                            home.top,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                    }
+                    show_window_back(sec, home);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -2347,7 +2347,7 @@ fn merge_window(
         s.suppress(sec_raw, now, Duration::from_secs(4));
         s.suppress(primary_raw, now, Duration::from_secs(4));
     }
-    let mut handoff = Handoff::begin(primary, secondary, cached_sw);
+    let mut handoff = Handoff::begin(primary, secondary, cached_sw, source.is_none());
     let source_tabs = handoff.tabs.as_ref().filter(|_| source.is_some_and(|(src, _)| src == primary));
     let watch = source.zip(handoff.home).map(|((src, before), home)| TearOutWatch::start(secondary, home, src, before));
     let waited = wait_for_new_window(secondary, source, watch.as_ref(), source_tabs, cached_sw);
@@ -2389,6 +2389,8 @@ fn merge_window(
         }
     }
 
+    // Not a dragged-out tab after all: take the window off the screen now.
+    handoff.move_off_screen();
     handoff.park();
     let merged = open_location_in_primary(primary, &src, true, Some(secondary), handoff.tabs.as_ref(), cached_sw);
     if merged {
