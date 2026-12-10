@@ -737,6 +737,7 @@ unsafe fn remove(si: &IShellItem, source: Source, app_id: &str) {
 }
 
 unsafe fn activate(app: &str, args: &str) {
+    crate::explorer_tabs::note_own_launch();
     let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
         windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
     );
@@ -750,6 +751,7 @@ unsafe fn activate(app: &str, args: &str) {
 }
 
 unsafe fn invoke_default(link: &IShellLinkW, hwnd: HWND) {
+    crate::explorer_tabs::note_own_launch();
     let Ok(cm) = link.cast::<IContextMenu>() else { return };
     let Ok(menu) = CreatePopupMenu() else { return };
     if cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_DEFAULTONLY).is_ok() {

@@ -48,6 +48,25 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static MERGE_ON_START: AtomicBool = AtomicBool::new(false);
 static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 static FG_IS_CABINET: AtomicBool = AtomicBool::new(false);
+/// When WinDock itself last opened something (an app, a file, a folder).
+static OWN_LAUNCH: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// WinDock is about to open something. Its Dock and menu bar never take the foreground, so a
+/// File Explorer window that was in front stays in front, and the window a folder opens in must
+/// not be taken for a tab dragged out of it.
+pub fn note_own_launch() {
+    if let Ok(mut t) = OWN_LAUNCH.lock() {
+        *t = Some(Instant::now());
+    }
+}
+
+fn launched_by_windock_recently() -> bool {
+    OWN_LAUNCH
+        .lock()
+        .ok()
+        .and_then(|t| *t)
+        .is_some_and(|t| t.elapsed() <= Duration::from_secs(4))
+}
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
 static CABINET_PID: AtomicU32 = AtomicU32::new(0);
 static SUPPRESSOR: OnceLock<Mutex<RecentSuppressor>> = OnceLock::new();
@@ -2319,7 +2338,7 @@ fn merge_window(
 
     // The File Explorer window in use before this one appeared: the one a tab leaves when it is
     // dragged out (its tab count from before, as the tracker last saw it).
-    let source = (!ignore_bypass)
+    let source = (!ignore_bypass && !launched_by_windock_recently())
         .then(|| tracker().lock().ok().and_then(|tr| {
             let src = tr.last_fg_cabinet.filter(|&c| c != sec_raw)?;
             let before = tr.cabinets.get(&src).map_or(0, Vec::len);

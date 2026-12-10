@@ -829,6 +829,7 @@ pub fn launch(path: &str, args: Option<&str>) {
 
 /// ShellExecute on a background thread ("open", "runas", …).
 pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
+    crate::explorer_tabs::note_own_launch();
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
