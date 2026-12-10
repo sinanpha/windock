@@ -1730,12 +1730,13 @@ fn enum_primary_tab_browsers(sw: &IShellWindows, primary: HWND) -> Vec<(HWND, us
     out
 }
 
-fn find_matching_tab(
-    primary: HWND,
-    target: &OwnedPidl,
-    check_all_tabs: bool,
-    cached_sw: Option<&IShellWindows>,
-) -> Option<(TabMatch, IShellBrowser)> {
+/// The tabs of the main window and the folder each one shows.
+struct PrimaryTabs {
+    active: Option<HWND>,
+    entries: Vec<(HWND, usize, IShellBrowser, Option<OwnedPidl>)>,
+}
+
+fn read_primary_tabs(primary: HWND, cached_sw: Option<&IShellWindows>) -> Option<PrimaryTabs> {
     let owned_sw;
     let sw = match cached_sw {
         Some(sw) => sw,
@@ -1744,37 +1745,32 @@ fn find_matching_tab(
             &owned_sw
         }
     };
-    let active = active_tab_child(primary);
+    let entries = enum_primary_tab_browsers(sw, primary)
+        .into_iter()
+        .map(|(tab, idx, browser)| {
+            let folder = capture_browser_folder(&browser);
+            (tab, idx, browser, folder)
+        })
+        .collect();
+    Some(PrimaryTabs { active: active_tab_child(primary), entries })
+}
+
+fn find_matching_tab(tabs: &PrimaryTabs, target: &OwnedPidl, check_all_tabs: bool) -> Option<(TabMatch, IShellBrowser)> {
     let display_name = pidl_display_name(target);
     let key = TargetFolderKey::new(target);
     let make_match = |tab: HWND, index: usize| -> TabMatch {
         let name = if display_name.is_empty() { util::window_text(tab) } else { display_name.clone() };
         TabMatch { tab_hwnd: tab, index, name }
     };
-    let entries = enum_primary_tab_browsers(sw, primary);
-    if let Some(active_tab) = active {
-        if let Some((_, idx, browser)) = entries.iter().find(|(t, _, _)| *t == active_tab) {
-            if let Some(folder) = capture_browser_folder(browser) {
-                if key.matches(&folder) {
-                    return Some((make_match(active_tab, *idx), browser.clone()));
-                }
-            }
-        }
-    }
-    if !check_all_tabs {
-        return None;
-    }
-    for (tab, idx, browser) in entries {
-        if Some(tab) == active {
-            continue;
-        }
-        if let Some(folder) = capture_browser_folder(&browser) {
-            if key.matches(&folder) {
-                return Some((make_match(tab, idx), browser));
-            }
-        }
-    }
-    None
+    let matches = |folder: &Option<OwnedPidl>| folder.as_ref().is_some_and(|f| key.matches(f));
+    // The active tab first, then (when asked) every other tab.
+    let active = tabs.entries.iter().find(|e| Some(e.0) == tabs.active);
+    let others = tabs.entries.iter().filter(|e| check_all_tabs && Some(e.0) != tabs.active);
+    active
+        .into_iter()
+        .chain(others)
+        .find(|e| unsafe { IsWindow(Some(e.0)).as_bool() } && matches(&e.3))
+        .map(|e| (make_match(e.0, e.1), e.2.clone()))
 }
 
 fn wait_for_window_closed(cabinet: HWND, timeout: Duration) {
@@ -1787,17 +1783,78 @@ fn wait_for_window_closed(cabinet: HWND, timeout: Duration) {
     }
 }
 
+/// Open an empty tab (Explorer's start page) at the end of `primary`'s tab row.
+fn open_blank_tab(primary: HWND) -> Option<HWND> {
+    let was_iconic = unsafe { IsIconic(primary).as_bool() };
+    if was_iconic {
+        if let Ok(mut s) = suppressor().lock() {
+            s.suppress(primary.0 as isize, Instant::now(), Duration::from_secs(3));
+        }
+        util::restore_window(primary);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let before = shell_tab_children(primary);
+    let mut new_tab = None;
+
+    // 1. Direct WM_COMMAND 0xA21B to active ShellTabWindowClass (works even in background).
+    if let Some(tab_host) = before.first().copied() {
+        unsafe {
+            let _ = PostMessageW(Some(tab_host), WM_COMMAND, WPARAM(CMD_NEW_TAB), LPARAM(0));
+        }
+        new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(450));
+    }
+
+    // 2. Direct WM_COMMAND 0xA21B to top-level CabinetWClass (also works in background on Win11 26H2).
+    if new_tab.is_none() {
+        unsafe {
+            let _ = PostMessageW(Some(primary), WM_COMMAND, WPARAM(CMD_NEW_TAB), LPARAM(0));
+        }
+        new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(450));
+    }
+
+    // 3. Fallback: focus primary and send Ctrl+T.
+    if new_tab.is_none() {
+        util::focus_window(primary);
+        std::thread::sleep(Duration::from_millis(50));
+        util::send_keys(&[VK_CONTROL, VIRTUAL_KEY(0x54)]); // Ctrl+T
+        new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(800));
+    }
+    new_tab
+}
+
+fn close_tab(tab: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(tab), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// `blank_tab`: an empty tab opened in `primary` ahead of time, used for the new location or
+/// closed when the location is already open in another tab.
 fn open_location_in_primary(
     primary: HWND,
     src: &CapturedLocation,
     dedupe_all_tabs: bool,
     secondary_to_close_on_focus: Option<HWND>,
+    blank_tab: Option<HWND>,
+    known_tabs: Option<&PrimaryTabs>,
     cached_sw: Option<&IShellWindows>,
 ) -> bool {
-    let matched = find_matching_tab(primary, &src.folder, dedupe_all_tabs, cached_sw);
+    let blank_tab = blank_tab.filter(|&t| unsafe { IsWindow(Some(t)).as_bool() && IsChild(primary, t).as_bool() });
+    let read_now;
+    let tabs = match known_tabs {
+        Some(t) => Some(t),
+        None => {
+            read_now = read_primary_tabs(primary, cached_sw);
+            read_now.as_ref()
+        }
+    };
+    let matched = tabs.and_then(|t| find_matching_tab(t, &src.folder, dedupe_all_tabs));
 
     match decide_merge_plan(matched.is_some()) {
         MergePlan::FocusExisting => {
+            if let Some(t) = blank_tab {
+                close_tab(t);
+            }
             // Fire WM_CLOSE asynchronously immediately so secondary begins vanishing in parallel
             // with UIA tab activation (saves 40-180ms vs blocking before UIA).
             if let Some(sec) = secondary_to_close_on_focus {
@@ -1812,41 +1869,7 @@ fn open_location_in_primary(
             true
         }
         MergePlan::OpenNewTab => {
-            let was_iconic = unsafe { IsIconic(primary).as_bool() };
-            if was_iconic {
-                if let Ok(mut s) = suppressor().lock() {
-                    s.suppress(primary.0 as isize, Instant::now(), Duration::from_secs(3));
-                }
-                util::restore_window(primary);
-                std::thread::sleep(Duration::from_millis(80));
-            }
-            let before = shell_tab_children(primary);
-            let mut new_tab = None;
-
-            // 1. Direct WM_COMMAND 0xA21B to active ShellTabWindowClass (works even in background).
-            if let Some(tab_host) = before.first().copied() {
-                unsafe {
-                    let _ = PostMessageW(Some(tab_host), WM_COMMAND, WPARAM(CMD_NEW_TAB), LPARAM(0));
-                }
-                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(450));
-            }
-
-            // 2. Direct WM_COMMAND 0xA21B to top-level CabinetWClass (also works in background on Win11 26H2).
-            if new_tab.is_none() {
-                unsafe {
-                    let _ = PostMessageW(Some(primary), WM_COMMAND, WPARAM(CMD_NEW_TAB), LPARAM(0));
-                }
-                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(450));
-            }
-
-            // 3. Fallback: focus primary and send Ctrl+T.
-            if new_tab.is_none() {
-                util::focus_window(primary);
-                std::thread::sleep(Duration::from_millis(50));
-                util::send_keys(&[VK_CONTROL, VIRTUAL_KEY(0x54)]); // Ctrl+T
-                new_tab = wait_for_new_tab_child(primary, &before, Duration::from_millis(800));
-            }
-
+            let new_tab = blank_tab.or_else(|| open_blank_tab(primary));
             let Some(tab_hwnd) = new_tab else {
                 return false; // Keep secondary open rather than losing the user's folder.
             };
@@ -1929,7 +1952,7 @@ fn merge_all_existing(cached_sw: Option<&IShellWindows>) -> Option<HashMap<isize
         };
         let mut all_ok = true;
         for loc in &locs {
-            if !open_location_in_primary(primary, loc, true, None, cached_sw) {
+            if !open_location_in_primary(primary, loc, true, None, None, None, cached_sw) {
                 all_ok = false;
                 break;
             }
@@ -1967,6 +1990,86 @@ fn check_and_mark_tear_out_in(sec_raw: isize, snap: &HashMap<isize, Vec<isize>>)
         return true;
     }
     false
+}
+
+/// A new File Explorer window on its way into a tab: kept off screen while Explorer loads
+/// its folder, with the tab it becomes already open in the main window. Dropped before `done`,
+/// it puts things back: the window shows again and the empty tab closes.
+struct Handoff {
+    primary: HWND,
+    secondary: HWND,
+    veiled: bool,
+    blank_tab: Option<HWND>,
+    /// The main window's tabs as they were before the blank tab, read while Explorer is idle.
+    tabs: Option<PrimaryTabs>,
+}
+
+impl Handoff {
+    fn begin(primary: HWND, secondary: HWND, cached_sw: Option<&IShellWindows>) -> Self {
+        // An empty window region: nothing of the window reaches the screen. (Explorer clears
+        // WS_EX_LAYERED right after it is set, and DWM cloaking is refused for other processes.)
+        let veiled = unsafe {
+            use windows::Win32::Graphics::Gdi::*;
+            let probe = CreateRectRgn(0, 0, 0, 0);
+            let has_region = GetWindowRgn(secondary, probe) != RGN_ERROR;
+            let _ = DeleteObject(probe.into());
+            if has_region {
+                false
+            } else {
+                let empty = CreateRectRgn(0, 0, 0, 0);
+                let ok = SetWindowRgn(secondary, Some(empty), false) != 0;
+                if !ok {
+                    let _ = DeleteObject(empty.into());
+                }
+                ok
+            }
+        };
+        // Answer the click at once: the main window comes forward with a new tab while the
+        // new window loads its folder out of sight.
+        let tabs = read_primary_tabs(primary, cached_sw);
+        util::focus_window(primary);
+        let blank_tab = open_blank_tab(primary);
+        Handoff { primary, secondary, veiled, blank_tab, tabs }
+    }
+
+    fn blank_tab(&self) -> Option<HWND> {
+        self.blank_tab
+    }
+
+    /// The folder moved into the tab and `secondary` was asked to close.
+    fn done(mut self) {
+        self.blank_tab = None;
+        wait_for_window_closed(self.secondary, Duration::from_millis(800));
+        if unsafe { !IsWindow(Some(self.secondary)).as_bool() } {
+            self.veiled = false;
+        }
+    }
+
+    fn unveil(&mut self) {
+        if !std::mem::take(&mut self.veiled) {
+            return;
+        }
+        unsafe {
+            if IsWindow(Some(self.secondary)).as_bool() {
+                let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.secondary, None, true);
+            }
+        }
+    }
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        let shown_again = self.veiled;
+        self.unveil();
+        if let Some(t) = self.blank_tab.take() {
+            if unsafe { IsWindow(Some(t)).as_bool() && IsChild(self.primary, t).as_bool() } {
+                close_tab(t);
+            }
+        }
+        if shown_again && unsafe { IsWindow(Some(self.secondary)).as_bool() } {
+            util::focus_window(self.secondary);
+        }
+    }
 }
 
 fn merge_window(
@@ -2053,6 +2156,12 @@ fn merge_window(
     };
     let primary = HWND(primary_raw as *mut _);
 
+    if let Ok(mut s) = suppressor().lock() {
+        let now = Instant::now();
+        s.suppress(sec_raw, now, Duration::from_secs(4));
+        s.suppress(primary_raw, now, Duration::from_secs(4));
+    }
+    let handoff = Handoff::begin(primary, secondary, cached_sw);
     // Wait for the newly spawned Explorer window to register its PIDL in IShellWindows.
     let Some(src) = wait_for_location(secondary, Duration::from_millis(2500), cached_sw) else {
         // No location to move (a special folder, or Explorer was slow): leave this window as it
@@ -2080,18 +2189,15 @@ fn merge_window(
         }
     }
 
-    if let Ok(mut s) = suppressor().lock() {
-        let now = Instant::now();
-        s.suppress(sec_raw, now, Duration::from_secs(3));
-        s.suppress(primary_raw, now, Duration::from_secs(3));
-    }
-
-    let merged = open_location_in_primary(primary, &src, true, Some(secondary), cached_sw);
+    let merged = open_location_in_primary(primary, &src, true, Some(secondary), handoff.blank_tab(), handoff.tabs.as_ref(), cached_sw);
     if merged {
         if unsafe { IsWindow(Some(secondary)).as_bool() } {
             close_cabinet_completely(secondary);
         }
         util::focus_window(primary);
+        handoff.done();
+    } else {
+        drop(handoff);
     }
     let post_snap = snapshot_cabinet_tabs();
     if let Ok(mut tr) = tracker().lock() {
