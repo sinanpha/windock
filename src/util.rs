@@ -975,6 +975,10 @@ pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
 
 /// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
 /// Some(covers) = the first real window on the monitor, and whether it covers it all.
+fn rect_covers(r: &RECT, mon: &RECT) -> bool {
+    r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
+}
+
 unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
         return None;
@@ -990,7 +994,17 @@ unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     if !intersects || r.right - r.left < 2 || r.bottom - r.top < 2 {
         return None;
     }
-    let covers = r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom;
+    let mut covers = rect_covers(&r, mon);
+    if covers {
+        // A window as big as the screen with its title bar showing (an app that opens at
+        // the screen's size) is not full screen: only its content covering the screen is.
+        let mut c = RECT::default();
+        let mut origin = POINT::default();
+        if GetClientRect(h, &mut c).is_ok() && ClientToScreen(h, &mut origin).as_bool() {
+            let client = RECT { left: origin.x, top: origin.y, right: origin.x + c.right, bottom: origin.y + c.bottom };
+            covers = rect_covers(&client, mon);
+        }
+    }
     // small always-on-top overlays (widgets, mini players) don't decide anything
     if !covers && ex & WS_EX_TOPMOST.0 != 0 {
         return None;
@@ -1089,6 +1103,19 @@ pub fn appbar_remove(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_as_big_as_the_screen_with_its_title_bar_showing_is_not_full_screen() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let mon = r(0, 0, 2880, 1800);
+        // an app opened at the screen's size: the window covers it, its content does not
+        assert!(rect_covers(&r(0, 0, 2906, 1830), &mon));
+        assert!(!rect_covers(&r(13, 58, 2893, 1817), &mon));
+        // a video or game: its content covers the screen
+        assert!(rect_covers(&r(0, 0, 2880, 1800), &mon));
+        // a maximized window stays inside the space left for the bars
+        assert!(!rect_covers(&r(0, 56, 2880, 1704), &mon));
+    }
 
     #[test]
     fn the_frontmost_of_an_apps_windows_is_the_first_one_in_z_order() {
