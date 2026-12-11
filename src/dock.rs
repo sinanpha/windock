@@ -38,6 +38,8 @@ const T_REFRESH_DEBOUNCE: usize = 6;
 const T_APPBAR: usize = 7;
 /// Polls for a drag resting on a running app's icon (spring-loading, see `spring.rs`).
 const T_SPRING: usize = 8;
+/// Some time after Explorer restarted: reserve the Dock's screen space again (see `TaskbarCreated`).
+const T_APPBAR_RENEW: usize = 9;
 const REFRESH_DEBOUNCE_MS: u32 = 50;
 const ATTN_SECS: f32 = 1.5;
 
@@ -2213,6 +2215,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     crate::taskbar::recheck();
                     sync_appbar();
                 }
+                T_APPBAR_RENEW => {
+                    let _ = KillTimer(Some(hwnd), T_APPBAR_RENEW);
+                    if with(|d| d.cfg.reserve_space).unwrap_or(false) {
+                        util::appbar_register(hwnd);
+                        sync_appbar();
+                    }
+                }
                 T_REFRESH_DEBOUNCE => {
                     let _ = KillTimer(Some(hwnd), T_REFRESH_DEBOUNCE);
                     REFRESH_PENDING.store(false, Ordering::Release);
@@ -2333,6 +2342,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if reserve {
                     util::appbar_register(hwnd);
                     sync_appbar();
+                    // A just-started Explorer can drop this: without it a maximized window covers
+                    // the whole monitor, reads as full screen, and the Dock stays hidden.
+                    SetTimer(Some(hwnd), T_APPBAR_RENEW, 3000, None);
                 }
                 return LRESULT(0);
             }

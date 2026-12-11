@@ -120,6 +120,18 @@ thread_local! {
 }
 
 static FAKE_TRAY: AtomicIsize = AtomicIsize::new(0);
+/// `TaskbarCreated` broadcasts still to send from `T_REBROADCAST`.
+static REBROADCASTS_LEFT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Apps find "the taskbar" with FindWindow(Shell_TrayWnd): be the first one, above Explorer's,
+/// or their tray icons, badges and progress go to Explorer instead.
+fn take_first_place(hwnd: HWND) {
+    unsafe {
+        if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(hwnd) {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
 
 fn fake_tray() -> HWND {
     HWND(FAKE_TRAY.load(Ordering::Relaxed) as *mut _)
@@ -387,6 +399,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return LRESULT(0);
             }
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
+            // Changing an icon this tray has never been given fails, as it does with Explorer's: the
+            // app then adds it again. Apps that missed this tray (they re-added their icons while
+            // Explorer's restarted taskbar was found first) would otherwise never show here.
+            let mut unknown_modify = false;
             if cds.dwData == 1 && !cds.lpData.is_null() && cds.cbData as usize >= 8 {
                 // copy what we got into a zeroed full-size struct
                 let mut data: ShellTrayData = std::mem::zeroed();
@@ -394,6 +410,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 std::ptr::copy_nonoverlapping(cds.lpData as *const u8, &mut data as *mut _ as *mut u8, n);
                 if let Some(dir) = dump_dir() {
                     debug_log(dir, &data);
+                }
+                if data.signature == TRAY_SIGNATURE && data.message == NIM_MODIFY {
+                    unknown_modify = ICONS.with(|c| c.try_borrow().map(|v| find_index(&v, &data.nid).is_none()).unwrap_or(false));
                 }
                 if data.signature == TRAY_SIGNATURE && handle(data.message, &data.nid) {
                     crate::menubar::request_tray_refresh();
@@ -403,35 +422,40 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if let Some(real) = explorer_tray() {
                 if should_forward_copydata_async(cds.dwData) {
                     forward_copydata_async(real, wp, cds);
-                    return LRESULT(1);
+                    return LRESULT(!unknown_modify as isize);
                 }
                 let mut res: usize = 0;
+                // Our own bars' app-bar calls (sent from this thread) can wait for a busy, just
+                // restarted Explorer: dropping one leaves a bar's screen space unreserved.
+                let timeout = if InSendMessage().as_bool() { SYNC_FORWARD_TIMEOUT_MS } else { 3000 };
                 let ok = SendMessageTimeoutW(
                     real,
                     WM_COPYDATA,
                     wp,
                     lp,
                     SMTO_ABORTIFHUNG,
-                    SYNC_FORWARD_TIMEOUT_MS,
+                    timeout,
                     Some(&mut res),
                 );
                 if ok.0 != 0 {
                     return LRESULT(res as isize);
                 }
             }
-            LRESULT(if cds.dwData == 1 { 1 } else { 0 })
+            LRESULT(if cds.dwData == 1 { !unknown_modify as isize } else { 0 })
         }
         WM_TIMER if wp.0 == T_REBROADCAST => {
             let _ = KillTimer(Some(hwnd), T_REBROADCAST);
+            take_first_place(hwnd);
             broadcast_taskbar_created(crate::taskbar_created_msg());
+            let left = REBROADCASTS_LEFT.load(Ordering::Relaxed).saturating_sub(1);
+            REBROADCASTS_LEFT.store(left, Ordering::Relaxed);
+            if left > 0 {
+                SetTimer(Some(hwnd), T_REBROADCAST, 4000, None);
+            }
             LRESULT(0)
         }
         WM_TIMER if wp.0 == T_FIRST => {
-            // Apps find "the taskbar" with FindWindow(Shell_TrayWnd): stay the first one, above
-            // Explorer's, or their tray icons, badges and progress go to Explorer instead.
-            if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(hwnd) {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+            take_first_place(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -455,6 +479,16 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        _ if msg == crate::taskbar_created_msg() && msg != 0 && !util::SELF_BROADCAST.load(Ordering::SeqCst) => {
+            // Explorer restarted. Its new taskbar is found before ours, so the apps re-adding their
+            // icons for it right now send them to Explorer: take first place again a little later
+            // and ask them once more, twice, as Explorer's start keeps the machine busy for a few
+            // seconds. Not right away: our bars are registering their app bars with the new
+            // Explorer now, and while we come first those calls go through this tray's forwarding.
+            REBROADCASTS_LEFT.store(2, Ordering::Relaxed);
+            SetTimer(Some(hwnd), T_REBROADCAST, 1500, None);
+            LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -590,7 +624,7 @@ pub fn start(hidden_exes: &[String], overflow_exes: &[String]) {
         };
         FAKE_TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
         // When WinDock runs as administrator, normal apps must still be able to reach us.
-        crate::elevation::allow_messages(hwnd, &[WM_COPYDATA, WM_SYSCOMMAND, WM_COMMAND, WM_HOTKEY]);
+        crate::elevation::allow_messages(hwnd, &[WM_COPYDATA, WM_SYSCOMMAND, WM_COMMAND, WM_HOTKEY, crate::taskbar_created_msg()]);
         start_taskband(hwnd);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(Some(hwnd), T_PRUNE, 5000, None);
@@ -599,6 +633,7 @@ pub fn start(hidden_exes: &[String], overflow_exes: &[String]) {
         let msg = crate::taskbar_created_msg();
         broadcast_taskbar_created(msg);
         // once more a bit later, for apps that were busy the first time
+        REBROADCASTS_LEFT.store(1, Ordering::Relaxed);
         SetTimer(Some(hwnd), T_REBROADCAST, 3000, None);
     }
 }

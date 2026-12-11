@@ -27,6 +27,8 @@ const T_TIP: usize = 2;
 const T_VOL_TIP: usize = 3;
 const T_TITLE_DEBOUNCE: usize = 4;
 const T_APPBAR: usize = 5;
+/// Some time after Explorer restarted: reserve the bar's screen space again (see `TaskbarCreated`).
+const T_APPBAR_RENEW: usize = 6;
 const TITLE_DEBOUNCE_MS: u32 = 80;
 
 const BAR_EDGE_PAD: f32 = 6.0;
@@ -1031,6 +1033,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     crate::taskbar::recheck();
                     sync_appbar();
                 }
+                T_APPBAR_RENEW => {
+                    let _ = KillTimer(Some(hwnd), T_APPBAR_RENEW);
+                    if with(|b| b.cfg.reserve_space).unwrap_or(false) {
+                        util::appbar_register(hwnd);
+                        sync_appbar();
+                    }
+                }
                 T_TITLE_DEBOUNCE => {
                     let _ = KillTimer(Some(hwnd), T_TITLE_DEBOUNCE);
                     perform_title_refresh_all();
@@ -1188,6 +1197,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if reserve {
                     util::appbar_register(hwnd);
                     sync_appbar();
+                    // A just-started Explorer can drop this: without it a maximized window covers
+                    // the whole monitor, reads as full screen, and the bar stays hidden.
+                    SetTimer(Some(hwnd), T_APPBAR_RENEW, 3000, None);
                 }
                 return LRESULT(0);
             }
