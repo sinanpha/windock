@@ -49,6 +49,10 @@ pub struct Config {
     pub tray_hidden: Vec<String>,
     /// Đưa icon khay của các tiến trình này vào ngăn thu gọn (⌄) trên Menu bar.
     pub tray_overflow: Vec<String>,
+    /// Kích thước icon khay trên Menu bar (px logic, chưa nhân DPI).
+    pub tray_icon_size: f32,
+    /// Thứ tự icon khay trên Menu bar, từ trái sang phải (tên exe; kéo icon để đổi).
+    pub tray_order: Vec<String>,
     /// Danh sách app ghim trên dock: đường dẫn .lnk / .exe / shell:AppsFolder\<AUMID>.
     pub pinned: Vec<String>,
 }
@@ -77,6 +81,8 @@ impl Default for Config {
             time_format: String::new(),
             tray_hidden: vec![],
             tray_overflow: vec![],
+            tray_icon_size: 14.0,
+            tray_order: vec![],
             pinned: vec![],
         }
     }

@@ -116,6 +116,7 @@ fn start_bars() {
     menubar::create(&cfg);
     dock::create(&cfg);
     if cfg.tray_host {
+        tray::set_order(&cfg.tray_order);
         tray::start(&cfg.tray_hidden, &cfg.tray_overflow);
     }
     explorer_tabs::set_enabled(cfg.explorer_single_window, false); // only new windows: never regroup what the user already arranged

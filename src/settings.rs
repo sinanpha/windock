@@ -186,6 +186,7 @@ enum Field {
     Previews,
     MenubarHeight,
     MenubarOpacity,
+    TrayIconSize,
     TrayHost,
     DateFormat,
     TimeFormat,
@@ -210,6 +211,7 @@ impl Field {
             Field::ShowRunning => '\u{E737}',
             Field::Previews => '\u{E8B9}',
             Field::MenubarHeight => '\u{E740}',
+            Field::TrayIconSize => '\u{E8B3}',
             Field::TrayHost => '\u{EA8F}',
             Field::DateFormat => '\u{E787}',
             Field::TimeFormat => '\u{E823}',
@@ -744,6 +746,7 @@ impl Settings {
             Field::DockOpacity => c.dock_opacity as f32,
             Field::MenubarHeight => c.menubar_height,
             Field::MenubarOpacity => c.menubar_opacity as f32,
+            Field::TrayIconSize => c.tray_icon_size,
             _ => 0.0,
         }
     }
@@ -756,6 +759,7 @@ impl Settings {
             Field::Magnification => (1.1, 2.5, 0.05),
             Field::DockOpacity | Field::MenubarOpacity => (0.0, 255.0, 1.0),
             Field::MenubarHeight => (22.0, 40.0, 1.0),
+            Field::TrayIconSize => (12.0, 24.0, 1.0),
             _ => (0.0, 1.0, 1.0),
         }
     }
@@ -763,7 +767,7 @@ impl Settings {
     fn value_text(&self, f: Field) -> String {
         let v = self.value(f);
         match f {
-            Field::IconSize | Field::MenubarHeight | Field::IconGap => format!("{} px", v.round()),
+            Field::IconSize | Field::MenubarHeight | Field::IconGap | Field::TrayIconSize => format!("{} px", v.round()),
             Field::IconScale => format!("{:.0}%", v * 100.0),
             Field::Magnification if v <= 1.001 => "Tắt".into(),
             Field::Magnification => format!("{:.0}%", v * 100.0),
@@ -808,6 +812,10 @@ impl Settings {
                 let nv = v as u8;
                 if c.menubar_opacity == nv { return false; }
                 c.menubar_opacity = nv;
+            }
+            Field::TrayIconSize => {
+                if (c.tray_icon_size - v).abs() < 0.001 { return false; }
+                c.tray_icon_size = v;
             }
             _ => return false,
         }
@@ -1112,9 +1120,18 @@ impl Settings {
                     Kind::Toggle(Field::TrayHost),
                     Some(Field::TrayHost.glyph()),
                     "Hiện icon khay hệ thống",
-                    "Chọn hiện trên thanh, đưa vào ngăn thu gọn (⌄) hoặc ẩn hẳn · Chuột giữa lên icon để chuyển nhanh",
+                    "Chọn hiện trên thanh, đưa vào ngăn thu gọn (⌄) hoặc ẩn hẳn · Chuột giữa lên icon để chuyển nhanh · Kéo icon để đổi chỗ",
                     64.0,
                 );
+                if self.cfg.tray_host {
+                    lay.card(
+                        Kind::Slider(Field::TrayIconSize),
+                        Some(Field::TrayIconSize.glyph()),
+                        "Kích thước icon khay",
+                        "Cỡ icon khay trên Menu bar · tự thu nhỏ nếu thanh thấp hơn",
+                        62.0,
+                    );
+                }
                 if !active {
                     lay.card(
                         Kind::Info("WinDock đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại WinDock.".into()),
@@ -2136,6 +2153,8 @@ impl Settings {
         let disk = config::load();
         let mut cfg = self.cfg.clone();
         cfg.pinned = disk.pinned.clone();
+        // Changed by dragging icons on the Menu Bar, never here: keep the saved order.
+        cfg.tray_order = disk.tray_order.clone();
         let old = disk;
         config::save(&cfg);
         self.cfg = cfg;

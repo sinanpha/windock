@@ -117,6 +117,68 @@ thread_local! {
     static ICONS: RefCell<Vec<TrayIcon>> = const { RefCell::new(Vec::new()) };
     static HIDDEN_EXES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static OVERFLOW_EXES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The user's left-to-right order of tray icons (lowercase exe names, see `Config::tray_order`).
+    static ORDER: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Sort key placing icons in the user's order: programs not in it yet (new ones) come first, on
+/// the left, keeping their arrival order; a program's icons stay together.
+fn order_rank(exe: &str, order: &[String]) -> (bool, usize) {
+    match order.iter().position(|o| o.eq_ignore_ascii_case(exe)) {
+        Some(p) => (true, p),
+        None => (false, 0),
+    }
+}
+
+/// The new saved order after dragging the icon at `from` of the shown icons (`exes`, left to
+/// right) into the gap before `gap` (`exes.len()` = after the last). Programs in the saved order
+/// that are not shown now keep their place at the end.
+fn reordered(exes: &[String], from: usize, gap: usize, saved: &[String]) -> Vec<String> {
+    let Some(moved) = exes.get(from).map(|e| e.to_lowercase()) else { return saved.to_vec() };
+    let mut out: Vec<String> = Vec::new();
+    let mut insert_at = None;
+    for (i, e) in exes.iter().enumerate() {
+        if i == gap {
+            insert_at = Some(out.len());
+        }
+        let e = e.to_lowercase();
+        if e.is_empty() || e == moved || out.contains(&e) {
+            continue;
+        }
+        out.push(e);
+    }
+    let at = insert_at.unwrap_or(out.len()).min(out.len());
+    out.insert(at, moved);
+    for s in saved {
+        let s = s.to_lowercase();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Use this left-to-right order for the tray icons (`Config::tray_order`).
+pub fn set_order(order: &[String]) {
+    ORDER.with(|o| *o.borrow_mut() = order.iter().map(|s| s.to_lowercase()).collect());
+    crate::menubar::request_tray_refresh();
+}
+
+/// Move the icon at `from` of the shown icons `keys` (left to right) into the gap before `gap`,
+/// and save the new order.
+pub fn reorder(keys: &[TrayKey], from: usize, gap: usize) {
+    if gap == from || gap == from + 1 {
+        return;
+    }
+    let exes: Vec<String> = keys.iter().map(|k| exe_for_key(*k).unwrap_or_default()).collect();
+    if exes.get(from).is_none_or(|e| e.is_empty()) {
+        return;
+    }
+    let mut cfg = crate::config::load();
+    cfg.tray_order = reordered(&exes, from, gap, &cfg.tray_order);
+    crate::config::save(&cfg);
+    set_order(&cfg.tray_order);
+    crate::settings::refresh_lists();
 }
 
 static FAKE_TRAY: AtomicIsize = AtomicIsize::new(0);
@@ -727,12 +789,22 @@ fn filtered_icons(want: TrayPlacement) -> Vec<(TrayKey, Option<Rc<Pixmap>>, Stri
     ICONS.with(|c| {
         c.try_borrow()
             .map(|v| {
-                v.iter()
+                let mut shown: Vec<&TrayIcon> = v
+                    .iter()
                     .filter(|t| {
                         !t.hidden
                             && t.icon.is_some()
                             && classify_exe(&t.exe, &hidden, &overflow) == want
                     })
+                    .collect();
+                ORDER.with(|o| {
+                    let order = o.borrow();
+                    if !order.is_empty() {
+                        shown.sort_by_key(|t| order_rank(&t.exe, &order));
+                    }
+                });
+                shown
+                    .into_iter()
                     .map(|t| (TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid }, t.icon.clone(), t.tip.clone()))
                     .collect()
             })
@@ -835,6 +907,28 @@ pub fn click(key: TrayKey, kind: Click, anchor: POINT) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dragging_a_tray_icon_saves_the_shown_order_with_it_moved() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let shown = v(&["a.exe", "B.exe", "c.exe", "d.exe"]);
+        // a to the gap before d
+        assert_eq!(super::reordered(&shown, 0, 3, &[]), v(&["b.exe", "c.exe", "a.exe", "d.exe"]));
+        // d to the far left, c past the end
+        assert_eq!(super::reordered(&shown, 3, 0, &[]), v(&["d.exe", "a.exe", "b.exe", "c.exe"]));
+        assert_eq!(super::reordered(&shown, 2, 4, &[]), v(&["a.exe", "b.exe", "d.exe", "c.exe"]));
+        // programs saved but not shown now stay in the list; one program's icons move together
+        let two = v(&["a.exe", "x.exe", "x.exe", "b.exe"]);
+        assert_eq!(super::reordered(&two, 3, 0, &v(&["gone.exe", "a.exe"])), v(&["b.exe", "a.exe", "x.exe", "gone.exe"]));
+    }
+
+    #[test]
+    fn programs_not_in_the_tray_order_come_first_and_keep_their_place() {
+        let order = vec!["b.exe".to_string(), "a.exe".to_string()];
+        let mut exes = vec!["a.exe", "new2.exe", "B.EXE", "new1.exe", "a.exe"];
+        exes.sort_by_key(|e| super::order_rank(e, &order));
+        assert_eq!(exes, ["new2.exe", "new1.exe", "B.EXE", "a.exe", "a.exe"]);
+    }
+
     use super::*;
 
     #[test]
