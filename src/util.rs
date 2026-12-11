@@ -489,42 +489,63 @@ fn syscommand(h: HWND, cmd: u32) {
     }
 }
 
+/// How long WinDock waits for another app to answer before treating it as busy.
+const ANSWER_MS: u32 = 150;
+
+/// Does the window's app answer within [`ANSWER_MS`]? Every synchronous call into another
+/// app's window (ShowWindow, SetWindowPos, BringWindowToTop…) waits until that app handles
+/// it: a hung or busy app would freeze WinDock's UI thread with it. Those calls go
+/// asynchronously (or are skipped) when it doesn't answer.
+pub fn answers(h: HWND) -> bool {
+    unsafe {
+        if h.is_invalid() || IsHungAppWindow(h).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() {
+            return true;
+        }
+        // SMTO_BLOCK: handle no other message meanwhile (no re-entering our own handlers)
+        let ok = SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK | SMTO_ABORTIFHUNG, ANSWER_MS, None).0 != 0;
+        // an app running as administrator refuses our messages (UIPI) but is not busy
+        ok || GetLastError() == ERROR_ACCESS_DENIED
+    }
+}
+
+/// Show / minimize / maximize another app's window: synchronously when it answers (then
+/// WM_SYSCOMMAND when it refuses, as admin apps do), else asynchronously.
+fn show_cmd(h: HWND, cmd: SHOW_WINDOW_CMD, done: impl Fn() -> bool, fallback: u32) {
+    unsafe {
+        if !answers(h) {
+            let _ = ShowWindowAsync(h, cmd);
+            return;
+        }
+        let _ = ShowWindow(h, cmd);
+        if !done() {
+            syscommand(h, fallback);
+        }
+    }
+}
+
 pub fn restore_window(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-            if IsIconic(h).as_bool() {
-                syscommand(h, SC_RESTORE);
-            }
+            show_cmd(h, SW_RESTORE, || !IsIconic(h).as_bool(), SC_RESTORE);
         }
     }
 }
 
 pub fn minimize_window(h: HWND) {
-    unsafe {
-        let _ = ShowWindow(h, SW_MINIMIZE);
-        if !IsIconic(h).as_bool() {
-            syscommand(h, SC_MINIMIZE);
-        }
-    }
+    show_cmd(h, SW_MINIMIZE, || unsafe { IsIconic(h).as_bool() }, SC_MINIMIZE);
 }
 
 pub fn maximize_window(h: HWND) {
-    unsafe {
-        let _ = ShowWindow(h, SW_MAXIMIZE);
-        if !IsZoomed(h).as_bool() {
-            syscommand(h, SC_MAXIMIZE);
-        }
-    }
+    show_cmd(h, SW_MAXIMIZE, || unsafe { IsZoomed(h).as_bool() }, SC_MAXIMIZE);
 }
 
 pub fn unmaximize_window(h: HWND) {
-    unsafe {
-        let _ = ShowWindow(h, SW_RESTORE);
-        if IsZoomed(h).as_bool() {
-            syscommand(h, SC_RESTORE);
-        }
-    }
+    show_cmd(h, SW_RESTORE, || unsafe { !IsZoomed(h).as_bool() }, SC_RESTORE);
 }
 
 pub fn is_topmost(h: HWND) -> bool {
@@ -534,7 +555,8 @@ pub fn is_topmost(h: HWND) -> bool {
 pub fn set_topmost(h: HWND, topmost: bool) {
     unsafe {
         let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let wait = if answers(h) { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS };
+        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | wait);
     }
 }
 
@@ -573,11 +595,15 @@ pub fn focus_window(h: HWND) {
             return;
         }
         // 2. Share input state with the current foreground thread (no synthetic input at all).
+        //    Not with a busy app: sharing input with a hung thread stalls ours, and
+        //    BringWindowToTop waits for the window's app.
         let fg = GetForegroundWindow();
         let my_tid = GetCurrentThreadId();
-        let fg_tid = if fg.is_invalid() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let fg_tid = if fg.is_invalid() || !answers(fg) { 0 } else { GetWindowThreadProcessId(fg, None) };
         let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
-        let _ = BringWindowToTop(h);
+        if answers(h) {
+            let _ = BringWindowToTop(h);
+        }
         let _ = SetForegroundWindow(h);
         if attached {
             let _ = AttachThreadInput(my_tid, fg_tid, false);
@@ -1012,7 +1038,7 @@ pub fn fit_new_window(h: HWND) {
         return;
     }
     unsafe {
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || is_cloaked(h) {
             return; // check again once it is shown
         }
         FIT_SEEN.with(|s| {
@@ -1047,6 +1073,10 @@ pub fn fit_new_window(h: HWND) {
             return;
         }
         let Some(f) = fitted_frame(&frame, &mi.rcWork) else { return };
+        // a busy app would block WinDock in SetWindowPos (it waits for the app's answer)
+        if !answers(h) {
+            return;
+        }
         // Place the window so its visible frame lands on `f`. The invisible borders may only
         // be reported right once the window is on screen, so check and correct once.
         for _ in 0..2 {
@@ -1065,6 +1095,19 @@ pub fn fit_new_window(h: HWND) {
             }
         }
     }
+}
+
+/// On another virtual desktop, or a suspended Store app: not on screen.
+unsafe fn is_cloaked(h: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+        h,
+        windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        4,
+    )
+    .is_ok()
+        && cloaked != 0
 }
 
 /// The window's visible frame (its rect without the invisible resize borders).
@@ -1143,7 +1186,27 @@ thread_local! {
 /// True while WinDock itself broadcasts TaskbarCreated (our own bars must ignore it).
 pub static SELF_BROADCAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Timer the Dock and the menu bar get when Explorer was too busy to reserve their space:
+/// they register and reserve again when it fires.
+pub const T_APPBAR_RETRY: usize = 0x5A11;
+
+/// App-bar calls are synchronous round trips through Explorer: when it hangs (the whole
+/// machine lagging), they would freeze WinDock with it. Skip them then and try again later.
+fn explorer_busy(hwnd: HWND) -> bool {
+    let Some(tray) = crate::tray::explorer_tray() else { return false };
+    if answers(tray) {
+        return false;
+    }
+    unsafe {
+        SetTimer(Some(hwnd), T_APPBAR_RETRY, 3000, None);
+    }
+    true
+}
+
 pub fn appbar_register(hwnd: HWND) {
+    if explorer_busy(hwnd) {
+        return;
+    }
     APPBAR_POS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
     use windows::Win32::UI::Shell::*;
     let mut abd = APPBARDATA {
@@ -1166,6 +1229,9 @@ pub const APPBAR_SETTLE_MS: u32 = 150;
 /// Reserve `thickness` px on the given edge (ABE_TOP / ABE_BOTTOM) of the monitor.
 pub fn appbar_set_pos(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
     use windows::Win32::UI::Shell::*;
+    if explorer_busy(hwnd) {
+        return;
+    }
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         hWnd: hwnd,

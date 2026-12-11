@@ -86,12 +86,14 @@ pub fn enforce() {
     for h in taskbars() {
         unsafe {
             if IsWindowVisible(h).as_bool() {
-                let _ = ShowWindow(h, SW_HIDE);
+                // asynchronously: a hung Explorer must not freeze WinDock (checked again soon)
+                let _ = ShowWindowAsync(h, SW_HIDE);
                 reshown = true;
             }
         }
     }
-    if reshown {
+    // (not while Explorer hangs: auto-hide is a synchronous round trip through it)
+    if reshown && crate::tray::explorer_tray().is_some_and(crate::util::answers) {
         // Explorer shows the taskbar again after its settings change (e.g. a new position),
         // which also turns auto-hide off: a hidden taskbar would keep reserving its strip.
         ensure_autohide();

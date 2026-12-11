@@ -1272,8 +1272,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     crate::taskbar::recheck();
                     sync_appbar();
                 }
-                T_APPBAR_RENEW => {
-                    let _ = KillTimer(Some(hwnd), T_APPBAR_RENEW);
+                T_APPBAR_RENEW | util::T_APPBAR_RETRY => {
+                    let _ = KillTimer(Some(hwnd), wp.0);
                     if with(|b| b.cfg.reserve_space).unwrap_or(false) {
                         util::appbar_register(hwnd);
                         sync_appbar();
