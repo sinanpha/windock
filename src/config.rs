@@ -17,6 +17,8 @@ pub struct Config {
     pub icon_scale: f32,
     /// Thùng rác ở cuối dock.
     pub trash_button: bool,
+    /// Nút Màn hình nền ở cuối dock (trước Thùng rác): bấm để hiện desktop, bấm lại để khôi phục.
+    pub desktop_button: bool,
     /// Nút Start (logo Windows) ở đầu dock.
     pub start_button: bool,
     /// Khoảng cách giữa các icon dock (px logic).
@@ -65,6 +67,7 @@ impl Default for Config {
             icon_size: 48.0,
             icon_scale: 0.84,
             trash_button: true,
+            desktop_button: true,
             start_button: true,
             icon_gap: 12.0,
             magnification: 1.75,

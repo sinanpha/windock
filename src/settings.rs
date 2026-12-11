@@ -198,6 +198,7 @@ enum Field {
     Magnify,
     StartButton,
     TrashButton,
+    DesktopButton,
 }
 
 impl Field {
@@ -222,6 +223,7 @@ impl Field {
             Field::DockAllWindows => '\u{E737}',
             Field::StartButton => '\u{E80F}',
             Field::TrashButton => '\u{E74D}',
+            Field::DesktopButton => '\u{E7F4}',
         }
     }
 }
@@ -834,6 +836,7 @@ impl Settings {
             Field::Magnify => c.magnification > 1.001,
             Field::StartButton => c.start_button,
             Field::TrashButton => c.trash_button,
+            Field::DesktopButton => c.desktop_button,
             Field::AllMonitors => c.all_monitors,
             Field::DockAllWindows => c.dock_all_windows,
             _ => false,
@@ -1042,6 +1045,13 @@ impl Settings {
                     Some(Field::StartButton.glyph()),
                     "Nút Start",
                     "Logo Windows ở đầu dock: bấm mở Start, chuột phải mở menu Win+X",
+                    64.0,
+                );
+                lay.card(
+                    Kind::Toggle(Field::DesktopButton),
+                    Some(Field::DesktopButton.glyph()),
+                    "Màn hình nền",
+                    "Ở cuối dock: bấm để hiện desktop, bấm lần nữa để mở lại các cửa sổ",
                     64.0,
                 );
                 lay.card(
@@ -2378,6 +2388,7 @@ fn run(act: Act, hwnd: HWND, x: f32) {
                     Field::Magnify => c.magnification = if c.magnification > 1.001 { 1.0 } else { 1.75 },
                     Field::StartButton => c.start_button = !c.start_button,
                     Field::TrashButton => c.trash_button = !c.trash_button,
+                    Field::DesktopButton => c.desktop_button = !c.desktop_button,
                     Field::AllMonitors => c.all_monitors = !c.all_monitors,
                     Field::DockAllWindows => c.dock_all_windows = !c.dock_all_windows,
                     _ => {}

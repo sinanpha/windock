@@ -221,6 +221,23 @@ fn fake_tray() -> HWND {
 }
 
 /// Explorer's real taskbar (the first Shell_TrayWnd that is not ours).
+/// Show the desktop, or bring the windows back if it is shown: the taskbar's own "Show desktop"
+/// (Win+D) command, sent to Explorer's taskbar; synthetic Win+D when there is none.
+pub fn toggle_desktop() {
+    const SHOW_DESKTOP_TOGGLE: usize = 407;
+    match explorer_tray() {
+        Some(h) => unsafe {
+            let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(SHOW_DESKTOP_TOGGLE), LPARAM(0));
+        },
+        None => {
+            util::send_keys(&[
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN,
+                windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0x44),
+            ]);
+        }
+    }
+}
+
 pub fn explorer_tray() -> Option<HWND> {
     let own = std::process::id();
     let mut after: Option<HWND> = None;

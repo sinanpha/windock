@@ -159,6 +159,11 @@ struct Dock {
     trash_down: Option<(f32, f32)>,
     trash_full: Option<bool>,
     trash_icon: Option<Rc<IconSet>>,
+    /// Show-desktop button (x, y, size), before the Recycle Bin after the same separator.
+    desktop_rect: Option<(f32, f32, f32)>,
+    desktop_hover: bool,
+    desktop_down: Option<(f32, f32)>,
+    desktop_icon: Option<Rc<IconSet>>,
     /// Deferred icon re-extraction flag set during live slider preview drags.
     icons_need_reload: bool,
 }
@@ -338,11 +343,18 @@ impl Dock {
         }
         self.trash_rect = None;
         self.trash_sep = None;
-        if self.cfg.trash_button {
+        self.desktop_rect = None;
+        if self.cfg.trash_button || self.cfg.desktop_button {
             let prev_end = x - self.gap;
             self.trash_sep = Some(((prev_end + x + self.sep_w) / 2.0).round());
             x += self.sep_w;
-            self.trash_rect = Some((x, icon_bottom - self.base, self.base));
+            if self.cfg.desktop_button {
+                self.desktop_rect = Some((x, icon_bottom - self.base, self.base));
+                x += self.base + self.gap;
+            }
+            if self.cfg.trash_button {
+                self.trash_rect = Some((x, icon_bottom - self.base, self.base));
+            }
         }
         self.panel = (left, panel_y, total, self.panel_h);
     }
@@ -352,9 +364,22 @@ impl Dock {
         if self.cfg.start_button { self.base + self.gap } else { 0.0 }
     }
 
-    /// Width taken by the Recycle Bin (gap, separator, icon), 0 when it is off.
+    /// Width taken by the buttons at the end (gap, separator, Show desktop and / or Recycle
+    /// Bin), 0 when both are off.
     fn trash_slot(&self) -> f32 {
-        if self.cfg.trash_button { self.gap + self.sep_w + self.base } else { 0.0 }
+        tail_slot_width(self.cfg.desktop_button, self.cfg.trash_button, self.base, self.gap, self.sep_w)
+    }
+
+    fn hit_desktop(&self, x: f32) -> bool {
+        let half = self.gap / 2.0;
+        let right_edge = self.panel.0 + self.panel.2;
+        self.desktop_rect
+            .map(|(dx, _, sz)| {
+                // the last button on the Dock reaches its right edge, as the bin does
+                let right = if self.trash_rect.is_some() { dx + sz + half } else { right_edge.max(dx + sz + half) };
+                x >= dx - half && x < right
+            })
+            .unwrap_or(false)
     }
 
     fn hit_trash(&self, x: f32) -> bool {
@@ -378,6 +403,7 @@ impl Dock {
             e.icon_tried = false;
         }
         self.trash_icon = None;
+        self.desktop_icon = None;
     }
 
     /// Re-read whether the bin is empty and fetch the matching icon when that changed.
@@ -394,6 +420,16 @@ impl Dock {
         let (small, large) = self.icon_px();
         self.trash_icon = crate::trash::icon(small, large);
         true
+    }
+
+    /// Fetch the Show-desktop button's icon (the Desktop folder's) when it is missing.
+    fn refresh_desktop_icon(&mut self) -> bool {
+        if !self.cfg.desktop_button || self.desktop_icon.is_some() {
+            return false;
+        }
+        let (small, large) = self.icon_px();
+        self.desktop_icon = crate::apps::icon_for("shell:Desktop", small, large);
+        self.desktop_icon.is_some()
     }
 
     fn hit_start(&self, x: f32) -> bool {
@@ -448,9 +484,23 @@ impl Dock {
             }
             draw_start_logo(pm, sx, sy, sz, icon_scale);
         }
-        if let (Some(tsx), Some((tx, ty, tsz))) = (self.trash_sep, self.trash_rect) {
+        if let Some(tsx) = self.trash_sep {
             let pad = 8.0 * s;
             gfx::fill_rect(pm, tsx, py + pad, (1.0 * s).max(1.0), ph - 2.0 * pad, [255, 255, 255, 70]);
+        }
+        if let Some((dx, dy, dsz)) = self.desktop_rect {
+            let pressed = self.desktop_down.is_some();
+            if self.desktop_hover || pressed {
+                let (px_pad, py_pad) = (3.5 * s, 3.0 * s);
+                let a = if pressed { 26 } else { 40 };
+                gfx::fill_rrect(pm, dx - px_pad, dy - py_pad, dsz + 2.0 * px_pad, dsz + 2.0 * py_pad, 8.0 * s, [255, 255, 255, a]);
+            }
+            if let Some(set) = &self.desktop_icon {
+                let (rx, ry, rsz) = icon_draw_rect(dx, dy, dsz, icon_scale);
+                gfx::draw_image(pm, set.best_for(rsz), rx, ry, rsz, 1.0);
+            }
+        }
+        if let Some((tx, ty, tsz)) = self.trash_rect {
             let target = self.file_drag.as_ref().map(|f| f.on_trash).unwrap_or(false);
             let pressed = self.trash_down.is_some();
             if self.trash_hover || pressed || target {
@@ -533,6 +583,11 @@ impl Dock {
         if show_label && self.trash_hover {
             if let Some((tx, ty, tsz)) = self.trash_rect {
                 draw_label(pm, s, w, tx + tsz / 2.0, ty, "Thùng rác");
+            }
+        }
+        if show_label && self.desktop_hover {
+            if let Some((dx, dy, dsz)) = self.desktop_rect {
+                draw_label(pm, s, w, dx + dsz / 2.0, dy, "Màn hình nền");
             }
         }
         if show_label && self.start_hover {
@@ -879,6 +934,8 @@ impl Dock {
         self.start_hover = inside && self.hit_start(x);
         let trash_was = self.trash_hover;
         self.trash_hover = inside && self.hit_trash(x);
+        let desktop_was = self.desktop_hover;
+        self.desktop_hover = inside && self.hit_desktop(x);
         // Stop bouncing right after the first hop once the app window appears, or after 1.5s max.
         let entries = &self.entries;
         let had_bounce = !self.bounce.is_empty() || !self.attn_bounce.is_empty();
@@ -899,6 +956,7 @@ impl Dock {
         let changed = moved
             || start_was != self.start_hover
             || trash_was != self.trash_hover
+            || desktop_was != self.desktop_hover
             || cursor_changed
             || had_bounce
             || !self.bounce.is_empty()
@@ -1081,7 +1139,7 @@ impl Dock {
         if structure_changed {
             self.update_metrics();
         }
-        let trash_changed = self.refresh_trash();
+        let trash_changed = self.refresh_trash() | self.refresh_desktop_icon();
         let fg = unsafe { GetForegroundWindow() };
         let fg_changed = fg != self.fg;
         self.fg = fg;
@@ -1212,6 +1270,24 @@ fn previews_shown(enabled: bool, icon_drag: bool, file_drag: bool, other_drag: b
 /// hop finishes (>=0.5s) once the app's window is open (never missing a narrow phase window).
 fn should_keep_bounce(elapsed_secs: f32, running: bool) -> bool {
     elapsed_secs < 1.5 && !(running && elapsed_secs >= 0.5)
+}
+
+/// The buttons at the Dock's ends, which are not apps.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum EdgeButton {
+    Start,
+    Desktop,
+    Trash,
+}
+
+/// Width of the buttons at the end of the Dock: a gap and a separator, then Show desktop and
+/// the Recycle Bin (whichever are on, with a gap between them); 0 when both are off.
+fn tail_slot_width(desktop: bool, trash: bool, base: f32, gap: f32, sep_w: f32) -> f32 {
+    match (desktop, trash) {
+        (false, false) => 0.0,
+        (true, true) => gap + sep_w + base + gap + base,
+        _ => gap + sep_w + base,
+    }
 }
 
 /// Accept a Start/Trash button click if release stays near the press origin (surviving both
@@ -1979,27 +2055,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let hit_edge = with(|d| {
                 if d.hit_start(x as f32) {
-                    return Some(true);
+                    return Some(EdgeButton::Start);
+                }
+                if d.hit_desktop(x as f32) {
+                    return Some(EdgeButton::Desktop);
                 }
                 if d.hit_trash(x as f32) {
-                    return Some(false);
+                    return Some(EdgeButton::Trash);
                 }
                 None
             })
             .flatten();
-            if let Some(is_start) = hit_edge {
-                if is_start {
-                    let intent = util::capture_start_click_intent();
-                    with(|d| {
-                        d.start_down = Some((x as f32, y as f32, intent));
-                        d.render();
-                    });
-                } else {
-                    with(|d| {
-                        d.trash_down = Some((x as f32, y as f32));
-                        d.render();
-                    });
-                }
+            if let Some(button) = hit_edge {
+                let intent = (button == EdgeButton::Start).then(util::capture_start_click_intent);
+                with(|d| {
+                    let down = (x as f32, y as f32);
+                    match (button, intent) {
+                        (EdgeButton::Start, Some(intent)) => d.start_down = Some((down.0, down.1, intent)),
+                        (EdgeButton::Desktop, _) => d.desktop_down = Some(down),
+                        _ => d.trash_down = Some(down),
+                    }
+                    d.render();
+                });
                 SetCapture(hwnd);
                 return LRESULT(0);
             }
@@ -2016,7 +2093,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CAPTURECHANGED => {
             // our own ReleaseCapture happens after taking start_down/trash_down/drag (ignored here)
             with(|d| {
-                let had_edge = d.start_down.take().is_some() | d.trash_down.take().is_some() | d.pressed.take().is_some();
+                let had_edge = d.start_down.take().is_some()
+                    | d.trash_down.take().is_some()
+                    | d.desktop_down.take().is_some()
+                    | d.pressed.take().is_some();
                 d.cancel_drag();
                 if had_edge {
                     d.render();
@@ -2043,6 +2123,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = ReleaseCapture();
                 if matched {
                     util::execute_start_click(intent);
+                }
+                return LRESULT(0);
+            }
+            let desktop = with(|d| {
+                let (dx, dy) = d.desktop_down.take()?;
+                let matched = edge_button_click_matches(
+                    d.hit_desktop(x as f32),
+                    (dx, dy),
+                    (x as f32, y as f32),
+                    d.base,
+                    d.panel_h,
+                );
+                d.render();
+                Some(matched)
+            })
+            .flatten();
+            if let Some(matched) = desktop {
+                let _ = ReleaseCapture();
+                if matched {
+                    preview::hide();
+                    crate::tray::toggle_desktop();
                 }
                 return LRESULT(0);
             }
@@ -2580,6 +2681,10 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             trash_down: None,
             trash_full: None,
             trash_icon: None,
+            desktop_rect: None,
+            desktop_hover: false,
+            desktop_down: None,
+            desktop_icon: None,
             icons_need_reload: false,
         };
         DOCKS.with(|d| d.borrow_mut().push(dock));
@@ -2707,6 +2812,14 @@ mod tests {
         assert_eq!(decide_click_action(2, None, false, false), ClickAction::TogglePreview);
         assert_eq!(decide_click_action(2, Some(0), false, false), ClickAction::TogglePreview);
         assert_eq!(decide_click_action(3, Some(1), false, false), ClickAction::TogglePreview);
+    }
+
+    #[test]
+    fn the_dock_end_fits_show_desktop_and_the_bin() {
+        assert_eq!(tail_slot_width(false, false, 48.0, 12.0, 9.0), 0.0);
+        assert_eq!(tail_slot_width(false, true, 48.0, 12.0, 9.0), 69.0);
+        assert_eq!(tail_slot_width(true, false, 48.0, 12.0, 9.0), 69.0);
+        assert_eq!(tail_slot_width(true, true, 48.0, 12.0, 9.0), 129.0);
     }
 
     #[test]
