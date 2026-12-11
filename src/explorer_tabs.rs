@@ -927,6 +927,15 @@ struct ShellWindowsNeutralizer {
     neutralized: HashSet<isize>,
     desktop_cookie: Option<i32>,
     last_max_cookie: i32,
+    /// Every Explorer tab's browser (hidden windows' tabs too), from the last look at the whole
+    /// list of windows. That look costs several calls into each tab's window, which on a tab
+    /// switch is busy drawing the tab switched to: it is taken again only for a tab not seen yet.
+    browsers: HashMap<isize, IShellBrowser>,
+    /// The last look at the list found only File Explorer windows in it.
+    all_explorer_only: bool,
+    /// The folder each neutralized tab showed when it was neutralized: a tab cannot be navigated
+    /// while it is not the one shown, so this is still its folder when it is shown again.
+    parked: HashMap<isize, VARIANT>,
 }
 
 impl ShellWindowsNeutralizer {
@@ -937,6 +946,59 @@ impl ShellWindowsNeutralizer {
         self.neutralized.clear();
         self.desktop_cookie = None;
         self.last_max_cookie = 0;
+        self.browsers.clear();
+        self.parked.clear();
+    }
+
+    /// Look at the whole list of windows: every Explorer tab's browser, and whether anything but
+    /// File Explorer is in it.
+    fn list_browsers(&mut self, sw: &IShellWindows) {
+        let mut browsers = HashMap::new();
+        let mut all_explorer_only = true;
+        unsafe {
+            let count = sw.Count().unwrap_or(0);
+            for i in 0..count {
+                let mut v = VARIANT::default();
+                (*v.Anonymous.Anonymous).vt = VT_I4;
+                (*v.Anonymous.Anonymous).Anonymous.lVal = i;
+                let Ok(disp) = sw.Item(&v) else { continue };
+                let Ok(sp) = disp.cast::<IServiceProvider>() else {
+                    all_explorer_only = false;
+                    continue;
+                };
+                let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
+                    all_explorer_only = false;
+                    continue;
+                };
+                let Ok(bhwnd) = browser.GetWindow() else {
+                    all_explorer_only = false;
+                    continue;
+                };
+                let root = GetAncestor(bhwnd, GA_ROOT);
+                let is_explorer = is_class_w(bhwnd, CABINET_CLASS_W)
+                    || (!root.is_invalid() && is_class_w(root, CABINET_CLASS_W));
+                if !is_explorer {
+                    all_explorer_only = false;
+                    continue;
+                }
+                if is_class_w(bhwnd, SHELL_TAB_CLASS_W) {
+                    browsers.entry(bhwnd.0 as isize).or_insert(browser);
+                }
+            }
+        }
+        self.browsers = browsers;
+        self.all_explorer_only = all_explorer_only;
+    }
+
+    /// The cached browsers, each with its folder still to be asked for.
+    fn tab_snaps(&self) -> (Vec<SwTabSnap>, HashMap<isize, usize>) {
+        let tabs: Vec<SwTabSnap> = self
+            .browsers
+            .iter()
+            .map(|(&tab_hwnd, browser)| SwTabSnap { tab_hwnd, browser: browser.clone(), pidl_var: std::cell::OnceCell::new() })
+            .collect();
+        let idx = tabs.iter().enumerate().map(|(i, t)| (t.tab_hwnd, i)).collect();
+        (tabs, idx)
     }
 
     /// Return a cached `IShellWindows` proxy for this STA worker thread (re-opening lazily if
@@ -1006,6 +1068,8 @@ impl ShellWindowsNeutralizer {
             alive
         });
         self.neutralized.retain(|t| active_tabs.contains(t) || inactive_tabs.contains(t));
+        self.parked.retain(|t, _| self.neutralized.contains(t));
+        self.browsers.retain(|&t, _| unsafe { IsWindow(Some(HWND(t as *mut _))).as_bool() });
 
         // Delta-only fast path: an inactive tab cannot be navigated by the user while inactive,
         // so if no active tab needs restoration and every inactive tab is already neutralized,
@@ -1026,57 +1090,27 @@ impl ShellWindowsNeutralizer {
         }
         let sentinel = self.sentinel.as_ref().unwrap().clone();
 
-        // Snapshot all open Explorer tabs' live folder PIDLs (skipping selection queries) and
-        // verify no non-Explorer browser windows exist before considering cookie discovery.
-        let mut sw_tabs: Vec<SwTabSnap> = Vec::new();
-        let mut tab_idx_by_hwnd: HashMap<isize, usize> = HashMap::new();
-        let mut all_explorer_only = true;
-        unsafe {
-            let count = sw.Count().unwrap_or(0);
-            for i in 0..count {
-                let mut v = VARIANT::default();
-                (*v.Anonymous.Anonymous).vt = VT_I4;
-                (*v.Anonymous.Anonymous).Anonymous.lVal = i;
-                let Ok(disp) = sw.Item(&v) else { continue };
-                let Ok(sp) = disp.cast::<IServiceProvider>() else {
-                    all_explorer_only = false;
-                    continue;
-                };
-                let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
-                    all_explorer_only = false;
-                    continue;
-                };
-                let Ok(bhwnd) = browser.GetWindow() else {
-                    all_explorer_only = false;
-                    continue;
-                };
-                let root = GetAncestor(bhwnd, GA_ROOT);
-                let is_explorer = is_class_w(bhwnd, CABINET_CLASS_W)
-                    || (!root.is_invalid() && is_class_w(root, CABINET_CLASS_W));
-                if !is_explorer {
-                    all_explorer_only = false;
-                    continue;
-                }
-                let tab_hwnd = if is_class_w(bhwnd, SHELL_TAB_CLASS_W) {
-                    bhwnd.0 as isize
-                } else {
-                    continue;
-                };
-                let idx = sw_tabs.len();
-                sw_tabs.push(SwTabSnap { tab_hwnd, browser, pidl_var: std::cell::OnceCell::new() });
-                tab_idx_by_hwnd.entry(tab_hwnd).or_insert(idx);
-            }
+        // A tab not seen before means looking at the whole list again; switching between known
+        // tabs asks Explorer only for the folder of the tab that was just left.
+        let mut listed = false;
+        if force || active_tabs.iter().chain(&inactive_tabs).any(|t| !self.browsers.contains_key(t)) {
+            self.list_browsers(&sw);
+            listed = true;
         }
+        let (mut sw_tabs, tab_idx_by_hwnd) = self.tab_snaps();
+        let mut lost_browser = false;
 
         // 1. Restore any newly active (or now single-tab) tab back to its exact live PIDL.
         for &tab_hwnd in &active_tabs {
             if self.neutralized.remove(&tab_hwnd) {
-                let cookie = self.tab_to_cookie.get(&tab_hwnd);
-                let pidl = tab_idx_by_hwnd.get(&tab_hwnd).and_then(|&idx| sw_tabs[idx].pidl());
-                if let (Some(&cookie), Some(pidl)) = (cookie, pidl) {
-                    unsafe {
+                let Some(&cookie) = self.tab_to_cookie.get(&tab_hwnd) else { continue };
+                let parked = self.parked.remove(&tab_hwnd);
+                let pidl = parked.as_ref().or_else(|| tab_idx_by_hwnd.get(&tab_hwnd).and_then(|&idx| sw_tabs[idx].pidl()));
+                match pidl {
+                    Some(pidl) => unsafe {
                         let _ = sw.OnNavigate(cookie, pidl);
-                    }
+                    },
+                    None => lost_browser = true,
                 }
             }
         }
@@ -1087,31 +1121,47 @@ impl ShellWindowsNeutralizer {
             if !force && self.neutralized.contains(&tab_hwnd) {
                 continue;
             }
-            let Some(pidl) = tab_idx_by_hwnd.get(&tab_hwnd).and_then(|&idx| sw_tabs[idx].pidl()) else { continue };
+            let Some(pidl) = tab_idx_by_hwnd.get(&tab_hwnd).and_then(|&idx| sw_tabs[idx].pidl()) else {
+                lost_browser = true;
+                continue;
+            };
             let hits_self = find_sw_browser_hwnd(&sw, pidl) == tab_hwnd;
             if let Some(&cookie) = self.tab_to_cookie.get(&tab_hwnd) {
                 if hits_self {
                     unsafe {
                         if sw.OnNavigate(cookie, &sentinel).is_ok() {
                             self.neutralized.insert(tab_hwnd);
+                            self.parked.insert(tab_hwnd, pidl.clone());
                         }
                     }
                 } else {
                     self.neutralized.insert(tab_hwnd);
+                    self.parked.insert(tab_hwnd, pidl.clone());
                 }
             } else if hits_self {
                 unmapped_vulnerable.insert(tab_hwnd);
             }
         }
 
+        // A cached browser that no longer answers (its tab was rebuilt): look at the list next time.
+        if lost_browser && !listed {
+            self.browsers.clear();
+        }
+
         // 3. Discover cookies for any unmapped vulnerable inactive tabs (safe, Desktop-guarded).
-        if !unmapped_vulnerable.is_empty() && all_explorer_only {
+        // Probing cookies needs every tab of the list as it is now, hidden windows' included.
+        if !unmapped_vulnerable.is_empty() && !listed {
+            self.list_browsers(&sw);
+            sw_tabs = self.tab_snaps().0;
+        }
+        if !unmapped_vulnerable.is_empty() && self.all_explorer_only {
             let desktop_var = self.ensure_desktop_var().cloned();
             if let (Some(desktop_var), Some(max_cookie)) = (desktop_var, probe_max_cookie(&sw, &sentinel)) {
                 if max_cookie < self.last_max_cookie {
                     self.tab_to_cookie.clear();
                     self.cookie_to_tab.clear();
                     self.neutralized.clear();
+                    self.parked.clear();
                     self.desktop_cookie = None;
                     self.last_max_cookie = 0;
                 }
@@ -1161,6 +1211,7 @@ impl ShellWindowsNeutralizer {
                             self.cookie_to_tab.insert(c, t.tab_hwnd);
                             if inactive_tabs.contains(&t.tab_hwnd) {
                                 self.neutralized.insert(t.tab_hwnd);
+                                self.parked.insert(t.tab_hwnd, pidl.clone());
                                 unmapped_vulnerable.remove(&t.tab_hwnd);
                             } else {
                                 // Active tab: immediately restore its exact real PIDL!
@@ -1195,6 +1246,10 @@ impl ShellWindowsNeutralizer {
             let tab_hwnd = HWND(tab_raw as *mut _);
             unsafe {
                 if !IsWindow(Some(tab_hwnd)).as_bool() {
+                    continue;
+                }
+                if let Some(pidl) = self.parked.remove(&tab_raw) {
+                    let _ = sw.OnNavigate(cookie, &pidl);
                     continue;
                 }
                 let root = GetAncestor(tab_hwnd, GA_ROOT);
