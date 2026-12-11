@@ -150,7 +150,26 @@ struct TrayDrag {
     key: TrayKey,
     down_x: f32,
     x: f32,
+    y: f32,
     active: bool,
+}
+
+/// Dropping a dragged tray icon this far above or below the bar puts it back.
+fn tray_drag_cancels(y: f32, bar_h: f32) -> bool {
+    y > bar_h * 4.0 || y < -bar_h * 3.0
+}
+
+/// How far (in slots: -1, 0 or 1) the shown tray icon at position `q` moves aside while the icon
+/// at position `from` is dragged into the gap before position `gap` (positions count the shown
+/// icons left to right; `gap` = their count is after the last), making room where it would land.
+fn tray_make_room(q: usize, from: usize, gap: usize) -> i32 {
+    if gap > from + 1 && q > from && q < gap {
+        -1
+    } else if gap < from && q >= gap && q < from {
+        1
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -557,12 +576,31 @@ impl MenuBar {
         // left to right (the layout lists them from the right)
         let mut tray_slots = layout.trays.clone();
         tray_slots.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // While an icon is dragged along the tray the others move aside to show where it lands;
+        // over the overflow chevron, or far enough off the bar to put it back, nothing moves.
+        let over_chevron = drag.is_some_and(|(d, _)| layout.overflow.is_some_and(|(a, b)| d.x >= a && d.x < b));
+        let cancels = drag.is_some_and(|(d, _)| tray_drag_cancels(d.y, hf));
+        let room = drag.filter(|_| !over_chevron && !cancels).and_then(|(d, from)| {
+            let pos = |i: usize| tray_slots.iter().position(|t| t.0 == i);
+            let from_pos = pos(from)?;
+            let gap = tray_drop_gap(&tray_slots, d.x)?;
+            Some((from_pos, pos(gap).unwrap_or(tray_slots.len())))
+        });
         for (i, x0, x1) in layout.trays {
             region(pm, Hit::Tray(i), x0, x1);
             if let Some(img) = &self.tray[i].1 {
                 let slot = x1 - x0;
-                let op = if drag.is_some_and(|(_, from)| from == i) { 0.3 } else { 1.0 };
-                gfx::draw_image(pm, img, (x0 + (slot - isz) / 2.0).round(), ((hf - isz) / 2.0).round(), isz, op);
+                let dragged = drag.is_some_and(|(_, from)| from == i);
+                let (dx, op) = match room {
+                    Some(_) if dragged => continue,
+                    Some((from_pos, gap_pos)) => {
+                        let q = tray_slots.iter().position(|t| t.0 == i).unwrap_or(0);
+                        (tray_make_room(q, from_pos, gap_pos) as f32 * (slot + pill_gap), 1.0)
+                    }
+                    None if dragged && over_chevron => (0.0, 0.3),
+                    None => (0.0, 1.0),
+                };
+                gfx::draw_image(pm, img, (x0 + dx + (slot - isz) / 2.0).round(), ((hf - isz) / 2.0).round(), isz, op);
             }
         }
         if let Some((x0, x1)) = layout.overflow {
@@ -579,22 +617,12 @@ impl MenuBar {
         }
         // a dragged tray icon: where it would land, and the icon itself under the cursor
         if let Some((d, from)) = drag {
-            match layout.overflow.filter(|(a, b)| d.x >= *a && d.x < *b) {
-                Some((x0, x1)) => gfx::fill_rrect(pm, x0, 3.0 * s, x1 - x0, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 70]),
-                None => {
-                    let bar_x = match tray_drop_gap(&tray_slots, d.x) {
-                        Some(g) => tray_slots.iter().find(|t| t.0 == g).map(|t| t.1 - pill_gap / 2.0),
-                        None => None,
-                    }
-                    .or_else(|| tray_slots.last().map(|t| t.2 + pill_gap / 2.0));
-                    if let Some(bx) = bar_x {
-                        let bw = (2.0 * s).round().max(1.0);
-                        gfx::fill_rrect(pm, (bx - bw / 2.0).round(), 4.0 * s, bw, hf - 8.0 * s, bw / 2.0, [255, 255, 255, 220]);
-                    }
-                }
+            if let Some((x0, x1)) = layout.overflow.filter(|_| over_chevron && !cancels) {
+                gfx::fill_rrect(pm, x0, 3.0 * s, x1 - x0, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 70]);
             }
             if let Some(img) = &self.tray[from].1 {
-                gfx::draw_image(pm, img, (d.x - isz / 2.0).round(), ((hf - isz) / 2.0).round(), isz, 1.0);
+                let op = if cancels { 0.45 } else { 1.0 };
+                gfx::draw_image(pm, img, (d.x - isz / 2.0).round(), ((hf - isz) / 2.0).round(), isz, op);
             }
         }
 
@@ -882,10 +910,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let _g = CurrentGuard::enter(hwnd);
     match msg {
         WM_MOUSEMOVE => {
-            let (x, _) = lparam_xy(lp);
+            let (x, y) = lparam_xy(lp);
             with(|b| {
                 if let Some(d) = b.tray_drag.as_mut().filter(|_| b.captured) {
                     d.x = x as f32;
+                    d.y = y as f32;
                     if !d.active && (d.x - d.down_x).abs() >= 5.0 * b.scale {
                         d.active = true;
                         b.hover = None;
@@ -955,7 +984,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 b.pressed = h;
                 b.tray_drag = match h {
                     Some(Hit::Tray(i)) if msg == WM_LBUTTONDOWN => {
-                        b.tray.get(i).map(|t| TrayDrag { key: t.0, down_x: x as f32, x: x as f32, active: false })
+                        b.tray.get(i).map(|t| TrayDrag { key: t.0, down_x: x as f32, x: x as f32, y: y as f32, active: false })
                     }
                     _ => None,
                 };
@@ -1031,7 +1060,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     b.render();
                     // gone meanwhile, or dragged well away from the bar: put it back
                     let Some(from) = keys.iter().position(|k| *k == key) else { return Some(None) };
-                    if y > b.h * 4 || y < -b.h * 3 {
+                    if tray_drag_cancels(y as f32, b.h as f32) {
                         return Some(None);
                     }
                     if b.hit_at(x as f32) == Some(Hit::TrayOverflow) {
@@ -1555,6 +1584,14 @@ mod tests {
         assert_eq!(tray_drop_gap(&slots, 170.0), Some(6));
         assert_eq!(tray_drop_gap(&slots, 400.0), Some(6));
         assert_eq!(tray_drop_gap(&[], 100.0), None);
+        // dragging the icon at position 1 to the gap before 4 moves 2 and 3 left, and back again
+        let room = |from, gap| (0..5).map(|q| tray_make_room(q, from, gap)).collect::<Vec<_>>();
+        assert_eq!(room(1, 4), [0, 0, -1, -1, 0]);
+        assert_eq!(room(3, 1), [0, 1, 1, 0, 0]);
+        assert_eq!(room(2, 2), [0; 5]);
+        assert_eq!(room(2, 3), [0; 5]);
+        assert_eq!(room(0, 5), [0, -1, -1, -1, -1]);
+        assert!(tray_drag_cancels(240.0, 56.0) && tray_drag_cancels(-200.0, 56.0) && !tray_drag_cancels(100.0, 56.0));
         // big icons get wider slots; the default size keeps the default slot
         assert_eq!(tray_slot_for(14.0), TRAY_SLOT);
         assert_eq!(tray_slot_for(22.0), 32.0);
