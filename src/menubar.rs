@@ -146,7 +146,8 @@ fn tray_drop_gap(slots: &[(usize, f32, f32)], x: f32) -> Option<usize> {
 /// A tray icon held down with the left button: dragging it past a few px moves it.
 #[derive(Clone, Copy, Debug)]
 struct TrayDrag {
-    from: usize,
+    /// The dragged icon: by key, as icons coming or going while it is held shift the indexes.
+    key: TrayKey,
     down_x: f32,
     x: f32,
     active: bool,
@@ -552,7 +553,7 @@ impl MenuBar {
 
         // tray icons, in the user's order (new programs on the left)
         let isz = (tray_px * s).min(hf - 8.0 * s).round();
-        let drag = self.tray_drag.filter(|d| d.active && d.from < self.tray.len());
+        let drag = self.tray_drag.filter(|d| d.active).and_then(|d| Some((d, self.tray.iter().position(|t| t.0 == d.key)?)));
         // left to right (the layout lists them from the right)
         let mut tray_slots = layout.trays.clone();
         tray_slots.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -560,7 +561,7 @@ impl MenuBar {
             region(pm, Hit::Tray(i), x0, x1);
             if let Some(img) = &self.tray[i].1 {
                 let slot = x1 - x0;
-                let op = if drag.is_some_and(|d| d.from == i) { 0.3 } else { 1.0 };
+                let op = if drag.is_some_and(|(_, from)| from == i) { 0.3 } else { 1.0 };
                 gfx::draw_image(pm, img, (x0 + (slot - isz) / 2.0).round(), ((hf - isz) / 2.0).round(), isz, op);
             }
         }
@@ -577,7 +578,7 @@ impl MenuBar {
             }
         }
         // a dragged tray icon: where it would land, and the icon itself under the cursor
-        if let Some(d) = drag {
+        if let Some((d, from)) = drag {
             match layout.overflow.filter(|(a, b)| d.x >= *a && d.x < *b) {
                 Some((x0, x1)) => gfx::fill_rrect(pm, x0, 3.0 * s, x1 - x0, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 70]),
                 None => {
@@ -592,7 +593,7 @@ impl MenuBar {
                     }
                 }
             }
-            if let Some(img) = &self.tray[d.from].1 {
+            if let Some(img) = &self.tray[from].1 {
                 gfx::draw_image(pm, img, (d.x - isz / 2.0).round(), ((hf - isz) / 2.0).round(), isz, 1.0);
             }
         }
@@ -953,7 +954,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let h = b.hit_at(x as f32);
                 b.pressed = h;
                 b.tray_drag = match h {
-                    Some(Hit::Tray(i)) if msg == WM_LBUTTONDOWN => Some(TrayDrag { from: i, down_x: x as f32, x: x as f32, active: false }),
+                    Some(Hit::Tray(i)) if msg == WM_LBUTTONDOWN => {
+                        b.tray.get(i).map(|t| TrayDrag { key: t.0, down_x: x as f32, x: x as f32, active: false })
+                    }
                     _ => None,
                 };
                 h
@@ -1024,16 +1027,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     b.captured = false;
                     let slots = b.tray_slots();
                     let keys: Vec<TrayKey> = b.tray.iter().map(|t| t.0).collect();
-                    let key = *keys.get(d.from)?;
+                    let key = d.key;
                     b.render();
+                    // gone meanwhile, or dragged well away from the bar: put it back
+                    let Some(from) = keys.iter().position(|k| *k == key) else { return Some(None) };
                     if y > b.h * 4 || y < -b.h * 3 {
-                        return Some(None); // dragged well away from the bar: put it back
+                        return Some(None);
                     }
                     if b.hit_at(x as f32) == Some(Hit::TrayOverflow) {
-                        return Some(Some((key, keys, d.from, None)));
+                        return Some(Some((key, keys, from, None)));
                     }
-                    let gap = tray_drop_gap(&slots, x as f32)?;
-                    Some(Some((key, keys, d.from, Some(gap))))
+                    Some(tray_drop_gap(&slots, x as f32).map(|gap| (key, keys, from, Some(gap))))
                 })
                 .flatten();
                 if let Some(drop) = drop {
