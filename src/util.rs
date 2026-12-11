@@ -973,12 +973,117 @@ pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
     result
 }
 
-/// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
-/// Some(covers) = the first real window on the monitor, and whether it covers it all.
+// ---------------------------------------------------------------- oversized windows
+
+thread_local! {
+    /// App windows already checked by [`fit_new_window`].
+    static FIT_SEEN: std::cell::RefCell<std::collections::HashSet<isize>> = Default::default();
+}
+
+/// Where to put a window's visible frame so it fits the screen space left by the bars, or
+/// `None` when it already does (or is only placed low: the user may have put it there).
+/// A window larger than that space, or with its title bar under the menu bar, would leave
+/// part of itself (title bar, bottom) under the bars where it can't be reached.
+fn fitted_frame(frame: &RECT, work: &RECT) -> Option<RECT> {
+    const SLACK: i32 = 2;
+    let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
+    let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+    let too_big = w > ww + SLACK || h > wh + SLACK;
+    let title_hidden = frame.top < work.top - SLACK;
+    if !too_big && !title_hidden {
+        return None;
+    }
+    let (w, h) = (w.min(ww), h.min(wh));
+    let left = frame.left.clamp(work.left, work.right - w);
+    let top = frame.top.clamp(work.top, work.bottom - h);
+    Some(RECT { left, top, right: left + w, bottom: top + h })
+}
+
+/// The first time an app window is seen (shown, not minimized or maximized), move and
+/// shrink it into the screen space left by the bars if it doesn't fit there, as macOS
+/// does for new windows. Apps that open at the whole screen's size (their default size at
+/// a high display scale) would otherwise sit under the Dock and the menu bar.
+pub fn fit_new_window(h: HWND) {
+    if h.is_invalid() {
+        return;
+    }
+    let key = h.0 as isize;
+    if FIT_SEEN.with(|s| s.borrow().contains(&key)) {
+        return;
+    }
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return; // check again once it is shown
+        }
+        FIT_SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() > 1024 {
+                s.retain(|&k| IsWindow(Some(HWND(k as *mut _))).as_bool());
+            }
+            s.insert(key);
+        });
+        if IsZoomed(h).as_bool() || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+            return;
+        }
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        // only ordinary resizable windows with a title bar: not dialogs, popups, games
+        if style & WS_CAPTION.0 != WS_CAPTION.0 || style & WS_THICKFRAME.0 == 0 {
+            return;
+        }
+        if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0 {
+            return;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return;
+        }
+        // the visible frame: the window rect without its invisible resize borders
+        let mut frame = r;
+        visible_frame(h, &mut frame);
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return;
+        }
+        let Some(f) = fitted_frame(&frame, &mi.rcWork) else { return };
+        // Place the window so its visible frame lands on `f`. The invisible borders may only
+        // be reported right once the window is on screen, so check and correct once.
+        for _ in 0..2 {
+            let (dl, dt, dr, db) = (frame.left - r.left, frame.top - r.top, r.right - frame.right, r.bottom - frame.bottom);
+            let _ = SetWindowPos(
+                h,
+                None,
+                f.left - dl,
+                f.top - dt,
+                (f.right - f.left) + dl + dr,
+                (f.bottom - f.top) + dt + db,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            if GetWindowRect(h, &mut r).is_err() || !visible_frame(h, &mut frame) || frame == f {
+                break;
+            }
+        }
+    }
+}
+
+/// The window's visible frame (its rect without the invisible resize borders).
+unsafe fn visible_frame(h: HWND, frame: &mut RECT) -> bool {
+    windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+        h,
+        windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+        frame as *mut RECT as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+}
+
 fn rect_covers(r: &RECT, mon: &RECT) -> bool {
     r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
 }
 
+/// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
+/// Some(covers) = the first real window on the monitor, and whether it covers it all.
 unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
         return None;
@@ -1103,6 +1208,21 @@ pub fn appbar_remove(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_too_big_for_the_free_space_are_fitted_into_it() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let work = r(0, 56, 2880, 1704);
+        // an app opened at the whole screen's size: fills the free space instead
+        assert_eq!(fitted_frame(&r(0, 0, 2880, 1800), &work), Some(work));
+        // its title bar under the menu bar: moved down, size kept
+        assert_eq!(fitted_frame(&r(100, 20, 1100, 820), &work), Some(r(100, 56, 1100, 856)));
+        // taller than the free space: shrunk to it
+        assert_eq!(fitted_frame(&r(200, 100, 1200, 1760), &work), Some(r(200, 56, 1200, 1704)));
+        // fits, or only placed low by the user: left alone
+        assert_eq!(fitted_frame(&r(100, 100, 1100, 900), &work), None);
+        assert_eq!(fitted_frame(&r(100, 1200, 1100, 1780), &work), None);
+    }
 
     #[test]
     fn a_window_as_big_as_the_screen_with_its_title_bar_showing_is_not_full_screen() {

@@ -1121,6 +1121,12 @@ impl Dock {
         self.entries = entries;
         // New windows: ask them for their badge (apps answer TaskbarButtonCreated with it).
         let hub = self.hwnd == hwnd_of(&DOCK_HWND);
+        // New app windows too big for the space left by the bars: fit them into it.
+        for e in &self.entries {
+            for &h in &e.windows {
+                util::fit_new_window(h);
+            }
+        }
         if hub {
             for e in &self.entries {
                 if !e.windows.is_empty() {
