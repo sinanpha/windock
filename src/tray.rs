@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, OnceLock};
 
 use tiny_skia::Pixmap;
@@ -234,13 +234,15 @@ pub fn toggle_desktop() {
     let alive = !fg.is_invalid() && unsafe { IsWindow(Some(fg)).as_bool() };
     let on_desktop = !alive || is_desktop_class(&util::class_name(fg));
     let prev = HWND(DESKTOP_PREV.swap(0, Ordering::Relaxed) as *mut _);
+    stop_refocus();
     if !prev.is_invalid() && on_desktop {
-        // Bringing the windows back: once Explorer has put them back, give the one that was in
-        // front its focus again (Explorer leaves it on the desktop after our click).
+        // Bringing the windows back: once Explorer has put them all back, give the one that was
+        // in front its focus again (Explorer leaves it on the desktop after our click).
         DESKTOP_FOCUS.store(prev.0 as isize, Ordering::Relaxed);
-        unsafe {
-            SetTimer(None, 0, 250, Some(refocus_after_desktop));
-        }
+        REFOCUS_TICKS.store(0, Ordering::Relaxed);
+        REFOCUS_MINIMIZED.store(u32::MAX, Ordering::Relaxed);
+        let id = unsafe { SetTimer(None, 0, REFOCUS_POLL_MS, Some(refocus_after_desktop)) };
+        REFOCUS_TIMER.store(id as isize, Ordering::Relaxed);
     } else if !on_desktop {
         DESKTOP_PREV.store(fg.0 as isize, Ordering::Relaxed);
     }
@@ -276,12 +278,67 @@ fn is_desktop_class(class: &str) -> bool {
     matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow")
 }
 
-unsafe extern "system" fn refocus_after_desktop(_: HWND, _: u32, id: usize, _: u32) {
-    let _ = KillTimer(None, id);
-    let h = HWND(DESKTOP_FOCUS.swap(0, Ordering::Relaxed) as *mut _);
-    if h.is_invalid() || !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() {
+/// How often, and how many times at most, the focus waits for Explorer to put the windows back.
+const REFOCUS_POLL_MS: u32 = 100;
+const REFOCUS_MAX_TICKS: u32 = 25;
+static REFOCUS_TIMER: AtomicIsize = AtomicIsize::new(0);
+static REFOCUS_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Minimized windows at the last poll (`u32::MAX` before the first).
+static REFOCUS_MINIMIZED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn stop_refocus() {
+    let id = REFOCUS_TIMER.swap(0, Ordering::Relaxed);
+    if id != 0 {
+        unsafe {
+            let _ = KillTimer(None, id as usize);
+        }
+    }
+    DESKTOP_FOCUS.store(0, Ordering::Relaxed);
+}
+
+/// Minimized app windows (visible, titled, not tool windows).
+fn minimized_app_windows() -> u32 {
+    unsafe extern "system" fn count(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let n = &mut *(lp.0 as *mut u32);
+        if IsWindowVisible(h).as_bool()
+            && IsIconic(h).as_bool()
+            && GetWindowTextLengthW(h) > 0
+            && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+        {
+            *n += 1;
+        }
+        TRUE
+    }
+    let mut n = 0u32;
+    unsafe {
+        let _ = EnumWindows(Some(count), LPARAM(&mut n as *mut u32 as isize));
+    }
+    n
+}
+
+/// Focus the window again only once Explorer is done: it is back and no other window came back
+/// over the last poll. Activating a window while Explorer is still restoring the others stops
+/// it, leaving them minimized.
+fn refocus_ready(still_minimized: bool, minimized_now: u32, minimized_before: u32) -> bool {
+    !still_minimized && minimized_now == minimized_before
+}
+
+unsafe extern "system" fn refocus_after_desktop(_: HWND, _: u32, _: usize, _: u32) {
+    let h = HWND(DESKTOP_FOCUS.load(Ordering::Relaxed) as *mut _);
+    if h.is_invalid() || !IsWindow(Some(h)).as_bool() {
+        stop_refocus();
         return;
     }
+    let ticks = REFOCUS_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = minimized_app_windows();
+    let before = REFOCUS_MINIMIZED.swap(now, Ordering::Relaxed);
+    if !refocus_ready(IsIconic(h).as_bool(), now, before) {
+        if ticks >= REFOCUS_MAX_TICKS {
+            stop_refocus(); // Explorer did not bring it back: leave the focus alone
+        }
+        return;
+    }
+    stop_refocus();
     // only when nothing else took the focus meanwhile (the user clicked a window, say)
     let fg = GetForegroundWindow();
     if fg.is_invalid() || util::is_own_window(fg) || is_desktop_class(&util::class_name(fg)) {
@@ -1017,6 +1074,15 @@ mod tests {
         let exes = v(&["a.exe", "b.exe", "c.exe", "z.exe"]);
         assert_eq!(super::reordered(&exes, 3, 1, &[]), v(&["a.exe", "z.exe", "b.exe", "c.exe"]));
         assert_eq!(super::reordered(&exes, 3, 3, &[]), v(&["a.exe", "b.exe", "c.exe", "z.exe"]));
+    }
+
+    #[test]
+    fn the_focus_waits_until_explorer_has_put_every_window_back() {
+        use super::refocus_ready;
+        assert!(!refocus_ready(true, 3, 3), "the window is not back yet");
+        assert!(!refocus_ready(false, 5, u32::MAX), "first poll: nothing to compare with");
+        assert!(!refocus_ready(false, 4, 6), "windows are still coming back");
+        assert!(refocus_ready(false, 4, 4));
     }
 
     #[test]
