@@ -597,7 +597,7 @@ impl MenuBar {
                         let q = tray_slots.iter().position(|t| t.0 == i).unwrap_or(0);
                         (tray_make_room(q, from_pos, gap_pos) as f32 * (slot + pill_gap), 1.0)
                     }
-                    None if dragged && over_chevron => (0.0, 0.3),
+                    None if dragged && over_chevron && !cancels => (0.0, 0.3),
                     None => (0.0, 1.0),
                 };
                 gfx::draw_image(pm, img, (x0 + dx + (slot - isz) / 2.0).round(), ((hf - isz) / 2.0).round(), isz, op);
@@ -982,12 +982,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let hit = with(|b| {
                 let h = b.hit_at(x as f32);
                 b.pressed = h;
+                let was_dragging = b.tray_drag.is_some_and(|d| d.active);
+                // Only icons whose program is known can be put in order (the order is by program).
                 b.tray_drag = match h {
-                    Some(Hit::Tray(i)) if msg == WM_LBUTTONDOWN => {
-                        b.tray.get(i).map(|t| TrayDrag { key: t.0, down_x: x as f32, x: x as f32, y: y as f32, active: false })
-                    }
+                    Some(Hit::Tray(i)) if msg == WM_LBUTTONDOWN => b
+                        .tray
+                        .get(i)
+                        .filter(|t| tray::exe_for_key(t.0).is_some_and(|e| !e.is_empty()))
+                        .map(|t| TrayDrag { key: t.0, down_x: x as f32, x: x as f32, y: y as f32, active: false }),
                     _ => None,
                 };
+                if was_dragging {
+                    b.render(); // another button pressed mid-drag: the drag is over
+                }
                 h
             })
             .flatten();
