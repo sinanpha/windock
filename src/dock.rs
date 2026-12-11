@@ -667,7 +667,8 @@ impl Dock {
         let x = (sx - self.win_x) as f32;
         let hit = if files.is_empty() { None } else { self.hit_x(x) };
         let on_trash = !files.is_empty() && self.hit_trash(x);
-        let pin_at = (hit.is_none() && filedrop::pinnable(files)).then(|| self.pin_slot(x).0);
+        // nothing is dropped on the Show-desktop button (pinning there would land far from it)
+        let pin_at = (hit.is_none() && !self.hit_desktop(x) && filedrop::pinnable(files)).then(|| self.pin_slot(x).0);
         let hint = if on_trash {
             Hint::Trash
         } else {
