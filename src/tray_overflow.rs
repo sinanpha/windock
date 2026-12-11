@@ -42,10 +42,23 @@ struct OverflowPopup {
     pad: f32,
     hover: Option<usize>,
     pressed: Option<usize>,
+    /// An icon held down with the left button: dragging it out moves it to the Menu Bar.
+    drag: Option<DrawerDrag>,
     tracking: bool,
     was_btn_down: bool,
     fg_at_open: HWND,
     pm: Option<Pixmap>,
+}
+
+/// An icon held in the drawer (`item` = its index, `key` its tray key); `down` and `pt` are the
+/// press and the cursor (screen), `active` once it moved far enough to be a drag.
+#[derive(Clone, Copy)]
+struct DrawerDrag {
+    item: usize,
+    key: TrayKey,
+    down: POINT,
+    pt: POINT,
+    active: bool,
 }
 
 thread_local! {
@@ -139,6 +152,7 @@ fn ensure() {
                 pad: 6.0,
                 hover: None,
                 pressed: None,
+                drag: None,
                 tracking: false,
                 was_btn_down: false,
                 fg_at_open: HWND::default(),
@@ -194,7 +208,9 @@ impl OverflowPopup {
     fn update(&mut self, items: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>) {
         let n = items.len();
         let keep = (self.hover, self.pressed, self.was_btn_down, self.fg_at_open);
+        let drag = self.drag;
         self.show(items);
+        self.drag = drag.and_then(|d| Some(DrawerDrag { item: self.items.iter().position(|t| t.0 == d.key)?, ..d }));
         self.hover = keep.0.filter(|&i| i < n);
         self.pressed = keep.1.filter(|&i| i < n);
         self.was_btn_down = keep.2;
@@ -208,6 +224,7 @@ impl OverflowPopup {
         self.items = items;
         self.hover = None;
         self.pressed = None;
+        self.drag = None;
         let (cols, _, cell, pad, w, h) = grid_metrics(self.items.len(), self.scale);
         self.cols = cols;
         self.cell = cell;
@@ -244,6 +261,9 @@ impl OverflowPopup {
         self.visible = false;
         self.hover = None;
         self.pressed = None;
+        if self.drag.take().is_some_and(|d| d.active) {
+            crate::menubar::drawer_drag_cancel();
+        }
         self.tracking = false;
         self.pm = None;
         self.items.clear();
@@ -297,14 +317,22 @@ impl OverflowPopup {
                 }
             }
             if let Some(img) = icon {
+                let held = self.drag.is_some_and(|d| d.active && d.item == i);
                 gfx::draw_image(
                     &mut pm,
                     img,
                     (cx + (cw - isz) / 2.0).round(),
                     (cy + (ch - isz) / 2.0).round(),
                     isz,
-                    1.0,
+                    if held { 0.3 } else { 1.0 },
                 );
+            }
+        }
+        // the dragged icon under the cursor while it is still over the drawer
+        if let Some(d) = self.drag.filter(|d| d.active) {
+            if let Some(img) = self.items.get(d.item).and_then(|t| t.1.as_ref()) {
+                let (x, y) = ((d.pt.x - self.x) as f32, (d.pt.y - self.y) as f32);
+                gfx::draw_image(&mut pm, img, (x - isz / 2.0).round(), (y - isz / 2.0).round(), isz, 1.0);
             }
         }
         self.pm = Some(pm);
@@ -364,6 +392,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             let (x, y) = util::lparam_xy(lp);
+            // Dragging a held icon: past a few px it leaves the drawer for the Menu Bar.
+            let moved = with(|p| {
+                let mut d = p.drag?;
+                d.pt = POINT { x: p.x + x, y: p.y + y };
+                let far = ((d.pt.x - d.down.x).pow(2) + (d.pt.y - d.down.y).pow(2)) as f32 >= (5.0 * p.scale).powi(2);
+                if !d.active && far {
+                    d.active = true;
+                    p.hover = None;
+                    p.pressed = None;
+                    tooltip::hide();
+                    let _ = KillTimer(Some(hwnd), T_TIP);
+                }
+                p.drag = Some(d);
+                if !d.active {
+                    return None;
+                }
+                p.render();
+                Some((d.key, p.items.get(d.item).and_then(|t| t.1.clone()), d.pt))
+            })
+            .flatten();
+            if let Some((key, icon, pt)) = moved {
+                crate::menubar::drawer_drag_move(key, icon, pt);
+                return LRESULT(0);
+            }
             with(|p| {
                 if !p.tracking {
                     let mut tme = TRACKMOUSEEVENT {
@@ -401,11 +453,60 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let (x, y) = util::lparam_xy(lp);
-            with(|p| p.pressed = p.hit(x as f32, y as f32));
+            let ended = with(|p| {
+                p.pressed = p.hit(x as f32, y as f32);
+                let was = p.drag.take().is_some_and(|d| d.active);
+                if msg == WM_LBUTTONDOWN {
+                    let pt = POINT { x: p.x + x, y: p.y + y };
+                    p.drag = p.pressed.map(|i| DrawerDrag { item: i, key: p.items[i].0, down: pt, pt, active: false });
+                }
+                if was {
+                    p.render();
+                }
+                was
+            })
+            .unwrap_or(false);
+            if ended {
+                crate::menubar::drawer_drag_cancel();
+            }
+            if msg == WM_LBUTTONDOWN {
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let ended = with(|p| {
+                let was = p.drag.take().is_some_and(|d| d.active);
+                if was {
+                    p.render();
+                }
+                was
+            })
+            .unwrap_or(false);
+            if ended {
+                crate::menubar::drawer_drag_cancel();
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = util::lparam_xy(lp);
+            if msg == WM_LBUTTONUP {
+                // A held icon dragged out: drop it on the Menu Bar (or back into the drawer).
+                let drag = with(|p| {
+                    let d = p.drag.take()?;
+                    p.pressed = if d.active { None } else { p.pressed };
+                    d.active.then(|| {
+                        p.render();
+                        (d.key, POINT { x: p.x + x, y: p.y + y })
+                    })
+                })
+                .flatten();
+                let _ = ReleaseCapture();
+                if let Some((key, pt)) = drag {
+                    crate::menubar::drawer_drag_drop(key, pt);
+                    return LRESULT(0);
+                }
+            }
             let item = with(|p| {
                 let h = p.hit(x as f32, y as f32);
                 let ok = h.is_some() && h == p.pressed;

@@ -143,6 +143,10 @@ fn tray_drop_gap(slots: &[(usize, f32, f32)], x: f32) -> Option<usize> {
     Some(slots.iter().find(|(_, a, b)| x < (a + b) / 2.0).map_or(last.0 + 1, |s| s.0))
 }
 
+/// A tray icon being dragged, as drawn: x on the bar, its index in the bar's icons (if it is
+/// one), its image, and whether dropping it now puts it back.
+type DragView = (f32, Option<usize>, Option<Rc<Pixmap>>, bool);
+
 /// A tray icon held down with the left button: dragging it past a few px moves it.
 #[derive(Clone, Copy, Debug)]
 struct TrayDrag {
@@ -207,6 +211,8 @@ struct MenuBar {
     /// Tray icons that did not fit on this bar: shown in the overflow drawer instead.
     spill: Vec<TrayKey>,
     tray_drag: Option<TrayDrag>,
+    /// An icon dragged out of the overflow drawer over this bar: (key, image, x on this bar).
+    drawer_drag: Option<(TrayKey, Option<Rc<Pixmap>>, f32)>,
     raw_fg_hwnd: HWND,
     fg_hwnd: HWND,
     app_name: String,
@@ -242,6 +248,57 @@ pub fn request_tray_refresh() {
     if !TRAY_PENDING.swap(true, Ordering::AcqRel) {
         util::post(&MENUBAR_HWND, WM_APP_TRAY);
     }
+}
+
+/// An icon is being dragged out of the overflow drawer, the cursor at `pt` (screen): the bar on
+/// that monitor shows where it would land once the cursor is on the bar.
+pub fn drawer_drag_move(key: TrayKey, icon: Option<Rc<Pixmap>>, pt: POINT) {
+    with_all(|b| {
+        let on_bar = pt.x >= b.mon.left && pt.x < b.mon.right && pt.y >= b.mon.top - b.h && pt.y < b.mon.top + drawer_drop_band(b.h);
+        let new = on_bar.then(|| (key, icon.clone(), (pt.x - b.mon.left) as f32));
+        if new.is_some() || b.drawer_drag.is_some() {
+            b.drawer_drag = new;
+            b.render();
+        }
+    });
+}
+
+/// The drawer drag was given up: the bars stop showing it.
+pub fn drawer_drag_cancel() {
+    with_all(|b| {
+        if b.drawer_drag.take().is_some() {
+            b.render();
+        }
+    });
+}
+
+/// The drawer drag ended with the button up at `pt` (screen): onto the tray of the bar it is
+/// over, if any. Returns whether the icon went onto a bar.
+pub fn drawer_drag_drop(key: TrayKey, pt: POINT) -> bool {
+    drawer_drag_move(key, None, pt); // the bar under the release point, if any
+    let mut target: Option<(Vec<TrayKey>, usize)> = None;
+    with_all(|b| {
+        let Some((_, _, x)) = b.drawer_drag.take() else { return };
+        b.render();
+        let over_chevron = b.hit_at(x) == Some(Hit::TrayOverflow);
+        let slots = b.tray_slots();
+        if let (false, Some(gap)) = (over_chevron, tray_drop_gap(&slots, x)) {
+            target = Some((b.tray.iter().map(|t| t.0).collect(), gap));
+        }
+    });
+    match target {
+        Some((keys, gap)) => {
+            tray::place_on_bar(&keys, key, gap);
+            true
+        }
+        None => false,
+    }
+}
+
+/// How far below the top of the monitor (px) a cursor dragging an icon out of the drawer counts
+/// as on a bar `bar_h` tall: the bar and a little below it, short of the drawer's icons.
+fn drawer_drop_band(bar_h: i32) -> i32 {
+    bar_h + bar_h / 4
 }
 
 /// Leading + trailing debounce for high-frequency title updates (`EVENT_OBJECT_NAMECHANGE`).
@@ -572,31 +629,39 @@ impl MenuBar {
 
         // tray icons, in the user's order (new programs on the left)
         let isz = (tray_px * s).min(hf - 8.0 * s).round();
-        let drag = self.tray_drag.filter(|d| d.active).and_then(|d| Some((d, self.tray.iter().position(|t| t.0 == d.key)?)));
+        // The icon being dragged: one of this bar's (x, its index in `tray`, its image, put back if
+        // dropped now), or one dragged out of the overflow drawer (its index if it is a bar icon
+        // that did not fit).
+        let drag: Option<DragView> = match (&self.tray_drag, &self.drawer_drag) {
+            (Some(d), _) if d.active => self.tray.iter().position(|t| t.0 == d.key).map(|i| (d.x, Some(i), self.tray[i].1.clone(), tray_drag_cancels(d.y, hf))),
+            (_, Some((key, icon, x))) => Some((*x, self.tray.iter().position(|t| t.0 == *key), icon.clone(), false)),
+            _ => None,
+        };
         // left to right (the layout lists them from the right)
         let mut tray_slots = layout.trays.clone();
         tray_slots.sort_by(|a, b| a.1.total_cmp(&b.1));
-        // While an icon is dragged along the tray the others move aside to show where it lands;
-        // over the overflow chevron, or far enough off the bar to put it back, nothing moves.
-        let over_chevron = drag.is_some_and(|(d, _)| layout.overflow.is_some_and(|(a, b)| d.x >= a && d.x < b));
-        let cancels = drag.is_some_and(|(d, _)| tray_drag_cancels(d.y, hf));
-        let room = drag.filter(|_| !over_chevron && !cancels).and_then(|(d, from)| {
+        // While an icon is dragged along the tray the others move aside to show where it lands
+        // (one dragged in from the drawer pushes the icons on its left further left, as the tray
+        // grows leftwards); over the overflow chevron, or far enough off the bar to put it back,
+        // nothing moves.
+        let over_chevron = drag.as_ref().is_some_and(|d| layout.overflow.is_some_and(|(a, b)| d.0 >= a && d.0 < b));
+        let cancels = drag.as_ref().is_some_and(|d| d.3);
+        let room = drag.as_ref().filter(|_| !over_chevron && !cancels).and_then(|d| {
             let pos = |i: usize| tray_slots.iter().position(|t| t.0 == i);
-            let from_pos = pos(from)?;
-            let gap = tray_drop_gap(&tray_slots, d.x)?;
-            Some((from_pos, pos(gap).unwrap_or(tray_slots.len())))
+            let gap = tray_drop_gap(&tray_slots, d.0)?;
+            Some((d.1.and_then(pos), pos(gap).unwrap_or(tray_slots.len())))
         });
+        let drag_from = drag.as_ref().and_then(|d| d.1);
         for (i, x0, x1) in layout.trays {
             region(pm, Hit::Tray(i), x0, x1);
             if let Some(img) = &self.tray[i].1 {
                 let slot = x1 - x0;
-                let dragged = drag.is_some_and(|(_, from)| from == i);
+                let dragged = drag_from == Some(i);
+                let q = || tray_slots.iter().position(|t| t.0 == i).unwrap_or(0);
                 let (dx, op) = match room {
                     Some(_) if dragged => continue,
-                    Some((from_pos, gap_pos)) => {
-                        let q = tray_slots.iter().position(|t| t.0 == i).unwrap_or(0);
-                        (tray_make_room(q, from_pos, gap_pos) as f32 * (slot + pill_gap), 1.0)
-                    }
+                    Some((Some(from_pos), gap_pos)) => (tray_make_room(q(), from_pos, gap_pos) as f32 * (slot + pill_gap), 1.0),
+                    Some((None, gap_pos)) => (if q() < gap_pos { -(slot + pill_gap) } else { 0.0 }, 1.0),
                     None if dragged && over_chevron && !cancels => (0.0, 0.3),
                     None => (0.0, 1.0),
                 };
@@ -604,25 +669,44 @@ impl MenuBar {
             }
         }
         if let Some((x0, x1)) = layout.overflow {
+            region(pm, Hit::TrayOverflow, x0, x1);
+            // An icon dragged in from the drawer pushes the tray left: the chevron moves with it.
+            let ov_dx = match (room, tray_slots.first()) {
+                (Some((None, _)), Some(t)) => -(t.2 - t.1 + pill_gap),
+                _ => 0.0,
+            };
+            let (x0, x1) = (x0 + ov_dx, x1 + ov_dx);
             let ov_w = x1 - x0;
             let open = crate::tray_overflow::is_visible();
             if open {
                 gfx::fill_rrect(pm, x0, 3.0 * s, ov_w, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 48]);
             }
-            region(pm, Hit::TrayOverflow, x0, x1);
             if let Some(icons) = &fonts.icons {
                 let g = if open { '\u{E70E}' } else { '\u{E70D}' };
                 gfx::draw_glyph_centered(pm, icons, (10.5 * s).round(), g, x0 + ov_w / 2.0, hf / 2.0, white);
             }
         }
         // a dragged tray icon: where it would land, and the icon itself under the cursor
-        if let Some((d, from)) = drag {
-            if let Some((x0, x1)) = layout.overflow.filter(|_| over_chevron && !cancels) {
-                gfx::fill_rrect(pm, x0, 3.0 * s, x1 - x0, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 70]);
-            }
-            if let Some(img) = &self.tray[from].1 {
-                let op = if cancels { 0.45 } else { 1.0 };
-                gfx::draw_image(pm, img, (d.x - isz / 2.0).round(), ((hf - isz) / 2.0).round(), isz, op);
+        if let Some((x, _, icon, _)) = drag {
+            match layout.overflow.filter(|_| over_chevron && !cancels) {
+                // Over the chevron: a smaller, faded icon under the lit-up chevron, so both show.
+                Some((x0, x1)) => {
+                    gfx::fill_rrect(pm, x0, 3.0 * s, x1 - x0, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 70]);
+                    if let Some(img) = &icon {
+                        let small = (isz * 0.75).round();
+                        gfx::draw_image(pm, img, (x - small / 2.0).round(), ((hf - small) / 2.0).round(), small, 0.55);
+                    }
+                    if let Some(icons) = &fonts.icons {
+                        let g = if crate::tray_overflow::is_visible() { '\u{E70E}' } else { '\u{E70D}' };
+                        gfx::draw_glyph_centered(pm, icons, (10.5 * s).round(), g, x0 + (x1 - x0) / 2.0, hf / 2.0, white);
+                    }
+                }
+                None => {
+                    if let Some(img) = &icon {
+                        let op = if cancels { 0.45 } else { 1.0 };
+                        gfx::draw_image(pm, img, (x - isz / 2.0).round(), ((hf - isz) / 2.0).round(), isz, op);
+                    }
+                }
             }
         }
 
@@ -1444,6 +1528,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             overflow_count: tray::overflow().len(),
             spill: vec![],
             tray_drag: None,
+            drawer_drag: None,
             raw_fg_hwnd: HWND::default(),
             fg_hwnd: HWND::default(),
             app_name: "Desktop".into(),

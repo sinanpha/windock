@@ -158,6 +158,27 @@ fn reordered(exes: &[String], from: usize, gap: usize, saved: &[String]) -> Vec<
     out
 }
 
+/// Put the icon `key` dragged out of the overflow drawer onto the Menu Bar, into the gap before
+/// `gap` of the bar's icons `keys` (left to right, those that did not fit included), and save it.
+pub fn place_on_bar(keys: &[TrayKey], key: TrayKey, gap: usize) {
+    let Some(exe) = exe_for_key(key).filter(|e| !e.is_empty()) else { return };
+    let mut exes: Vec<String> = keys.iter().map(|k| exe_for_key(*k).unwrap_or_default()).collect();
+    let from = match keys.iter().position(|k| *k == key) {
+        Some(i) => i,
+        None => {
+            exes.push(exe.clone());
+            exes.len() - 1
+        }
+    };
+    let mut cfg = crate::config::load();
+    cfg.tray_order = reordered(&exes, from, gap, &cfg.tray_order);
+    cfg.tray_overflow.retain(|o| !o.eq_ignore_ascii_case(&exe));
+    crate::config::save(&cfg);
+    ORDER.with(|o| *o.borrow_mut() = cfg.tray_order.iter().map(|s| s.to_lowercase()).collect());
+    set_filters(&cfg.tray_hidden, &cfg.tray_overflow);
+    crate::settings::refresh_lists();
+}
+
 /// Use this left-to-right order for the tray icons (`Config::tray_order`).
 pub fn set_order(order: &[String]) {
     ORDER.with(|o| *o.borrow_mut() = order.iter().map(|s| s.to_lowercase()).collect());
@@ -919,6 +940,15 @@ mod tests {
         // programs saved but not shown now stay in the list; one program's icons move together
         let two = v(&["a.exe", "x.exe", "x.exe", "b.exe"]);
         assert_eq!(super::reordered(&two, 3, 0, &v(&["gone.exe", "a.exe"])), v(&["b.exe", "a.exe", "x.exe", "gone.exe"]));
+    }
+
+    #[test]
+    fn an_icon_dragged_in_from_the_drawer_lands_in_the_gap() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // shown a b c, the drawer's z appended last and dropped before b
+        let exes = v(&["a.exe", "b.exe", "c.exe", "z.exe"]);
+        assert_eq!(super::reordered(&exes, 3, 1, &[]), v(&["a.exe", "z.exe", "b.exe", "c.exe"]));
+        assert_eq!(super::reordered(&exes, 3, 3, &[]), v(&["a.exe", "b.exe", "c.exe", "z.exe"]));
     }
 
     #[test]
