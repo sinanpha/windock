@@ -2461,6 +2461,7 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     let _prof = crate::prof::Scope::new("winevent", event, (id_object == OBJID_WINDOW.0 && id_child == 0) as usize);
     if event == EVENT_SYSTEM_FOREGROUND {
         util::observe_start_window_event(hwnd, true, false);
+        crate::tray::note_foreground(hwnd);
         util::notify_window_activity();
         request_foreground();
         crate::menubar::request_foreground();

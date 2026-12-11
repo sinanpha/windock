@@ -225,6 +225,25 @@ fn fake_tray() -> HWND {
 /// (Win+D) command, sent to Explorer's taskbar; synthetic Win+D when there is none.
 pub fn toggle_desktop() {
     const SHOW_DESKTOP_TOGGLE: usize = 407;
+    // The window in front before the click: the Dock itself never should be, but some input
+    // tools activate it; then the last window in front other than WinDock's bars counts.
+    let mut fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() || util::is_own_window(fg) {
+        fg = HWND(LAST_OUTSIDE_FG.load(Ordering::Relaxed) as *mut _);
+    }
+    let alive = !fg.is_invalid() && unsafe { IsWindow(Some(fg)).as_bool() };
+    let on_desktop = !alive || is_desktop_class(&util::class_name(fg));
+    let prev = HWND(DESKTOP_PREV.swap(0, Ordering::Relaxed) as *mut _);
+    if !prev.is_invalid() && on_desktop {
+        // Bringing the windows back: once Explorer has put them back, give the one that was in
+        // front its focus again (Explorer leaves it on the desktop after our click).
+        DESKTOP_FOCUS.store(prev.0 as isize, Ordering::Relaxed);
+        unsafe {
+            SetTimer(None, 0, 250, Some(refocus_after_desktop));
+        }
+    } else if !on_desktop {
+        DESKTOP_PREV.store(fg.0 as isize, Ordering::Relaxed);
+    }
     match explorer_tray() {
         Some(h) => unsafe {
             let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(SHOW_DESKTOP_TOGGLE), LPARAM(0));
@@ -235,6 +254,38 @@ pub fn toggle_desktop() {
                 windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0x44),
             ]);
         }
+    }
+}
+
+/// The window in front when the Dock showed the desktop, to focus again when it brings the
+/// windows back; and that window while its focus is pending.
+static DESKTOP_PREV: AtomicIsize = AtomicIsize::new(0);
+static DESKTOP_FOCUS: AtomicIsize = AtomicIsize::new(0);
+/// The last foreground window that is not one of WinDock's bars.
+static LAST_OUTSIDE_FG: AtomicIsize = AtomicIsize::new(0);
+
+/// Called on every foreground change.
+pub fn note_foreground(h: HWND) {
+    if !h.is_invalid() && !util::is_own_window(h) {
+        LAST_OUTSIDE_FG.store(h.0 as isize, Ordering::Relaxed);
+    }
+}
+
+/// Windows that are in front while the desktop is shown.
+fn is_desktop_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow")
+}
+
+unsafe extern "system" fn refocus_after_desktop(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    let h = HWND(DESKTOP_FOCUS.swap(0, Ordering::Relaxed) as *mut _);
+    if h.is_invalid() || !IsWindow(Some(h)).as_bool() || !IsWindowVisible(h).as_bool() {
+        return;
+    }
+    // only when nothing else took the focus meanwhile (the user clicked a window, say)
+    let fg = GetForegroundWindow();
+    if fg.is_invalid() || util::is_own_window(fg) || is_desktop_class(&util::class_name(fg)) {
+        util::focus_window(h);
     }
 }
 
@@ -966,6 +1017,15 @@ mod tests {
         let exes = v(&["a.exe", "b.exe", "c.exe", "z.exe"]);
         assert_eq!(super::reordered(&exes, 3, 1, &[]), v(&["a.exe", "z.exe", "b.exe", "c.exe"]));
         assert_eq!(super::reordered(&exes, 3, 3, &[]), v(&["a.exe", "b.exe", "c.exe", "z.exe"]));
+    }
+
+    #[test]
+    fn the_desktop_and_taskbars_count_as_showing_the_desktop() {
+        for c in ["Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow"] {
+            assert!(super::is_desktop_class(c), "{c}");
+        }
+        assert!(!super::is_desktop_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_desktop_class("CabinetWClass"));
     }
 
     #[test]
