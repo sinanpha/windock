@@ -382,7 +382,7 @@ pub fn set_enabled(on: bool, merge_existing: bool) {
         MERGE_ON_START.store(true, Ordering::SeqCst);
     }
     if WORKER_STATE.compare_exchange(WORKER_STOPPED, WORKER_STARTING, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        std::thread::spawn(worker_main);
+        let _ = std::thread::Builder::new().name("explorer-tabs".into()).spawn(worker_main);
         return;
     }
     let tid = WORKER_TID.load(Ordering::SeqCst);
@@ -504,6 +504,7 @@ fn worker_main() {
             if !ENABLED.load(Ordering::SeqCst) {
                 break;
             }
+            let _prof = crate::prof::Scope::new("xtabs", msg.message, 0);
             match msg.message {
                 WM_MERGE_WINDOW => {
                     let h = HWND(msg.wParam.0 as *mut _);
@@ -592,7 +593,7 @@ fn worker_main() {
         if ENABLED.load(Ordering::SeqCst)
             && WORKER_STATE.compare_exchange(WORKER_STOPPED, WORKER_STARTING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
         {
-            std::thread::spawn(worker_main);
+            let _ = std::thread::Builder::new().name("explorer-tabs".into()).spawn(worker_main);
         }
         CoUninitialize();
     }
@@ -901,7 +902,18 @@ fn probe_max_cookie(sw: &IShellWindows, sentinel: &VARIANT) -> Option<i32> {
 
 struct SwTabSnap {
     tab_hwnd: isize,
-    pidl_var: VARIANT,
+    browser: IShellBrowser,
+    /// The tab's folder, asked of Explorer only for the tabs a sync has to look at (several
+    /// cross-process calls per tab: most syncs touch one or two tabs of many).
+    pidl_var: std::cell::OnceCell<Option<VARIANT>>,
+}
+
+impl SwTabSnap {
+    fn pidl(&self) -> Option<&VARIANT> {
+        self.pidl_var
+            .get_or_init(|| capture_browser_folder(&self.browser).and_then(|f| pidl_to_variant(f.0 as *const _)))
+            .as_ref()
+    }
 }
 
 #[derive(Default)]
@@ -1007,6 +1019,7 @@ impl ShellWindowsNeutralizer {
             return;
         }
 
+        let _prof = crate::prof::Scope::new("xt_neutral", force as u32, needs_restore as usize);
         let Some(sw) = self.shell_windows() else { return };
         if self.ensure_sentinel().is_none() {
             return;
@@ -1049,10 +1062,8 @@ impl ShellWindowsNeutralizer {
                 } else {
                     continue;
                 };
-                let Some(folder) = capture_browser_folder(&browser) else { continue };
-                let Some(pidl_var) = pidl_to_variant(folder.0 as *const _) else { continue };
                 let idx = sw_tabs.len();
-                sw_tabs.push(SwTabSnap { tab_hwnd, pidl_var });
+                sw_tabs.push(SwTabSnap { tab_hwnd, browser, pidl_var: std::cell::OnceCell::new() });
                 tab_idx_by_hwnd.entry(tab_hwnd).or_insert(idx);
             }
         }
@@ -1060,9 +1071,11 @@ impl ShellWindowsNeutralizer {
         // 1. Restore any newly active (or now single-tab) tab back to its exact live PIDL.
         for &tab_hwnd in &active_tabs {
             if self.neutralized.remove(&tab_hwnd) {
-                if let (Some(&cookie), Some(&idx)) = (self.tab_to_cookie.get(&tab_hwnd), tab_idx_by_hwnd.get(&tab_hwnd)) {
+                let cookie = self.tab_to_cookie.get(&tab_hwnd);
+                let pidl = tab_idx_by_hwnd.get(&tab_hwnd).and_then(|&idx| sw_tabs[idx].pidl());
+                if let (Some(&cookie), Some(pidl)) = (cookie, pidl) {
                     unsafe {
-                        let _ = sw.OnNavigate(cookie, &sw_tabs[idx].pidl_var);
+                        let _ = sw.OnNavigate(cookie, pidl);
                     }
                 }
             }
@@ -1074,8 +1087,8 @@ impl ShellWindowsNeutralizer {
             if !force && self.neutralized.contains(&tab_hwnd) {
                 continue;
             }
-            let Some(&idx) = tab_idx_by_hwnd.get(&tab_hwnd) else { continue };
-            let hits_self = find_sw_browser_hwnd(&sw, &sw_tabs[idx].pidl_var) == tab_hwnd;
+            let Some(pidl) = tab_idx_by_hwnd.get(&tab_hwnd).and_then(|&idx| sw_tabs[idx].pidl()) else { continue };
+            let hits_self = find_sw_browser_hwnd(&sw, pidl) == tab_hwnd;
             if let Some(&cookie) = self.tab_to_cookie.get(&tab_hwnd) {
                 if hits_self {
                     unsafe {
@@ -1112,7 +1125,7 @@ impl ShellWindowsNeutralizer {
                     .enumerate()
                     .filter(|(_, t)| {
                         !self.tab_to_cookie.contains_key(&t.tab_hwnd)
-                            && find_sw_browser_hwnd(&sw, &t.pidl_var) == t.tab_hwnd
+                            && t.pidl().is_some_and(|p| find_sw_browser_hwnd(&sw, p) == t.tab_hwnd)
                     })
                     .map(|(idx, _)| idx)
                     .collect();
@@ -1142,7 +1155,8 @@ impl ShellWindowsNeutralizer {
                     let mut matched_pos = None;
                     for (pos, &idx) in unmapped_hits.iter().enumerate() {
                         let t = &sw_tabs[idx];
-                        if find_sw_browser_hwnd(&sw, &t.pidl_var) != t.tab_hwnd {
+                        let Some(pidl) = t.pidl() else { continue };
+                        if find_sw_browser_hwnd(&sw, pidl) != t.tab_hwnd {
                             self.tab_to_cookie.insert(t.tab_hwnd, c);
                             self.cookie_to_tab.insert(c, t.tab_hwnd);
                             if inactive_tabs.contains(&t.tab_hwnd) {
@@ -1151,7 +1165,7 @@ impl ShellWindowsNeutralizer {
                             } else {
                                 // Active tab: immediately restore its exact real PIDL!
                                 unsafe {
-                                    let _ = sw.OnNavigate(c, &t.pidl_var);
+                                    let _ = sw.OnNavigate(c, pidl);
                                 }
                             }
                             matched_pos = Some(pos);
@@ -1199,12 +1213,72 @@ impl ShellWindowsNeutralizer {
     }
 }
 
+/// Looks, from a wait loop, for a browser that Explorer may not have registered yet. A poll costs
+/// Explorer one call until the number of registered windows changes; then only the entries added
+/// since are looked at (Explorer adds new ones at the end), and the whole list every 400 ms in case
+/// it was reordered. Each entry looked at is several calls into Explorer, which is busy loading
+/// the very window being waited for. Once found, the browser is kept: the caller asks it again
+/// directly until it is ready.
+struct BrowserPoll {
+    cabinet: HWND,
+    tab: Option<HWND>,
+    /// Entries registered before the window or tab looked for existed.
+    known: i32,
+    count: Option<i32>,
+    full_scan: Option<Instant>,
+    browser: Option<IShellBrowser>,
+}
+
+impl BrowserPoll {
+    /// `known`: how many entries were registered before the window or tab looked for was created
+    /// (0 when not known).
+    fn new(cabinet: HWND, tab: Option<HWND>, known: i32) -> Self {
+        // With `known` entries already ruled out, start as if the whole list had just been looked at.
+        let full_scan = (known > 0).then(Instant::now);
+        BrowserPoll { cabinet, tab, known, count: None, full_scan, browser: None }
+    }
+
+    /// The browser, once found; `None` until then.
+    fn poll(&mut self, windows: &IShellWindows) -> Option<IShellBrowser> {
+        if self.browser.is_some() {
+            return self.browser.clone();
+        }
+        let count = unsafe { windows.Count().ok() };
+        let full = count.is_none() || self.full_scan.is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
+        let from = if full {
+            self.full_scan = Some(Instant::now());
+            Some(0)
+        } else if count != self.count {
+            // One entry before may have closed meanwhile, moving the new one down a place.
+            Some((self.known - 1).max(0))
+        } else {
+            None
+        };
+        self.count = count;
+        if let Some(from) = from {
+            self.browser = find_shell_browser_from(windows, self.cabinet, self.tab, from);
+            if self.browser.is_none() {
+                // None of the entries there now is it: next time, look only past them.
+                self.known = count.unwrap_or(0);
+            }
+        }
+        self.browser.clone()
+    }
+}
+
 /// Find the `IShellBrowser` for a given `CabinetWClass` window inside an existing `IShellWindows`.
 fn find_shell_browser_in(windows: &IShellWindows, cabinet: HWND, tab_hwnd: Option<HWND>) -> Option<IShellBrowser> {
+    find_shell_browser_from(windows, cabinet, tab_hwnd, 0)
+}
+
+/// `from`: the first entry that can be the one looked for.
+fn find_shell_browser_from(windows: &IShellWindows, cabinet: HWND, tab_hwnd: Option<HWND>, from: i32) -> Option<IShellBrowser> {
     unsafe {
         let count = windows.Count().ok()?;
         let mut fallback: Option<IShellBrowser> = None;
-        for i in 0..count {
+        // Newest first: the window or tab being looked for is usually the one that just opened,
+        // and Explorer adds those at the end.
+        for i in (from.min(count)..count).rev() {
             let mut v = VARIANT::default();
             (*v.Anonymous.Anonymous).vt = VT_I4;
             (*v.Anonymous.Anonymous).Anonymous.lVal = i;
@@ -1294,6 +1368,7 @@ fn capture_browser_location(browser: &IShellBrowser) -> Option<CapturedLocation>
 fn wait_for_location(cabinet: HWND, timeout: Duration, cached_sw: Option<&IShellWindows>) -> Option<CapturedLocation> {
     let deadline = Instant::now() + timeout;
     let mut owned_sw: Option<IShellWindows> = None;
+    let mut finder = BrowserPoll::new(cabinet, None, 0);
     loop {
         if unsafe { !IsWindow(Some(cabinet)).as_bool() } {
             return None;
@@ -1308,7 +1383,7 @@ fn wait_for_location(cabinet: HWND, timeout: Duration, cached_sw: Option<&IShell
             }
         };
         if let Some(sw) = sw_ref {
-            if let Some(browser) = find_shell_browser_in(sw, cabinet, None) {
+            if let Some(browser) = finder.poll(sw) {
                 if let Some(loc) = capture_browser_location(&browser) {
                     return Some(loc);
                 }
@@ -1336,14 +1411,17 @@ fn wait_for_new_tab_child(primary: HWND, before: &[HWND], timeout: Duration) -> 
     }
 }
 
+/// `known`: how many windows were registered before the tab was opened (0 when not known).
 fn wait_for_tab_browser(
     primary: HWND,
     tab_hwnd: HWND,
+    known: i32,
     timeout: Duration,
     cached_sw: Option<&IShellWindows>,
 ) -> Option<IShellBrowser> {
     let deadline = Instant::now() + timeout;
     let mut owned_sw: Option<IShellWindows> = None;
+    let mut finder = BrowserPoll::new(primary, Some(tab_hwnd), known);
     loop {
         let sw_ref = match cached_sw {
             Some(sw) => Some(sw),
@@ -1355,7 +1433,7 @@ fn wait_for_tab_browser(
             }
         };
         if let Some(sw) = sw_ref {
-            if let Some(b) = find_shell_browser_in(sw, primary, Some(tab_hwnd)) {
+            if let Some(b) = finder.poll(sw) {
                 // Ensure its active shell view is ready before calling BrowseObject.
                 if unsafe { b.QueryActiveShellView().is_ok() } {
                     return Some(b);
@@ -1800,10 +1878,11 @@ fn enum_primary_tab_browsers(sw: &IShellWindows, primary: HWND) -> Vec<(HWND, us
     out
 }
 
-/// The tabs of the main window and the folder each one shows.
+/// The tabs of the main window and the folder each one shows (asked of Explorer only for a tab
+/// whose title could be the folder looked for).
 struct PrimaryTabs {
     active: Option<HWND>,
-    entries: Vec<(HWND, usize, IShellBrowser, Option<OwnedPidl>)>,
+    entries: Vec<(HWND, usize, IShellBrowser, std::cell::OnceCell<Option<OwnedPidl>>)>,
 }
 
 fn read_primary_tabs(primary: HWND, cached_sw: Option<&IShellWindows>) -> Option<PrimaryTabs> {
@@ -1817,10 +1896,7 @@ fn read_primary_tabs(primary: HWND, cached_sw: Option<&IShellWindows>) -> Option
     };
     let entries = enum_primary_tab_browsers(sw, primary)
         .into_iter()
-        .map(|(tab, idx, browser)| {
-            let folder = capture_browser_folder(&browser);
-            (tab, idx, browser, folder)
-        })
+        .map(|(tab, idx, browser)| (tab, idx, browser, std::cell::OnceCell::new()))
         .collect();
     Some(PrimaryTabs { active: active_tab_child(primary), entries })
 }
@@ -1832,14 +1908,24 @@ fn find_matching_tab(tabs: &PrimaryTabs, target: &OwnedPidl, check_all_tabs: boo
         let name = if display_name.is_empty() { util::window_text(tab) } else { display_name.clone() };
         TabMatch { tab_hwnd: tab, index, name }
     };
-    let matches = |folder: &Option<OwnedPidl>| folder.as_ref().is_some_and(|f| key.matches(f));
+    // A tab is titled with its folder's name: only a tab with that title (or none yet) can show
+    // the folder, so only those are asked for their folder.
+    let could_be = |tab: HWND| {
+        display_name.is_empty() || {
+            let title = util::window_text(tab);
+            title.is_empty() || title.eq_ignore_ascii_case(&display_name)
+        }
+    };
+    let matches = |e: &(HWND, usize, IShellBrowser, std::cell::OnceCell<Option<OwnedPidl>>)| {
+        could_be(e.0) && e.3.get_or_init(|| capture_browser_folder(&e.2)).as_ref().is_some_and(|f| key.matches(f))
+    };
     // The active tab first, then (when asked) every other tab.
     let active = tabs.entries.iter().find(|e| Some(e.0) == tabs.active);
     let others = tabs.entries.iter().filter(|e| check_all_tabs && Some(e.0) != tabs.active);
     active
         .into_iter()
         .chain(others)
-        .find(|e| unsafe { IsWindow(Some(e.0)).as_bool() } && matches(&e.3))
+        .find(|e| unsafe { IsWindow(Some(e.0)).as_bool() } && matches(e))
         .map(|e| (make_match(e.0, e.1), e.2.clone()))
 }
 
@@ -1927,12 +2013,14 @@ fn open_location_in_primary(
             true
         }
         MergePlan::OpenNewTab => {
+            // Windows registered before the new tab: none of them is it.
+            let known = cached_sw.and_then(|sw| unsafe { sw.Count().ok() }).unwrap_or(0);
             let new_tab = open_blank_tab(primary);
             let Some(tab_hwnd) = new_tab else {
                 return false; // Keep secondary open rather than losing the user's folder.
             };
 
-            let Some(browser) = wait_for_tab_browser(primary, tab_hwnd, Duration::from_millis(1800), cached_sw) else {
+            let Some(browser) = wait_for_tab_browser(primary, tab_hwnd, known, Duration::from_millis(1800), cached_sw) else {
                 unsafe {
                     let _ = PostMessageW(Some(tab_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
@@ -2244,6 +2332,7 @@ fn wait_for_new_window(
     let mut owned_sw: Option<IShellWindows> = None;
     let mut found: Option<(CapturedLocation, Instant)> = None;
     let mut source_tabs: Option<Option<PrimaryTabs>> = None;
+    let mut finder = BrowserPoll::new(secondary, None, 0);
     loop {
         let quiet = quiet_until.is_some_and(|t| Instant::now() < t);
         if unsafe { !IsWindow(Some(secondary)).as_bool() } {
@@ -2267,7 +2356,7 @@ fn wait_for_new_window(
                     owned_sw.as_ref()
                 }
             };
-            if let Some(loc) = sw.and_then(|sw| find_shell_browser_in(sw, secondary, None)).and_then(|b| capture_browser_location(&b)) {
+            if let Some(loc) = sw.and_then(|sw| finder.poll(sw)).and_then(|b| capture_browser_location(&b)) {
                 found = Some((loc, Instant::now()));
             }
         }
@@ -2408,11 +2497,15 @@ fn merge_window(
         s.suppress(sec_raw, now, Duration::from_secs(4));
         s.suppress(primary_raw, now, Duration::from_secs(4));
     }
+    let prof_begin = crate::prof::Scope::new("xt_begin", 0, 0);
     let mut handoff = Handoff::begin(primary, secondary, cached_sw, source.is_none());
+    drop(prof_begin);
     let source_is_primary = source.filter(|&(src, _)| src == primary).map(|_| primary);
     let watch = source.zip(handoff.home).map(|((src, before), home)| TearOutWatch::start(secondary, home, src, before));
+    let prof_wait = crate::prof::Scope::new("xt_wait", 0, 0);
     let waited = wait_for_new_window(secondary, source, watch.as_ref(), source_is_primary, cached_sw);
     let waited = if watch.is_some_and(TearOutWatch::finish) { NewWindow::TornOut } else { waited };
+    drop(prof_wait);
     let src = match waited {
         NewWindow::Folder(loc) => loc,
         NewWindow::TornOut => {
@@ -2453,7 +2546,10 @@ fn merge_window(
     // Not a dragged-out tab after all: take the window off the screen now.
     handoff.move_off_screen();
     handoff.park();
+    let prof_open = crate::prof::Scope::new("xt_open", 0, 0);
     let merged = open_location_in_primary(primary, &src, true, Some(secondary), handoff.tabs.as_ref(), cached_sw);
+    drop(prof_open);
+    let _prof_rest = crate::prof::Scope::new("xt_close", 0, 0);
     if merged {
         if unsafe { IsWindow(Some(secondary)).as_bool() } {
             close_cabinet_completely(secondary);
