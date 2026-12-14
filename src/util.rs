@@ -1004,6 +1004,98 @@ pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
 thread_local! {
     /// App windows already checked by [`fit_new_window`].
     static FIT_SEEN: std::cell::RefCell<std::collections::HashSet<isize>> = Default::default();
+    /// Oversized windows whose app was busy when checked: when it first was, and last checked.
+    static FIT_BUSY: std::cell::RefCell<std::collections::HashMap<isize, (Instant, Instant)>> = Default::default();
+}
+
+/// How long an oversized window of a busy app keeps being checked (once a second). Once
+/// Windows flags the app as hung (after 5 s) a check costs nothing (no waiting for it).
+const FIT_BUSY_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+const FIT_BUSY_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// Whether a busy app's window was checked less than [`FIT_BUSY_EVERY`] ago: the Dock
+/// refreshes often, and each check of a busy app waits up to [`ANSWER_MS`] for it.
+fn fit_checked_recently(key: isize) -> bool {
+    FIT_BUSY.with(|b| b.borrow().get(&key).is_some_and(|&(_, last)| last.elapsed() < FIT_BUSY_EVERY))
+}
+
+thread_local! {
+    /// Windows just restored from minimized, to check once their restore animation is over.
+    static FIT_RESTORED: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Windows found mid-animation (not at their own size), and since when.
+    static FIT_ANIM: std::cell::RefCell<std::collections::HashMap<isize, Instant>> = Default::default();
+}
+
+/// How long a window not at its own size is taken to be animating before it is checked anyway.
+const FIT_ANIM_WAIT: Duration = Duration::from_secs(2);
+
+/// A window was destroyed: forget it, as Windows reuses window handles for new windows
+/// (a new window with a remembered handle would never be checked).
+pub fn fit_forget(h: HWND) {
+    let key = h.0 as isize;
+    FIT_SEEN.with(|s| s.borrow_mut().remove(&key));
+    FIT_BUSY.with(|b| b.borrow_mut().remove(&key));
+    FIT_ANIM.with(|t| t.borrow_mut().remove(&key));
+}
+
+/// A window was restored from minimized: check it with [`fit_new_window`] once Windows has
+/// finished restoring it (its rect is mid-animation, and tiny, when the event arrives).
+pub fn fit_restored_window(h: HWND) {
+    let key = h.0 as isize;
+    if FIT_SEEN.with(|s| s.borrow().contains(&key)) {
+        return; // already checked when it was first shown
+    }
+    let first = FIT_RESTORED.with(|v| {
+        let mut v = v.borrow_mut();
+        if !v.contains(&key) {
+            v.push(key);
+        }
+        v.len() == 1
+    });
+    if !first {
+        return; // the timer is already set
+    }
+    unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
+        let _ = KillTimer(None, id);
+        for k in FIT_RESTORED.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+            fit_new_window(HWND(k as *mut _));
+        }
+    }
+    unsafe {
+        SetTimer(None, 0, 400, Some(tick));
+    }
+}
+
+/// Check a busy app's oversized window again in a second, for up to [`FIT_BUSY_FOR`].
+fn fit_later(h: HWND) {
+    let key = h.0 as isize;
+    let now = Instant::now();
+    let again = FIT_BUSY.with(|b| {
+        let mut b = b.borrow_mut();
+        let e = b.entry(key).or_insert((now, now));
+        e.1 = now;
+        now.duration_since(e.0) < FIT_BUSY_FOR
+    });
+    if !again {
+        FIT_BUSY.with(|b| b.borrow_mut().remove(&key));
+        return;
+    }
+    FIT_SEEN.with(|s| s.borrow_mut().remove(&key));
+    unsafe extern "system" fn tick(_: HWND, _: u32, id: usize, _: u32) {
+        let _ = KillTimer(None, id);
+        let keys: Vec<isize> = FIT_BUSY.with(|b| b.borrow().keys().copied().collect());
+        for k in keys {
+            let h = HWND(k as *mut _);
+            if !IsWindow(Some(h)).as_bool() {
+                FIT_BUSY.with(|b| b.borrow_mut().remove(&k));
+                continue;
+            }
+            fit_new_window(h);
+        }
+    }
+    unsafe {
+        SetTimer(None, 0, 1000, Some(tick));
+    }
 }
 
 /// Where to put a window's visible frame so it fits the screen space left by the bars, or
@@ -1034,12 +1126,28 @@ pub fn fit_new_window(h: HWND) {
         return;
     }
     let key = h.0 as isize;
-    if FIT_SEEN.with(|s| s.borrow().contains(&key)) {
+    if FIT_SEEN.with(|s| s.borrow().contains(&key)) || fit_checked_recently(key) {
         return;
     }
     unsafe {
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || is_cloaked(h) {
             return; // check again once it is shown
+        }
+        // Mid restore / minimize animation the rect is not the window's own size: wait.
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut now = RECT::default();
+        if !IsZoomed(h).as_bool() && GetWindowPlacement(h, &mut wp).is_ok() && GetWindowRect(h, &mut now).is_ok() {
+            let n = wp.rcNormalPosition;
+            let off = ((now.right - now.left) - (n.right - n.left)).abs().max(((now.bottom - now.top) - (n.bottom - n.top)).abs());
+            // (a snapped window keeps a different size for good: check it after a while)
+            if off > 4 {
+                let since = FIT_ANIM.with(|t| *t.borrow_mut().entry(key).or_insert_with(Instant::now));
+                if since.elapsed() < FIT_ANIM_WAIT {
+                    fit_restored_window(h);
+                    return;
+                }
+            }
+            FIT_ANIM.with(|t| t.borrow_mut().remove(&key));
         }
         FIT_SEEN.with(|s| {
             let mut s = s.borrow_mut();
@@ -1075,8 +1183,10 @@ pub fn fit_new_window(h: HWND) {
         let Some(f) = fitted_frame(&frame, &mi.rcWork) else { return };
         // a busy app would block WinDock in SetWindowPos (it waits for the app's answer)
         if !answers(h) {
+            fit_later(h);
             return;
         }
+        FIT_BUSY.with(|b| b.borrow_mut().remove(&key));
         // Place the window so its visible frame lands on `f`. The invisible borders may only
         // be reported right once the window is on screen, so check and correct once.
         for _ in 0..2 {

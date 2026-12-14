@@ -2488,6 +2488,13 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
         return;
     }
+    if event == EVENT_SYSTEM_MINIMIZEEND {
+        util::fit_restored_window(hwnd);
+        return;
+    }
+    if event == EVENT_OBJECT_DESTROY && id_object == OBJID_WINDOW.0 && id_child == 0 {
+        util::fit_forget(hwnd);
+    }
     if event == EVENT_OBJECT_NAMECHANGE {
         if hwnd == GetForegroundWindow() {
             crate::menubar::request_title_refresh();
@@ -2571,6 +2578,8 @@ fn install_hooks() {
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             // a window dragged to another monitor moves to that monitor's dock
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            // a window first shown by restoring it from minimized: fit it if too big
+            (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
         ];
         HOOKS.with(|hooks| {
             let mut hooks = hooks.borrow_mut();
