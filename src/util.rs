@@ -869,6 +869,9 @@ pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
         return;
     }
     std::thread::spawn(move || unsafe {
+        if opens_in_helper(&verb, &path, args.as_deref()) && spawn_open_item_helper(&path) {
+            return;
+        }
         use windows::Win32::System::Com::*;
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -887,6 +890,53 @@ pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
             CoUninitialize();
         }
     });
+}
+
+const OPEN_ITEM_FLAG: &str = "--open-item";
+
+/// Opening a `shell:AppsFolder\<app>` item leaves ~20 registry-key handles of the item's verb menu
+/// open in the shell's code of the calling process, on every launch, whatever thread or flags are
+/// used: WinDock grew by hundreds of handles and megabytes over a day of Dock clicks. Such items
+/// are opened by a short-lived `windock.exe --open-item <path>` instead, which takes the leak
+/// with it when it exits. Plain programs and files leak nothing and still open in-process.
+fn opens_in_helper(verb: &str, path: &str, args: Option<&str>) -> bool {
+    const PREFIX: &str = "shell:appsfolder\\";
+    verb.eq_ignore_ascii_case("open")
+        && args.is_none()
+        && path.len() > PREFIX.len()
+        && path.is_char_boundary(PREFIX.len())
+        && path[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+}
+
+fn spawn_open_item_helper(path: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    std::process::Command::new(exe).arg(OPEN_ITEM_FLAG).arg(path).spawn().is_ok()
+}
+
+/// The item to open when this process was started as the `--open-item` helper.
+pub fn parse_open_item_arg(args: &[String]) -> Option<&str> {
+    let at = args.iter().position(|a| a == OPEN_ITEM_FLAG)?;
+    args.get(at + 1).map(String::as_str).filter(|p| !p.is_empty())
+}
+
+/// The helper side: open `path` as a Dock click would, returning once the shell has done it.
+pub fn run_open_item(path: &str) -> bool {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let file = wide(path);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: windows::core::w!("open"),
+            lpFile: PCWSTR(file.as_ptr()),
+            nShow: crate::elevation::launch_show_cmd().0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut info).is_ok()
+    }
 }
 
 /// Open File Explorer with `path` selected.
@@ -1384,6 +1434,23 @@ pub fn appbar_remove(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_folder_items_are_opened_by_a_helper_process() {
+        assert!(opens_in_helper("open", r"shell:AppsFolder\Microsoft.Windows.Explorer", None));
+        assert!(opens_in_helper("open", r"Shell:appsfolder\{6D809377-6AF0-444B-8957-A3773F02200E}\My App\app.exe", None));
+        // everything else is launched in-process as before
+        assert!(!opens_in_helper("open", r"shell:AppsFolder\x", Some("--flag")));
+        assert!(!opens_in_helper("runas", r"shell:AppsFolder\x", None));
+        assert!(!opens_in_helper("open", r"C:\Program Files\App\app.exe", None));
+        assert!(!opens_in_helper("open", r"shell:AppsFolder\", None));
+
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = args(&["windock.exe", "--open-item", r"shell:AppsFolder\{6D809377-6AF0-444B-8957-A3773F02200E}\My App\app.exe"]);
+        assert_eq!(parse_open_item_arg(&a), Some(r"shell:AppsFolder\{6D809377-6AF0-444B-8957-A3773F02200E}\My App\app.exe"));
+        assert_eq!(parse_open_item_arg(&args(&["windock.exe", "--open-item"])), None);
+        assert_eq!(parse_open_item_arg(&args(&["windock.exe", "--settings"])), None);
+    }
 
     #[test]
     fn windows_too_big_for_the_free_space_are_fitted_into_it() {
