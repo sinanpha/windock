@@ -46,6 +46,51 @@ fn ensure() -> Option<HWND> {
     })
 }
 
+/// Most lines a tooltip shows (a tray tip is at most 127 characters).
+const MAX_LINES: usize = 6;
+
+/// Break `text` into lines at most `max_w` wide (as `width` measures them): at its own line
+/// breaks, then between words; a word too wide on its own is cut by `fit`. At most `max_lines`
+/// lines, the last one ending in "…" when text was left out.
+fn wrap_lines(text: &str, max_w: f32, max_lines: usize, width: impl Fn(&str) -> f32, fit: impl Fn(&str) -> String) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cut = false;
+    'paras: for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if width(&cand) <= max_w {
+                line = cand;
+                continue;
+            }
+            if !line.is_empty() {
+                if out.len() == max_lines {
+                    cut = true;
+                    break 'paras;
+                }
+                out.push(std::mem::take(&mut line));
+            }
+            line = if width(word) <= max_w { word.to_string() } else { fit(word) };
+        }
+        if out.len() == max_lines {
+            cut = !line.is_empty();
+            break;
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    if cut {
+        if let Some(last) = out.last_mut() {
+            *last = fit(&format!("{} …", last.trim_end_matches('…')));
+            if !last.ends_with('…') {
+                last.push('…');
+            }
+        }
+    }
+    out
+}
+
 fn max_tooltip_text_width(mon_w: i32, scale: f32) -> f32 {
     let pad = 20.0 * scale;
     let by_scale = 340.0 * scale;
@@ -63,11 +108,13 @@ pub fn show(text: &str, x: i32, y: i32, scale: f32) {
         let fs = 12.5 * scale;
         let (mon, _) = util::monitor_at(POINT { x, y });
         let max_text_w = max_tooltip_text_width(mon.right - mon.left, scale);
-        let lines: Vec<String> = text
-            .lines()
-            .take(4)
-            .map(|l| gfx::fit_text(&fonts.regular, fs, l, max_text_w))
-            .collect();
+        let lines = wrap_lines(
+            text,
+            max_text_w,
+            MAX_LINES,
+            |s| gfx::text_width(&fonts.regular, fs, s),
+            |s| gfx::fit_text(&fonts.regular, fs, s, max_text_w),
+        );
         if lines.is_empty() {
             return;
         }
@@ -126,6 +173,28 @@ pub fn hide() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One unit per character; `fit` keeps what fits and adds "…".
+    fn wrap(text: &str, max_w: f32, max_lines: usize) -> Vec<String> {
+        let fit = |s: &str| {
+            let n = (max_w as usize).saturating_sub(1);
+            if s.chars().count() <= max_w as usize { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+        };
+        wrap_lines(text, max_w, max_lines, |s| s.chars().count() as f32, fit)
+    }
+
+    #[test]
+    fn long_tooltips_wrap_between_words_instead_of_being_cut() {
+        assert_eq!(wrap("Google Drive", 20.0, 6), vec!["Google Drive"]);
+        assert_eq!(wrap("one two three four five", 10.0, 6), vec!["one two", "three four", "five"]);
+        // the app's own line breaks are kept, each line wrapped on its own
+        assert_eq!(wrap("Drive\nUp to date and synced", 12.0, 6), vec!["Drive", "Up to date", "and synced"]);
+        // a word too long for a line is cut
+        assert_eq!(wrap("a verylongwordindeed b", 8.0, 6), vec!["a", "verylon…", "b"]);
+        // too many lines: the last one shown ends in "…"
+        assert_eq!(wrap("aa bb cc dd ee", 2.0, 2), vec!["aa", "b…"]);
+        assert!(wrap("", 10.0, 6).is_empty());
+    }
 
     #[test]
     fn tooltip_max_width_clamps_for_narrow_and_wide_monitors() {

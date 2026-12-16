@@ -318,6 +318,50 @@ impl Surface {
         PixmapMut::from_bytes(bytes, w, h)
     }
 
+    /// Redraw only the columns `c0..c1` of an already presented frame and push just them to the
+    /// layered window: they are cleared, drawn by `draw` (which must stay inside them) and sent
+    /// as the dirty rectangle. The rest of the frame (already BGRA) is left as it is.
+    fn patch_columns(&mut self, hwnd: HWND, x: i32, y: i32, c0: i32, c1: i32, draw: impl FnOnce(&mut PixmapMut<'_>)) -> bool {
+        let (w, h) = (self.w, self.h);
+        let (c0, c1) = (c0.clamp(0, w), c1.clamp(0, w));
+        if c0 >= c1 {
+            return false;
+        }
+        let stride = w as usize * 4;
+        let span = c0 as usize * 4..c1 as usize * 4;
+        {
+            let bytes = self.bytes_mut();
+            for row in bytes.chunks_exact_mut(stride) {
+                row[span.clone()].fill(0);
+            }
+            let Some(mut pm) = PixmapMut::from_bytes(bytes, w as u32, h as u32) else { return false };
+            draw(&mut pm);
+            for row in bytes.chunks_exact_mut(stride) {
+                swap_rgba_bgra_inplace(&mut row[span.clone()]);
+            }
+        }
+        unsafe {
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+            let pt = POINT { x, y };
+            let sz = SIZE { cx: w, cy: h };
+            let src_pt = POINT { x: 0, y: 0 };
+            let dirty = RECT { left: c0, top: 0, right: c1, bottom: h };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: HDC::default(),
+                pptDst: &pt,
+                psize: &sz,
+                hdcSrc: self.memdc,
+                pptSrc: &src_pt,
+                crKey: COLORREF(0),
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &dirty,
+            };
+            UpdateLayeredWindowIndirect(hwnd, &info).as_bool()
+        }
+    }
+
     /// Swap the rendered RGBA DIB to BGRA in place and push it to the layered window.
     fn present_inplace(&mut self, hwnd: HWND, x: i32, y: i32, dump_dir: Option<&str>) {
         let (w, h) = (self.w, self.h);
@@ -381,6 +425,15 @@ impl Canvas {
         if let Some(s) = self.surface.as_mut() {
             let dump = DUMP_DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref();
             s.present_inplace(hwnd, x, y, dump);
+        }
+    }
+
+    /// Redraw only columns `c0..c1` of the last presented `w` x `h` frame (see
+    /// [`Surface::patch_columns`]). False when there is no such frame: render it all instead.
+    pub fn patch_columns(&mut self, hwnd: HWND, x: i32, y: i32, size: (i32, i32), cols: (i32, i32), draw: impl FnOnce(&mut PixmapMut<'_>)) -> bool {
+        match self.surface.as_mut() {
+            Some(s) if (s.w, s.h) == size => s.patch_columns(hwnd, x, y, cols.0, cols.1, draw),
+            _ => false,
         }
     }
 

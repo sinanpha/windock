@@ -721,6 +721,41 @@ impl MenuBar {
         self.canvas.present(self.hwnd, self.mon.left, self.mon.top);
     }
 
+    /// Redraw just the slots of tray icons whose image changed (an app animating its icon, Task
+    /// Manager's CPU meter every second) instead of the whole bar. False when that can't be done
+    /// (an icon is being dragged, a changed icon has no slot on this bar, nothing drawn yet):
+    /// render it all then.
+    fn redraw_tray_icons(&mut self, changed: &[usize]) -> bool {
+        if self.hidden || changed.is_empty() || self.tray_drag.as_ref().is_some_and(|d| d.active) || self.drawer_drag.is_some() {
+            return false;
+        }
+        let s = self.scale;
+        let hf = self.h as f32;
+        let isz = (self.tray_icon_px() * s).min(hf - 8.0 * s).round();
+        for &i in changed {
+            let (Some((a, b)), Some(Some(img))) = (self.hit_range(Hit::Tray(i)), self.tray.get(i).map(|t| t.1.clone())) else {
+                return false;
+            };
+            let (c0, c1) = (a.floor() as i32, b.ceil() as i32);
+            let hover = self.hover == Some(Hit::Tray(i));
+            let opacity = self.cfg.menubar_opacity;
+            let ok = self.canvas.patch_columns(self.hwnd, self.mon.left, self.mon.top, (self.w, self.h), (c0, c1), |pm| {
+                // as render() draws it: bar background, bottom line, hover, icon
+                let cw = (c1 - c0) as f32;
+                gfx::fill_rect(pm, c0 as f32, 0.0, cw, hf, [20, 20, 24, opacity]);
+                gfx::fill_rect(pm, c0 as f32, hf - 1.0, cw, 1.0, [255, 255, 255, 16]);
+                if hover {
+                    gfx::fill_rrect(pm, a, 3.0 * s, b - a, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 42]);
+                }
+                gfx::draw_image(pm, &img, (a + ((b - a) - isz) / 2.0).round(), ((hf - isz) / 2.0).round(), isz, 1.0);
+            });
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
     fn check_fullscreen(&mut self) {
         let fs = util::foreground_is_fullscreen(&self.mon);
         if fs != self.hidden {
@@ -1324,12 +1359,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let keys_changed = new.len() != b.tray.len()
                     || ov_count != b.overflow_count
                     || new.iter().zip(&b.tray).any(|(a, c)| a.0 != c.0);
-                let icons_changed = keys_changed
-                    || new.iter().zip(&b.tray).any(|(a, c)| !opt_rc_eq(&a.1, &c.1));
+                // Only some icons' images changed: redraw just those.
+                let changed: Vec<usize> =
+                    if keys_changed { vec![] } else { new.iter().zip(&b.tray).enumerate().filter(|(_, (a, c))| !opt_rc_eq(&a.1, &c.1)).map(|(i, _)| i).collect() };
                 list_changed |= keys_changed;
                 b.tray = new.clone();
                 b.overflow_count = ov_count;
-                if icons_changed {
+                if keys_changed || (!changed.is_empty() && !b.redraw_tray_icons(&changed)) {
                     b.render();
                 }
             });
