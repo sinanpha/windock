@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, OnceLock};
 
 use tiny_skia::Pixmap;
@@ -208,11 +208,29 @@ static REBROADCASTS_LEFT: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 
 /// Apps find "the taskbar" with FindWindow(Shell_TrayWnd): be the first one, above Explorer's,
 /// or their tray icons, badges and progress go to Explorer instead.
-fn take_first_place(hwnd: HWND) {
+/// Returns whether Explorer's was first (and so had to be passed).
+fn take_first_place(hwnd: HWND) -> bool {
     unsafe {
         if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(hwnd) {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            return true;
         }
+        false
+    }
+}
+
+/// Explorer's taskbar was found before ours at some point since the last check: an app that
+/// started then (Explorer's taskbar comes first for a second or more, e.g. while the Start menu
+/// opens) gave its tray icon to Explorer, so it is missing here.
+static PASSED_BY_EXPLORER: AtomicBool = AtomicBool::new(false);
+
+/// Whether to ask every app to add its tray icons again: once we are first again after
+/// Explorer's taskbar was. Returns the new "passed" state as well.
+fn re_add_icons_now(was_passed: bool, passed_now: bool) -> (bool, bool) {
+    if passed_now {
+        (false, true) // wait until we are first again, or the app would give it to Explorer again
+    } else {
+        (was_passed, false)
     }
 }
 
@@ -663,7 +681,12 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_TIMER if wp.0 == T_FIRST => {
-            take_first_place(hwnd);
+            let passed_now = take_first_place(hwnd);
+            let (re_add, passed) = re_add_icons_now(PASSED_BY_EXPLORER.load(Ordering::Relaxed), passed_now);
+            PASSED_BY_EXPLORER.store(passed, Ordering::Relaxed);
+            if re_add {
+                broadcast_taskbar_created(crate::taskbar_created_msg());
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1053,6 +1076,17 @@ pub fn click(key: TrayKey, kind: Click, anchor: POINT) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tray_icons_are_asked_for_again_once_we_are_first_after_explorer_was() {
+        // Explorer's taskbar first now: don't ask yet (the icons would go to Explorer again)
+        assert_eq!(re_add_icons_now(false, true), (false, true));
+        assert_eq!(re_add_icons_now(true, true), (false, true));
+        // first again after Explorer was: ask once
+        assert_eq!(re_add_icons_now(true, false), (true, false));
+        // always first: never ask
+        assert_eq!(re_add_icons_now(false, false), (false, false));
+    }
+
     #[test]
     fn dragging_a_tray_icon_saves_the_shown_order_with_it_moved() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
