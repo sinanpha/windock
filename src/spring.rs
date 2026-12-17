@@ -60,6 +60,27 @@ impl<T: Copy + PartialEq> Spring<T> {
     }
 }
 
+/// Tells a real drag & drop from a merely held mouse button (selecting text, scrolling, drawing,
+/// a right-button hold). During an OLE drag the source captures the mouse with a hidden window
+/// (`CLIPBRDWNDCLASS`); any other held button is captured by a visible window or by nothing.
+/// The drag stays a drag until every button is up: once a window is raised for it, the
+/// foreground thread no longer holds the capture.
+#[derive(Debug, Default)]
+pub struct DragWatch {
+    drag: bool,
+}
+
+impl DragWatch {
+    pub fn update(&mut self, button_down: bool, hidden_capture: bool) -> bool {
+        if !button_down {
+            self.drag = false;
+        } else if hidden_capture {
+            self.drag = true;
+        }
+        self.drag
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +134,26 @@ mod tests {
         assert_eq!(s.poll(PICK_MS + 50, true, Some(b)), None);
         assert_eq!(s.poll(2 * PICK_MS + 50, true, Some(b)), Some(b));
         assert!(PICK_MS < SPRING_MS);
+    }
+
+    #[test]
+    fn a_held_button_without_a_drag_never_counts() {
+        // selecting text, scrolling, drawing or a right-button hold: the mouse is captured by
+        // a visible window (or nothing), never by OLE's hidden drag window
+        let mut w = DragWatch::default();
+        assert!(!w.update(true, false));
+        assert!(!w.update(true, false));
+        assert!(!w.update(false, false));
+    }
+
+    #[test]
+    fn a_drag_counts_from_its_hidden_capture_until_every_button_is_released() {
+        let mut w = DragWatch::default();
+        assert!(!w.update(true, false), "pressed, not dragging yet");
+        assert!(w.update(true, true), "OLE drag started");
+        // once a window was raised the foreground thread no longer holds the capture
+        assert!(w.update(true, false), "still the same drag");
+        assert!(!w.update(false, false), "dropped");
+        assert!(!w.update(true, false), "a new press starts undecided");
     }
 }

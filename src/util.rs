@@ -337,9 +337,9 @@ fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// The foreground window is being moved or resized by the mouse (its button is held for that,
-/// not for a drag & drop).
-pub fn foreground_in_move_size() -> bool {
+/// The foreground app holds the mouse with a hidden window: OLE's drag & drop tracker, so a
+/// drag (a file, an image, text…) is under way rather than a selection or a window move.
+pub fn foreground_drag_capture() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -347,7 +347,7 @@ pub fn foreground_in_move_size() -> bool {
         }
         let tid = GetWindowThreadProcessId(fg, None);
         let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        GetGUIThreadInfo(tid, &mut gti).is_ok() && (gti.flags.0 & GUI_INMOVESIZE.0) != 0
+        GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndCapture.is_invalid() && !IsWindowVisible(gti.hwndCapture).as_bool()
     }
 }
 

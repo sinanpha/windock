@@ -141,6 +141,9 @@ struct Dock {
     /// Files being dragged over the dock (from Explorer…).
     file_drag: Option<FileDrag>,
     spring: crate::spring::Spring,
+    drag_watch: crate::spring::DragWatch,
+    /// A drag from another app is under way (as of the last spring poll).
+    other_drag: bool,
     /// Timer running for an "indeterminate" progress bar animation.
     progress_anim: bool,
     // last layout: (x, y, size) per entry, panel rect, separator x
@@ -634,7 +637,7 @@ impl Dock {
 
     /// Tell the preview popup which app (if any) the mouse is over.
     fn update_preview(&self) {
-        if previews_shown(self.cfg.window_previews, self.drag.is_some(), self.file_drag.is_some(), self.dragging_from_other_app()) {
+        if previews_shown(self.cfg.window_previews, self.drag.is_some(), self.file_drag.is_some(), self.other_drag) {
             if let Some(t) = self.hovered.and_then(|i| self.preview_target(i)) {
                 preview::hover(t);
                 return;
@@ -694,13 +697,12 @@ impl Dock {
         hint
     }
 
-    fn dragging_from_other_app(&self) -> bool {
-        drag_from_other_app(
-            util::any_mouse_button_down(),
-            self.pressed.is_some(),
-            self.drag.is_some(),
-            util::foreground_in_move_size,
-        )
+    /// Updates and returns `other_drag` (read by `update_preview` between polls).
+    fn dragging_from_other_app(&mut self) -> bool {
+        let down = util::any_mouse_button_down();
+        let drag = self.drag_watch.update(down, down && util::foreground_drag_capture());
+        self.other_drag = drag_from_other_app(drag, self.pressed.is_some(), self.drag.is_some());
+        self.other_drag
     }
 
     /// Spring-loading poll (`T_SPRING`): a drag from another app resting on a running app's
@@ -1241,11 +1243,11 @@ fn should_render_mousemove(anim_ms: u32, last_render_ms: Option<u128>) -> bool {
     last_render_ms.map(|ms| ms >= 16).unwrap_or(true)
 }
 
-/// A mouse button is held but the press was not WinDock's own (an icon click or icon drag) nor a
-/// window being moved or sized: something is being dragged from another app, e.g. a file from the
+/// A drag & drop is under way (see `spring::DragWatch`) and it is not WinDock's own (an icon
+/// click or icon drag): something is being dragged from another app, e.g. a file from the
 /// desktop. An elevated dock gets no OLE drag events for it, so this is how it notices.
-fn drag_from_other_app(button_down: bool, dock_press: bool, icon_drag: bool, move_size: impl FnOnce() -> bool) -> bool {
-    button_down && !dock_press && !icon_drag && !move_size()
+fn drag_from_other_app(drag: bool, dock_press: bool, icon_drag: bool) -> bool {
+    drag && !dock_press && !icon_drag
 }
 
 /// Whether hovering an icon may open the window preview. Never during a drag: the popup would
@@ -2685,6 +2687,8 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
             notified: Default::default(),
             file_drag: None,
             spring: Default::default(),
+            drag_watch: Default::default(),
+            other_drag: false,
             progress_anim: false,
             layout: vec![],
             panel: (0.0, 0.0, 0.0, 0.0),
@@ -2791,12 +2795,11 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_from_another_app_is_a_held_button_that_did_not_start_on_the_dock() {
-        assert!(drag_from_other_app(true, false, false, || false));
-        assert!(!drag_from_other_app(false, false, false, || false), "no button held");
-        assert!(!drag_from_other_app(true, true, false, || false), "press on a dock icon");
-        assert!(!drag_from_other_app(true, false, true, || false), "dragging a dock icon");
-        assert!(!drag_from_other_app(true, false, false, || true), "moving or sizing a window");
+    fn a_drag_from_another_app_is_a_drag_that_did_not_start_on_the_dock() {
+        assert!(drag_from_other_app(true, false, false));
+        assert!(!drag_from_other_app(false, false, false), "no drag under way");
+        assert!(!drag_from_other_app(true, true, false), "press on a dock icon");
+        assert!(!drag_from_other_app(true, false, true), "dragging a dock icon");
     }
 
     #[test]
