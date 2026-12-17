@@ -144,10 +144,6 @@ fn main() {
         let ok = filedrop::run_activate(&aumid, &files);
         std::process::exit(if ok { 0 } else { 1 });
     }
-    if let Some(item) = util::parse_open_item_arg(&args) {
-        // helper started by the Dock to open a shell:AppsFolder item (see `util::opens_in_helper`)
-        std::process::exit(if util::run_open_item(item) { 0 } else { 1 });
-    }
     if args.iter().any(|a| a == "--quit") {
         // ask a running instance to exit cleanly (restores the taskbar) and wait briefly for exit
         if let Some(h) = find_running_host() {

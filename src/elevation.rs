@@ -185,11 +185,10 @@ fn launcher_tx() -> &'static mpsc::Sender<LaunchJob> {
 }
 
 /// Pre-warm the persistent STA launcher thread and cache `IShellDispatch2` so the very first
-/// click on a Dock icon dispatches immediately without 8 cold COM round-trips.
+/// click on a Dock icon dispatches immediately without 8 cold COM round-trips. Used elevated for
+/// every launch, unelevated for `shell:AppsFolder` items (see `util::launch_verb`).
 pub fn warm_up_launcher() {
-    if is_elevated() {
-        let _ = launcher_tx().send(LaunchJob::WarmUp);
-    }
+    let _ = launcher_tx().send(LaunchJob::WarmUp);
 }
 
 /// Dispatch an unelevated `ShellExecute` on the warm persistent STA launcher thread.
