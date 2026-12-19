@@ -235,6 +235,54 @@ fn remove_now(hwnd: HWND) {
     util::shappbar(ABM_REMOVE, &mut abd);
 }
 
+/// Is the bar's strip still part of its monitor's work area, its reserved space lost?
+/// (Another app bar on the same edge only makes the work area smaller.)
+fn space_lost(edge: u32, mon: RECT, work: RECT, thickness: i32) -> bool {
+    if thickness <= 0 {
+        return false;
+    }
+    if edge == ABE_TOP {
+        work.top < mon.top + thickness
+    } else {
+        work.bottom > mon.bottom - thickness
+    }
+}
+
+/// Claiming a lost space again tells every other app bar too: not more than every 10 s.
+fn reclaim_due(last: Option<Instant>, now: Instant) -> bool {
+    last.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(10))
+}
+
+/// Explorer can drop an app bar's reservation without a word (seen right after it restarted):
+/// maximized windows then cover the bar. Check the bar's monitor's work area (a local call,
+/// no round trip through Explorer) and register and reserve the space again when it is lost.
+pub fn reclaim_if_lost(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
+    thread_local! {
+        static LAST: RefCell<HashMap<isize, Instant>> = Default::default();
+    }
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
+        return;
+    }
+    if mi.rcMonitor != mon || !space_lost(edge, mon, mi.rcWork, thickness) {
+        return;
+    }
+    let now = Instant::now();
+    let due = LAST.with(|m| {
+        let mut m = m.borrow_mut();
+        let due = reclaim_due(m.get(&(hwnd.0 as isize)).copied(), now);
+        if due {
+            m.insert(hwnd.0 as isize, now);
+        }
+        due
+    });
+    if due {
+        register(hwnd);
+        set_pos(hwnd, edge, mon, thickness);
+    }
+}
+
 // ---------------------------------------------------------------- taskbar auto-hide
 
 /// Turn the taskbar's auto-hide on (again), see `taskbar::autohide_now`.
@@ -275,6 +323,33 @@ mod tests {
 
     fn pos(hwnd: isize, thickness: i32) -> Job {
         Job::SetPos { hwnd, edge: 3, mon: (0, 0, 100, 100), thickness }
+    }
+
+    fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn a_bar_whose_strip_is_still_in_the_work_area_lost_its_space() {
+        let mon = rc(2880, 0, 4560, 1050);
+        // the dock's 61 px at the bottom of the second monitor
+        assert!(space_lost(ABE_BOTTOM, mon, rc(2880, 35, 4560, 1050), 61));
+        assert!(!space_lost(ABE_BOTTOM, mon, rc(2880, 35, 4560, 989), 61));
+        // another app bar below ours on the same edge: more is reserved, ours still is
+        assert!(!space_lost(ABE_BOTTOM, mon, rc(2880, 35, 4560, 900), 61));
+        // the menu bar's 35 px at the top
+        assert!(space_lost(ABE_TOP, mon, rc(2880, 0, 4560, 989), 35));
+        assert!(!space_lost(ABE_TOP, mon, rc(2880, 35, 4560, 989), 35));
+        // nothing to reserve (menu bar inside the taskbar's strip)
+        assert!(!space_lost(ABE_TOP, mon, rc(2880, 0, 4560, 989), 0));
+    }
+
+    #[test]
+    fn a_lost_space_is_claimed_again_at_most_every_10_seconds() {
+        let t0 = Instant::now();
+        assert!(reclaim_due(None, t0));
+        assert!(!reclaim_due(Some(t0), t0 + Duration::from_secs(5)));
+        assert!(reclaim_due(Some(t0), t0 + Duration::from_secs(10)));
     }
 
     #[test]

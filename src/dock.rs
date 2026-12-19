@@ -1206,6 +1206,10 @@ impl Dock {
         let fs = util::foreground_is_fullscreen(&self.mon);
         if fs != self.hidden {
             self.hidden = fs;
+            // The menu bars look on their own only when the foreground changes (or every few
+            // seconds): a full-screen window that is not in front (a slide show on the second
+            // monitor, its presenter view on the first) would stay under the menu bar meanwhile.
+            crate::menubar::request_foreground();
             if fs {
                 preview::hide();
                 if self.progress_anim {
@@ -1942,6 +1946,16 @@ pub fn sync_appbar() {
     }
 }
 
+/// Every few seconds: reserve each Dock's space again if Explorer dropped it.
+fn reclaim_lost_space() {
+    let bars: Vec<(HWND, RECT, i32)> = DOCKS.with(|d| {
+        d.borrow().iter().filter(|x| x.cfg.reserve_space).map(|x| (x.hwnd, x.mon, x.appbar_thickness())).collect()
+    });
+    for (h, mon, thickness) in bars {
+        crate::shellq::reclaim_if_lost(h, ABE_BOTTOM, mon, thickness);
+    }
+}
+
 fn sync_appbar_of(hwnd: HWND) {
     let _g = CurrentGuard::enter(hwnd);
     sync_appbar();
@@ -2315,6 +2329,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_TASKBAR => {
                     crate::taskbar::enforce();
                     crate::menubar::recheck_taskbar_strip();
+                    reclaim_lost_space();
+                    crate::menubar::reclaim_lost_space();
                 }
                 T_PROGRESS => {
                     with(|d| d.render());

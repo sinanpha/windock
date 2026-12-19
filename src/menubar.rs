@@ -366,6 +366,21 @@ impl Drop for CurrentGuard {
     }
 }
 
+/// Every few seconds (from the Dock's timer): reserve each menu bar's space again if Explorer
+/// dropped it.
+pub fn reclaim_lost_space() {
+    let bars: Vec<(HWND, RECT, i32)> = BARS.with(|b| {
+        b.borrow()
+            .iter()
+            .filter(|x| x.cfg.reserve_space)
+            .map(|x| (x.hwnd, x.mon, if x.inside_taskbar { 0 } else { x.h }))
+            .collect()
+    });
+    for (h, mon, thickness) in bars {
+        crate::shellq::reclaim_if_lost(h, ABE_TOP, mon, thickness);
+    }
+}
+
 fn sync_appbar_of(hwnd: HWND) {
     let _g = CurrentGuard::enter(hwnd);
     sync_appbar();
