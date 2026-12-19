@@ -179,6 +179,8 @@ thread_local! {
     static CURRENT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     /// Active WinEvent hooks installed while the dock is running (unhooked on destroy).
     static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
+    /// The title-change hook, scoped to the foreground app's process (see `follow_foreground_names`).
+    static NAME_HOOK: std::cell::Cell<(u32, isize)> = const { std::cell::Cell::new((0, 0)) };
     /// Timestamp of the last full `WM_APP_REFRESH` execution (for 50ms leading+trailing debounce).
     static LAST_REFRESH: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -2465,9 +2467,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 // ---------------------------------------------------------------- win event hooks
 
+/// The process to hook title changes in now, if it differs from `hooked`. Never 0 (that hooks
+/// every process: some apps rename objects over a hundred times a second) nor WinDock itself.
+fn name_hook_change(hooked: u32, fg_pid: u32, own_pid: u32) -> Option<u32> {
+    (fg_pid != 0 && fg_pid != own_pid && fg_pid != hooked).then_some(fg_pid)
+}
+
+/// Only the foreground window's title is shown (in the menu bar), so title changes are watched
+/// in the foreground app's process alone instead of system-wide.
+fn follow_foreground_names(fg: HWND) {
+    let mut pid = 0u32;
+    if !fg.is_invalid() {
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    }
+    let (hooked, old) = NAME_HOOK.with(|c| c.get());
+    let Some(pid) = name_hook_change(hooked, pid, std::process::id()) else { return };
+    unsafe {
+        if old != 0 {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(old as *mut _));
+        }
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let h = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(win_event), pid, 0, flags);
+        NAME_HOOK.with(|c| c.set(if h.is_invalid() { (0, 0) } else { (pid, h.0 as isize) }));
+    }
+}
+
+fn unhook_names() {
+    let (_, h) = NAME_HOOK.with(|c| c.replace((0, 0)));
+    if h != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(h as *mut _));
+        }
+    }
+}
+
 unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     let _prof = crate::prof::Scope::new("winevent", event, (id_object == OBJID_WINDOW.0 && id_child == 0) as usize);
     if event == EVENT_SYSTEM_FOREGROUND {
+        follow_foreground_names(hwnd);
         util::observe_start_window_event(hwnd, true, false);
         crate::tray::note_foreground(hwnd);
         util::notify_window_activity();
@@ -2576,13 +2613,13 @@ fn install_hooks() {
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             // a window dragged to another monitor moves to that monitor's dock
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             // a window first shown by restoring it from minimized: fit it if too big
             (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
         ];
+        follow_foreground_names(GetForegroundWindow());
         HOOKS.with(|hooks| {
             let mut hooks = hooks.borrow_mut();
             for (lo, hi) in ranges {
@@ -2735,6 +2772,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
 
 pub fn destroy() {
     preview::hide();
+    unhook_names();
     HOOKS.with(|hooks| {
         for h in hooks.borrow_mut().drain(..) {
             unsafe {
@@ -2808,6 +2846,17 @@ mod tests {
         assert_eq!(spring_action(3, true), SpringAct::Pick);
         // with previews turned off there is nothing to pick from: bring up the frontmost
         assert_eq!(spring_action(3, false), SpringAct::Raise);
+    }
+
+    #[test]
+    fn title_changes_are_followed_only_in_the_foreground_app() {
+        let own = 1;
+        assert_eq!(name_hook_change(0, 100, own), Some(100), "first foreground app");
+        assert_eq!(name_hook_change(100, 100, own), None, "same app: keep the hook");
+        assert_eq!(name_hook_change(100, 200, own), Some(200), "switched app");
+        // pid 0 would hook every process again; WinDock's own windows need no hook
+        assert_eq!(name_hook_change(100, 0, own), None);
+        assert_eq!(name_hook_change(100, own, own), None);
     }
 
     #[test]

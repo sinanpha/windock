@@ -86,6 +86,8 @@ pub struct TrayIcon {
     pub tip: String,
     pub hidden: bool,
     pub icon: Option<Rc<Pixmap>>,
+    /// The HICON `icon` was read from (see `icon_needs_reading`).
+    pub hicon: u32,
     pub exe: String,
 }
 
@@ -412,6 +414,12 @@ fn normalize_tray_pixmap(pm: Pixmap) -> Pixmap {
     }
 }
 
+/// An HICON's pixels never change once it exists, and a destroyed one's handle value is not
+/// handed out again, so an icon only needs reading when the app sends a different handle.
+fn icon_needs_reading(known: u32, new: u32, has_icon: bool) -> bool {
+    new != known || !has_icon
+}
+
 fn pixmap_pixels_equal(a: Option<&Pixmap>, b: Option<&Pixmap>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -443,6 +451,7 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
                             tip: String::new(),
                             hidden: false,
                             icon: None,
+                            hicon: 0,
                             exe,
                         });
                         visual_changed = true;
@@ -482,7 +491,8 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
                 if nid.flags & NIF_ICON != 0 {
                     // For user-hidden tray apps, keep their first icon so Settings can display it,
                     // but skip repeated HICON GDI extraction on subsequent modify ticks.
-                    if !hidden_by_user || t.icon.is_none() {
+                    if (!hidden_by_user || t.icon.is_none()) && icon_needs_reading(t.hicon, nid.hicon, t.icon.is_some()) {
+                        t.hicon = nid.hicon;
                         let next = if nid.hicon != 0 {
                             icons::hicon_to_pixmap(HICON(nid.hicon as usize as *mut _)).map(normalize_tray_pixmap)
                         } else {
@@ -617,7 +627,12 @@ fn forward_copydata_async(real: HWND, wp: WPARAM, cds: &COPYDATASTRUCT) {
 }
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let _prof = crate::prof::Scope::new("tray", msg, if msg == WM_TIMER { wp.0 } else { 0 });
+    let sub = match msg {
+        WM_TIMER => wp.0,
+        WM_COPYDATA if lp.0 != 0 => (*(lp.0 as *const COPYDATASTRUCT)).dwData,
+        _ => 0,
+    };
+    let _prof = crate::prof::Scope::new("tray", msg, sub);
     match msg {
         WM_COPYDATA => {
             // Any process can send this to the (topmost) Shell_TrayWnd: never trust lParam.
@@ -1077,6 +1092,16 @@ pub fn click(key: TrayKey, kind: Click, anchor: POINT) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_icon_handle_already_read_is_not_read_again() {
+        // apps resend the same icon several times a second (e.g. to update the tooltip);
+        // an HICON never changes, so only a new handle needs its pixels read
+        assert!(super::icon_needs_reading(0, 5, false), "first icon");
+        assert!(!super::icon_needs_reading(5, 5, true), "same handle again");
+        assert!(super::icon_needs_reading(5, 6, true), "new handle");
+        assert!(super::icon_needs_reading(5, 5, false), "reading it failed last time");
+    }
+
+    #[test]
     fn tray_icons_are_asked_for_again_once_we_are_first_after_explorer_was() {
         // Explorer's taskbar first now: don't ask yet (the icons would go to Explorer again)
         assert_eq!(re_add_icons_now(false, true), (false, true));
@@ -1150,6 +1175,7 @@ mod tests {
                 tip: "stale".into(),
                 hidden: false,
                 icon: None,
+                hicon: 0,
                 exe: "stale.exe".into(),
             });
         });

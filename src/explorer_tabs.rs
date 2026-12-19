@@ -166,6 +166,59 @@ fn should_forward_fg_to_explorer_worker(is_cabinet: bool, was_cabinet: bool) -> 
     is_cabinet || was_cabinet
 }
 
+/// Processes whose title changes the worker watches: Explorer's (the shell's and, with folders
+/// in a separate process, that one), not every app on the system. 0 = all, until Explorer is known.
+fn name_hook_pids(shell_pid: u32, cabinet_pid: u32) -> Vec<u32> {
+    match (shell_pid, cabinet_pid) {
+        (0, 0) => vec![0],
+        (a, b) if a == b || b == 0 => vec![a],
+        (0, b) => vec![b],
+        (a, b) => vec![a, b],
+    }
+}
+
+thread_local! {
+    /// Title-change hooks of the worker thread, one per watched process.
+    static NAME_HOOKS: std::cell::RefCell<Vec<(u32, HWINEVENTHOOK)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// (Re)hook title changes for the current Explorer processes (worker thread only).
+fn sync_name_hooks() {
+    let want = name_hook_pids(SHELL_PID.load(Ordering::Relaxed), CABINET_PID.load(Ordering::Relaxed));
+    NAME_HOOKS.with(|hooks| {
+        let mut hooks = hooks.borrow_mut();
+        hooks.retain(|&(pid, h)| {
+            let keep = want.contains(&pid);
+            if !keep {
+                unsafe {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+            keep
+        });
+        for pid in want {
+            if hooks.iter().any(|&(p, _)| p == pid) {
+                continue;
+            }
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let h = unsafe { SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(win_event_cb), pid, 0, flags) };
+            if !h.is_invalid() {
+                hooks.push((pid, h));
+            }
+        }
+    });
+}
+
+fn unhook_names() {
+    NAME_HOOKS.with(|hooks| {
+        for (_, h) in hooks.borrow_mut().drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    });
+}
+
 fn refresh_shell_pid() -> u32 {
     unsafe {
         let shell = GetShellWindow();
@@ -486,15 +539,14 @@ fn worker_main() {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
-        let hook_name = SetWinEventHook(
-            EVENT_OBJECT_NAMECHANGE,
-            EVENT_OBJECT_NAMECHANGE,
-            None,
-            Some(win_event_cb),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
+        // folder windows open before WinDock started: their process, for the title hook
+        let cab = FindWindowW(windows::core::w!("CabinetWClass"), PCWSTR::null()).unwrap_or_default();
+        if !cab.is_invalid() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(cab, Some(&mut pid));
+            CABINET_PID.store(pid, Ordering::Relaxed);
+        }
+        sync_name_hooks();
 
         if MERGE_ON_START.swap(false, Ordering::SeqCst) {
             let _ = PostThreadMessageW(tid, WM_MERGE_ALL, WPARAM(0), LPARAM(0));
@@ -583,9 +635,7 @@ fn worker_main() {
         if !hook_fg.is_invalid() {
             let _ = UnhookWinEvent(hook_fg);
         }
-        if !hook_name.is_invalid() {
-            let _ = UnhookWinEvent(hook_name);
-        }
+        unhook_names();
         WORKER_TID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst).ok();
         FG_IS_CABINET.store(false, Ordering::Release);
         WORKER_STATE.store(WORKER_STOPPED, Ordering::SeqCst);
@@ -652,6 +702,7 @@ unsafe extern "system" fn win_event_cb(
             if pid != 0 {
                 CABINET_PID.store(pid, Ordering::Relaxed);
             }
+            sync_name_hooks(); // Explorer may have restarted
             let _ = PostThreadMessageW(tid, WM_MERGE_WINDOW, WPARAM(hwnd.0 as usize), LPARAM(0));
         } else if is_class_w(hwnd, SHELL_TAB_CLASS_W) {
             post_sync_tabs(tid);
@@ -2633,6 +2684,15 @@ fn merge_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_title_changes_are_watched_in_explorer_only() {
+        assert_eq!(name_hook_pids(10, 10), vec![10], "folders in the shell's process");
+        assert_eq!(name_hook_pids(10, 20), vec![10, 20], "folders in a separate process");
+        assert_eq!(name_hook_pids(10, 0), vec![10]);
+        // Explorer not found yet: watch everything, as before, until it shows up
+        assert_eq!(name_hook_pids(0, 0), vec![0]);
+    }
 
     #[test]
     fn bypass_allows_shift_drag_and_multi_tab_windows() {
