@@ -1310,7 +1310,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_APPBAR_RENEW | util::T_APPBAR_RETRY => {
                     let _ = KillTimer(Some(hwnd), wp.0);
                     if with(|b| b.cfg.reserve_space).unwrap_or(false) {
-                        util::appbar_register(hwnd);
+                        crate::shellq::register(hwnd);
                         sync_appbar();
                     }
                 }
@@ -1405,10 +1405,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetTimer(Some(h), T_CLOCK, timer_ms, None);
                     match (old, new) {
                         (false, true) => {
-                            util::appbar_register(h);
+                            crate::shellq::register(h);
                             sync_appbar_of(h);
                         }
-                        (true, false) => util::appbar_remove(h),
+                        (true, false) => crate::shellq::remove(h),
                         _ => sync_appbar_of(h),
                     }
                 }
@@ -1447,6 +1447,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_APP_APPBAR_RETRY => {
+            // Explorer was too busy to reserve the bar's space: register and reserve it again later
+            SetTimer(Some(hwnd), util::T_APPBAR_RETRY, 3000, None);
+            LRESULT(0)
+        }
         WM_APP_APPBAR => {
             if matches!(wp.0 as u32, windows::Win32::UI::Shell::ABN_POSCHANGED | windows::Win32::UI::Shell::ABN_STATECHANGE) {
                 SetTimer(Some(hwnd), T_APPBAR, util::APPBAR_SETTLE_MS, None);
@@ -1478,7 +1483,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let reserve = with(|b| b.cfg.reserve_space).unwrap_or(false);
                 if reserve {
-                    util::appbar_register(hwnd);
+                    crate::shellq::register(hwnd);
                     sync_appbar();
                     // A just-started Explorer can drop this: without it a maximized window covers
                     // the whole monitor, reads as full screen, and the bar stays hidden.
@@ -1499,7 +1504,7 @@ pub fn sync_appbar() {
             // The Menu Bar fits inside the taskbar's strip, so reserve nothing extra then.
             let inside_taskbar = crate::taskbar::is_hidden() && crate::taskbar::top_strip(&crate::taskbar::rects(), mon) >= h;
             with(|b| b.inside_taskbar = inside_taskbar);
-            util::appbar_set_pos(hwnd, ABE_TOP, mon, if inside_taskbar { 0 } else { h });
+            crate::shellq::set_pos(hwnd, ABE_TOP, mon, if inside_taskbar { 0 } else { h });
         }
     }
 }
@@ -1593,7 +1598,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
         });
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if cfg.reserve_space {
-            util::appbar_register(hwnd);
+            crate::shellq::register(hwnd);
             sync_appbar();
         }
         SetTimer(Some(hwnd), T_CLOCK, clock_timer_ms(&cfg.time_format), None);
@@ -1606,7 +1611,7 @@ pub fn destroy() {
     tooltip::hide();
     for (hwnd, reserve) in bars {
         if reserve {
-            util::appbar_remove(hwnd);
+            crate::shellq::remove(hwnd);
         }
         unsafe {
             let _ = DestroyWindow(hwnd);

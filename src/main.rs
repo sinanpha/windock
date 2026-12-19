@@ -29,6 +29,7 @@ mod prof;
 mod search;
 mod settings;
 mod settings_frame;
+mod shellq;
 mod spring;
 mod jumplist;
 mod shellview;

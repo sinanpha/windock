@@ -22,6 +22,26 @@ fn state_file() -> std::path::PathBuf {
 }
 
 /// All of Explorer's taskbar windows (main + secondary monitors).
+/// Window classes of Explorer's taskbars (main and other monitors').
+pub fn is_taskbar_class(class: &str) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// Hide an Explorer taskbar that has just been shown, right away (auto-hide is checked by
+/// `enforce` on its timer: a synchronous round trip through an Explorer that may be busy).
+pub fn hide_shown(h: HWND) {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != std::process::id() && IsWindowVisible(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_HIDE);
+        }
+    }
+}
+
 fn taskbars() -> Vec<HWND> {
     let own = std::process::id();
     let mut v = vec![];
@@ -90,11 +110,10 @@ pub fn enforce() {
             }
         }
     }
-    // (not while Explorer hangs: auto-hide is a synchronous round trip through it)
-    if reshown && crate::tray::explorer_tray().is_some_and(crate::util::answers) {
+    if reshown {
         // Explorer shows the taskbar again after its settings change (e.g. a new position),
         // which also turns auto-hide off: a hidden taskbar would keep reserving its strip.
-        ensure_autohide();
+        crate::shellq::autohide();
     }
 }
 
@@ -147,7 +166,7 @@ pub fn recheck() {
         }
         *last = Some(Instant::now());
     }
-    ensure_autohide();
+    crate::shellq::autohide();
 }
 
 fn ensure_autohide() {
@@ -176,6 +195,8 @@ pub fn restore() {
     if !ACTIVE.swap(false, Ordering::Relaxed) {
         return;
     }
+    // an auto-hide still queued must not land after the user's setting is back
+    crate::shellq::flush();
     let original = ORIGINAL.load(Ordering::Relaxed);
     show_all(original.max(0));
 }
@@ -202,8 +223,16 @@ pub fn reapply() {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    ensure_autohide();
+    crate::shellq::autohide();
     enforce();
+}
+
+/// Turn the taskbar's auto-hide on (again), on the shell thread (`shellq`): a synchronous
+/// round trip through Explorer, slow while it starts.
+pub fn autohide_now() {
+    if ACTIVE.load(Ordering::Relaxed) {
+        ensure_autohide();
+    }
 }
 
 /// `windock --restore-taskbar`: recovery after a crash.
@@ -221,6 +250,14 @@ mod tests {
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn explorers_taskbars_are_told_apart_by_class() {
+        assert!(is_taskbar_class("Shell_TrayWnd"));
+        assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_taskbar_class("WinDock.Dock"));
+        assert!(!is_taskbar_class("Shell_TrayWndX"));
     }
 
     #[test]

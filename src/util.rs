@@ -26,6 +26,7 @@ pub const WM_APP_HOST_TRAY: u32 = WM_APP + 8; // host: standby Explorer tray ico
 pub const WM_APP_SYSINFO: u32 = WM_APP + 9; // menubar: audio/network status changed asynchronously
 pub const WM_APP_TITLE: u32 = WM_APP + 10; // menubar: active window title text changed (no fullscreen scan)
 pub const WM_APP_ICONS: u32 = WM_APP + 11; // dock: app icons finished on the icon thread
+pub const WM_APP_APPBAR_RETRY: u32 = WM_APP + 12; // dock / menubar: Explorer was busy, reserve the space again later
 
 pub static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static MENUBAR_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -338,7 +339,7 @@ fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
 }
 
 /// The foreground app holds the mouse with a hidden window: OLE's drag & drop tracker, so a
-/// drag (a file, an image, text…) is under way rather than a selection or a window move.
+/// drag (a file, an image, textâ€¦) is under way rather than a selection or a window move.
 pub fn foreground_drag_capture() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -493,7 +494,7 @@ fn syscommand(h: HWND, cmd: u32) {
 const ANSWER_MS: u32 = 150;
 
 /// Does the window's app answer within [`ANSWER_MS`]? Every synchronous call into another
-/// app's window (ShowWindow, SetWindowPos, BringWindowToTop…) waits until that app handles
+/// app's window (ShowWindow, SetWindowPos, BringWindowToTopâ€¦) waits until that app handles
 /// it: a hung or busy app would freeze WinDock's UI thread with it. Those calls go
 /// asynchronously (or are skipped) when it doesn't answer.
 pub fn answers(h: HWND) -> bool {
@@ -891,7 +892,7 @@ pub fn launch(path: &str, args: Option<&str>) {
     launch_verb("open", path, args);
 }
 
-/// ShellExecute on a background thread ("open", "runas", …).
+/// ShellExecute on a background thread ("open", "runas", â€¦).
 pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
     crate::explorer_tabs::note_own_launch();
     unsafe {
@@ -991,6 +992,8 @@ thread_local! {
     /// Short-lived per-monitor fullscreen cache shared by Dock and Menu Bar on the UI thread
     /// so back-to-back `WM_APP_FOREGROUND` + `WM_APP_REFRESH` events run `EnumWindows` once instead of 3-4x.
     static FS_CACHE: std::cell::RefCell<Vec<(RECT, bool, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `shellq::presence_gen` when `FS_CACHE` was filled.
+    static FS_CACHE_GEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn fullscreen_cache_lookup(entries: &[(RECT, bool, Instant)], mon: RECT, now: Instant) -> Option<bool> {
@@ -1009,13 +1012,17 @@ pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
         return false; // debug runs render even on the lock screen
     }
     let now = Instant::now();
+    // the user's presence changed since: what was cached is stale
+    let gen = crate::shellq::presence_gen();
+    if FS_CACHE_GEN.with(|g| g.replace(gen)) != gen {
+        FS_CACHE.with(|c| c.borrow_mut().clear());
+    }
     if let Some(hit) = FS_CACHE.with(|c| fullscreen_cache_lookup(&c.borrow(), *mon, now)) {
         return hit;
     }
     let result = unsafe {
-        use windows::Win32::UI::Shell::*;
         // locked / screen saver / user switching: get out of the way
-        if let Ok(QUNS_NOT_PRESENT) = SHQueryUserNotificationState() {
+        if !crate::shellq::user_present() {
             true
         } else {
             struct Ctx {
@@ -1288,7 +1295,7 @@ fn rect_covers(r: &RECT, mon: &RECT) -> bool {
     r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
 }
 
-/// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
+/// For windows in z-order: None = ignore this window (invisible, ours, a small overlayâ€¦),
 /// Some(covers) = the first real window on the monitor, and whether it covers it all.
 unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
@@ -1341,11 +1348,6 @@ unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
 
 // ---------------------------------------------------------------- app bars
 
-thread_local! {
-    /// Last position each of our app bars reserved.
-    static APPBAR_POS: std::cell::RefCell<std::collections::HashMap<isize, (i32, i32, i32, i32)>> = Default::default();
-}
-
 /// lParam of WinDock's own TaskbarCreated broadcast (Explorer's is 0; apps only look at the
 /// message). A flag set around the broadcast would not do: our tray broadcasts from its own
 /// thread, and the bars on the UI thread get the message only after it returns.
@@ -1360,34 +1362,6 @@ pub fn is_own_taskbar_created(lp: LPARAM) -> bool {
 /// they register and reserve again when it fires.
 pub const T_APPBAR_RETRY: usize = 0x5A11;
 
-/// App-bar calls are synchronous round trips through Explorer: when it hangs (the whole
-/// machine lagging), they would freeze WinDock with it. Skip them then and try again later.
-fn explorer_busy(hwnd: HWND) -> bool {
-    let Some(tray) = crate::tray::explorer_tray() else { return false };
-    if answers(tray) {
-        return false;
-    }
-    unsafe {
-        SetTimer(Some(hwnd), T_APPBAR_RETRY, 3000, None);
-    }
-    true
-}
-
-pub fn appbar_register(hwnd: HWND) {
-    if explorer_busy(hwnd) {
-        return;
-    }
-    APPBAR_POS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
-    use windows::Win32::UI::Shell::*;
-    let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: hwnd,
-        uCallbackMessage: WM_APP_APPBAR,
-        ..Default::default()
-    };
-    shappbar(ABM_NEW, &mut abd);
-}
-
 /// WinDock's own `SHAppBarMessage` calls in flight: our tray (on its own thread) gives them
 /// more time to reach a busy Explorer than other apps' calls.
 pub static OWN_APPBAR_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1400,51 +1374,9 @@ pub fn shappbar(msg: u32, abd: &mut windows::Win32::UI::Shell::APPBARDATA) -> us
 }
 
 /// How long app bars wait after an `ABN_POSCHANGED` before checking their position again.
-/// Every check (`ABM_QUERYPOS`) is a synchronous round trip through Explorer (~15 ms on the UI
-/// thread), and the shell sends these in bursts (all four WinDock bars set their position at
+/// Every check (`ABM_QUERYPOS`) is a synchronous round trip through Explorer, and the shell sends these in bursts (all four WinDock bars set their position at
 /// start, and each change notifies the others): one check per burst instead of one per message.
 pub const APPBAR_SETTLE_MS: u32 = 150;
-
-/// Reserve `thickness` px on the given edge (ABE_TOP / ABE_BOTTOM) of the monitor.
-pub fn appbar_set_pos(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
-    use windows::Win32::UI::Shell::*;
-    if explorer_busy(hwnd) {
-        return;
-    }
-    let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: hwnd,
-        uEdge: edge,
-        rc: mon,
-        ..Default::default()
-    };
-    if edge == ABE_TOP {
-        abd.rc.bottom = abd.rc.top + thickness;
-    } else {
-        abd.rc.top = abd.rc.bottom - thickness;
-    }
-    shappbar(ABM_QUERYPOS, &mut abd);
-    if edge == ABE_TOP {
-        abd.rc.bottom = abd.rc.top + thickness;
-    } else {
-        abd.rc.top = abd.rc.bottom - thickness;
-    }
-    // Setting the same position again would make the shell notify every other app bar
-    // (ours included), which then re-sets theirs: skip it.
-    let same = APPBAR_POS.with(|m| m.borrow().get(&(hwnd.0 as isize)) == Some(&(abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom)));
-    if same {
-        return;
-    }
-    shappbar(ABM_SETPOS, &mut abd);
-    APPBAR_POS.with(|m| m.borrow_mut().insert(hwnd.0 as isize, (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom)));
-}
-
-pub fn appbar_remove(hwnd: HWND) {
-    use windows::Win32::UI::Shell::*;
-    APPBAR_POS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
-    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
-    shappbar(ABM_REMOVE, &mut abd);
-}
 
 #[cfg(test)]
 mod tests {

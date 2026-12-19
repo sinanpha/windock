@@ -196,7 +196,7 @@ pub fn request_redraw() {
     }
 }
 
-fn request_foreground() {
+pub fn request_foreground() {
     if !FG_PENDING.swap(true, Ordering::AcqRel) {
         util::post(&DOCK_HWND, WM_APP_FOREGROUND);
     }
@@ -1937,7 +1937,7 @@ fn end_task_app(m: &MenuInfo) -> endtask::App<'_> {
 pub fn sync_appbar() {
     if let Some((hwnd, mon, th, reserve)) = with(|d| (d.hwnd, d.mon, d.appbar_thickness(), d.cfg.reserve_space)) {
         if reserve {
-            util::appbar_set_pos(hwnd, ABE_BOTTOM, mon, th);
+            crate::shellq::set_pos(hwnd, ABE_BOTTOM, mon, th);
         }
     }
 }
@@ -2286,10 +2286,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 for (h, old, new) in changes {
                     match (old, new) {
                         (false, true) => {
-                            util::appbar_register(h);
+                            crate::shellq::register(h);
                             sync_appbar_of(h);
                         }
-                        (true, false) => util::appbar_remove(h),
+                        (true, false) => crate::shellq::remove(h),
                         _ => sync_appbar_of(h),
                     }
                 }
@@ -2335,7 +2335,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_APPBAR_RENEW | util::T_APPBAR_RETRY => {
                     let _ = KillTimer(Some(hwnd), wp.0);
                     if with(|d| d.cfg.reserve_space).unwrap_or(false) {
-                        util::appbar_register(hwnd);
+                        crate::shellq::register(hwnd);
                         sync_appbar();
                     }
                 }
@@ -2394,6 +2394,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if apps::take_finished_icons() {
                 perform_refresh_all();
             }
+            LRESULT(0)
+        }
+        WM_APP_APPBAR_RETRY => {
+            // Explorer was too busy to reserve the bar's space: register and reserve it again later
+            SetTimer(Some(hwnd), util::T_APPBAR_RETRY, 3000, None);
             LRESULT(0)
         }
         WM_APP_APPBAR => {
@@ -2457,7 +2462,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 crate::taskbar::reapply();
                 let reserve = with(|d| d.cfg.reserve_space).unwrap_or(false);
                 if reserve {
-                    util::appbar_register(hwnd);
+                    crate::shellq::register(hwnd);
                     sync_appbar();
                     // A just-started Explorer can drop this: without it a maximized window covers
                     // the whole monitor, reads as full screen, and the Dock stays hidden.
@@ -2547,6 +2552,12 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     }
     if event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_HIDE {
         util::observe_start_window_event(hwnd, false, true);
+    }
+    // Explorer shows its taskbar again (after restarting, or a settings change): hide it now,
+    // not at the next check up to 2.5 s later.
+    if event == EVENT_OBJECT_SHOW && crate::taskbar::is_taskbar_class(&util::class_name(hwnd)) {
+        crate::taskbar::hide_shown(hwnd);
+        return;
     }
     // show / hide / destroy / (un)cloak of top-level windows
     if event == EVENT_OBJECT_DESTROY || GetAncestor(hwnd, GA_ROOT) == hwnd {
@@ -2759,7 +2770,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
         });
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if cfg.reserve_space {
-            util::appbar_register(hwnd);
+            crate::shellq::register(hwnd);
             sync_appbar_of(hwnd);
         }
         SetTimer(Some(hwnd), T_REFRESH, 10_000, None);
@@ -2790,7 +2801,7 @@ pub fn destroy() {
     let hub = hwnd_of(&DOCK_HWND);
     for (hwnd, reserve) in docks {
         if reserve {
-            util::appbar_remove(hwnd);
+            crate::shellq::remove(hwnd);
         }
         unsafe {
             if hwnd == hub {

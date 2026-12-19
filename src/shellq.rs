@@ -1,0 +1,314 @@
+//! WinDock's own calls into Explorer, on a thread of their own: reserving the bars' screen
+//! space (app bars), the taskbar's auto-hide, the user's presence (locked / screen saver).
+//! Each is a synchronous round trip through Explorer, normally well under a millisecond but
+//! hundreds of milliseconds while Explorer (re)starts or the machine lags: on the UI thread
+//! the Dock and menu bar would freeze meanwhile. Calls run in the order they were made; the
+//! bars never wait for one, except removing an app bar (see [`remove`]).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::util;
+
+/// One call into Explorer, as queued.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Job {
+    Register(isize),
+    SetPos { hwnd: isize, edge: u32, mon: (i32, i32, i32, i32), thickness: i32 },
+    Remove(isize),
+    Autohide,
+    Presence,
+}
+
+enum Msg {
+    Job(Job),
+    /// Answered once every job queued before it has run.
+    Flush(SyncSender<()>),
+}
+
+/// The bar the job is about, for app-bar jobs.
+fn bar(job: &Job) -> Option<isize> {
+    match *job {
+        Job::Register(h) | Job::Remove(h) | Job::SetPos { hwnd: h, .. } => Some(h),
+        Job::Autohide | Job::Presence => None,
+    }
+}
+
+/// Drop the jobs of a burst that a later one makes pointless: a bar's position set again
+/// (with no registering or removing in between), registering twice in a row, a second
+/// auto-hide or presence check. Order is kept, and removing a bar is never dropped.
+fn coalesce(jobs: Vec<Job>) -> Vec<Job> {
+    let keep = |i: usize, job: &Job| -> bool {
+        let later = &jobs[i + 1..];
+        match *job {
+            Job::Autohide | Job::Presence => !later.contains(job),
+            Job::Remove(_) => true,
+            Job::Register(h) => later.iter().find(|j| bar(j) == Some(h)) != Some(&Job::Register(h)),
+            Job::SetPos { hwnd: h, .. } => !later
+                .iter()
+                .filter(|j| bar(j) == Some(h))
+                .take_while(|j| matches!(j, Job::SetPos { .. }))
+                .next()
+                .is_some(),
+        }
+    };
+    jobs.iter().enumerate().filter(|(i, j)| keep(*i, j)).map(|(_, j)| *j).collect()
+}
+
+static QUEUE: OnceLock<Sender<Msg>> = OnceLock::new();
+static WORKER_TID: AtomicU32 = AtomicU32::new(0);
+
+fn send(msg: Msg) {
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = channel();
+        let _ = std::thread::Builder::new().name("shell".into()).spawn(move || run(rx));
+        tx
+    });
+    let _ = tx.send(msg);
+}
+
+fn run(rx: Receiver<Msg>) {
+    WORKER_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    while let Ok(first) = rx.recv() {
+        let mut next = Some(first);
+        let mut batch = vec![];
+        let mut flush = None;
+        while let Some(msg) = next.take() {
+            match msg {
+                Msg::Job(j) => batch.push(j),
+                Msg::Flush(done) => {
+                    flush = Some(done);
+                    break;
+                }
+            }
+            next = rx.try_recv().ok();
+        }
+        for job in coalesce(batch) {
+            perform(job);
+        }
+        if let Some(done) = flush {
+            let _ = done.try_send(());
+        }
+    }
+}
+
+fn perform(job: Job) {
+    let _p = crate::prof::Scope::new("shellq", 0, job_kind(&job));
+    match job {
+        Job::Register(h) => register_now(HWND(h as *mut _)),
+        Job::SetPos { hwnd, edge, mon: (l, t, r, b), thickness } => {
+            set_pos_now(HWND(hwnd as *mut _), edge, RECT { left: l, top: t, right: r, bottom: b }, thickness)
+        }
+        Job::Remove(h) => remove_now(HWND(h as *mut _)),
+        Job::Autohide => crate::taskbar::autohide_now(),
+        Job::Presence => check_presence(),
+    }
+}
+
+fn job_kind(job: &Job) -> usize {
+    match job {
+        Job::Register(_) => 0,
+        Job::SetPos { .. } => 1,
+        Job::Remove(_) => 2,
+        Job::Autohide => 3,
+        Job::Presence => 4,
+    }
+}
+
+/// Wait until everything queued so far has run (at most 3 s). Calls other threads send to
+/// this one are let through meanwhile: Explorer notifying our bars, our tray thread.
+pub fn flush() {
+    if unsafe { GetCurrentThreadId() } == WORKER_TID.load(Ordering::Relaxed) {
+        return;
+    }
+    let (tx, rx) = sync_channel(1);
+    send(Msg::Flush(tx));
+    let end = Instant::now() + Duration::from_millis(3000);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return,
+            Err(RecvTimeoutError::Timeout) => unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------- app bars
+
+/// Register the bar as an app bar.
+pub fn register(hwnd: HWND) {
+    send(Msg::Job(Job::Register(hwnd.0 as isize)));
+}
+
+/// Reserve `thickness` px on the given edge (ABE_TOP / ABE_BOTTOM) of the monitor.
+pub fn set_pos(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
+    let mon = (mon.left, mon.top, mon.right, mon.bottom);
+    send(Msg::Job(Job::SetPos { hwnd: hwnd.0 as isize, edge, mon, thickness }));
+}
+
+/// Give the bar's space back, and wait for it: the bar is about to go (or WinDock to end),
+/// and a space nobody takes back would stay reserved.
+pub fn remove(hwnd: HWND) {
+    send(Msg::Job(Job::Remove(hwnd.0 as isize)));
+    flush();
+}
+
+thread_local! {
+    /// Last position each of our app bars reserved (on the shell thread).
+    static APPBAR_POS: RefCell<HashMap<isize, (i32, i32, i32, i32)>> = Default::default();
+}
+
+/// Skip app-bar calls while Explorer hangs (the whole machine lagging) and have the bar try
+/// again later: it registers and reserves its space again when its `T_APPBAR_RETRY` fires.
+fn explorer_busy(hwnd: HWND) -> bool {
+    let Some(tray) = crate::tray::explorer_tray() else { return false };
+    if util::answers(tray) {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), util::WM_APP_APPBAR_RETRY, WPARAM(0), LPARAM(0));
+    }
+    true
+}
+
+fn register_now(hwnd: HWND) {
+    if explorer_busy(hwnd) {
+        return;
+    }
+    APPBAR_POS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uCallbackMessage: util::WM_APP_APPBAR,
+        ..Default::default()
+    };
+    util::shappbar(ABM_NEW, &mut abd);
+}
+
+fn set_pos_now(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
+    if explorer_busy(hwnd) {
+        return;
+    }
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uEdge: edge,
+        rc: mon,
+        ..Default::default()
+    };
+    if edge == ABE_TOP {
+        abd.rc.bottom = abd.rc.top + thickness;
+    } else {
+        abd.rc.top = abd.rc.bottom - thickness;
+    }
+    util::shappbar(ABM_QUERYPOS, &mut abd);
+    if edge == ABE_TOP {
+        abd.rc.bottom = abd.rc.top + thickness;
+    } else {
+        abd.rc.top = abd.rc.bottom - thickness;
+    }
+    // Setting the same position again would make the shell notify every other app bar
+    // (ours included), which then re-sets theirs: skip it.
+    let rc = (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
+    if APPBAR_POS.with(|m| m.borrow().get(&(hwnd.0 as isize)) == Some(&rc)) {
+        return;
+    }
+    util::shappbar(ABM_SETPOS, &mut abd);
+    APPBAR_POS.with(|m| m.borrow_mut().insert(hwnd.0 as isize, rc));
+}
+
+fn remove_now(hwnd: HWND) {
+    APPBAR_POS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
+    util::shappbar(ABM_REMOVE, &mut abd);
+}
+
+// ---------------------------------------------------------------- taskbar auto-hide
+
+/// Turn the taskbar's auto-hide on (again), see `taskbar::autohide_now`.
+pub fn autohide() {
+    send(Msg::Job(Job::Autohide));
+}
+
+// ---------------------------------------------------------------- user presence
+
+/// Locked, screen saver, or another user's session in front, as last seen by the shell thread.
+static NOT_PRESENT: AtomicBool = AtomicBool::new(false);
+/// Changes whenever [`NOT_PRESENT`] does: fullscreen checks cached before are stale then.
+static PRESENCE_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// Is the user in front of their desktop (not locked, no screen saver)? Answers at once from
+/// the last check and checks again: when that differs, the Dock and menu bar look again.
+pub fn user_present() -> bool {
+    send(Msg::Job(Job::Presence));
+    !NOT_PRESENT.load(Ordering::Relaxed)
+}
+
+pub fn presence_gen() -> u32 {
+    PRESENCE_GEN.load(Ordering::Relaxed)
+}
+
+fn check_presence() {
+    let not_present = matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_NOT_PRESENT));
+    if NOT_PRESENT.swap(not_present, Ordering::Relaxed) != not_present {
+        PRESENCE_GEN.fetch_add(1, Ordering::Relaxed);
+        crate::dock::request_foreground();
+        crate::menubar::request_foreground();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos(hwnd: isize, thickness: i32) -> Job {
+        Job::SetPos { hwnd, edge: 3, mon: (0, 0, 100, 100), thickness }
+    }
+
+    #[test]
+    fn only_the_last_position_of_a_bar_in_a_burst_is_set() {
+        assert_eq!(coalesce(vec![pos(1, 10), pos(2, 5), pos(1, 20)]), vec![pos(2, 5), pos(1, 20)]);
+    }
+
+    #[test]
+    fn a_position_before_registering_again_or_removing_is_kept() {
+        let jobs = vec![Job::Register(1), pos(1, 10), Job::Register(1), pos(1, 20)];
+        assert_eq!(coalesce(jobs.clone()), jobs);
+        let jobs = vec![pos(1, 10), Job::Remove(1), pos(1, 20)];
+        assert_eq!(coalesce(jobs.clone()), jobs);
+    }
+
+    #[test]
+    fn registering_twice_in_a_row_registers_once() {
+        assert_eq!(
+            coalesce(vec![Job::Register(1), Job::Register(2), Job::Register(1), pos(1, 10)]),
+            vec![Job::Register(2), Job::Register(1), pos(1, 10)]
+        );
+    }
+
+    #[test]
+    fn auto_hide_and_presence_checks_run_once_per_burst() {
+        assert_eq!(
+            coalesce(vec![Job::Autohide, Job::Presence, pos(1, 10), Job::Autohide, Job::Presence]),
+            vec![pos(1, 10), Job::Autohide, Job::Presence]
+        );
+    }
+
+    #[test]
+    fn removing_a_bar_is_never_dropped() {
+        let jobs = vec![Job::Remove(1), Job::Remove(1)];
+        assert_eq!(coalesce(jobs.clone()), jobs);
+    }
+}

@@ -842,7 +842,6 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Explorer now, and while we come first those calls go through this tray's forwarding.
             REBROADCASTS_LEFT.store(2, Ordering::Relaxed);
             SetTimer(Some(hwnd), T_REBROADCAST, 1500, None);
-            relay_explorer_restart(msg);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
