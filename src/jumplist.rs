@@ -10,6 +10,7 @@
 //! from the file type (no disk access), so the menu opens fast even when the files are on a
 //! slow or missing drive.
 
+use crate::i18n::{tr, trf};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -218,7 +219,7 @@ pub fn load(app_id: &str, px: f32) -> Vec<Section> {
             // No published list: the default one, the app's recent documents.
             let items = known(&id, KDC_RECENT, &mut budget, px);
             if !items.is_empty() {
-                sections.push(Section { title: "Gần đây".into(), items });
+                sections.push(Section { title: tr("Gần đây").into(), items });
             }
             return sections;
         };
@@ -240,7 +241,7 @@ pub fn load(app_id: &str, px: f32) -> Vec<Section> {
                 CAT_KNOWN if cat.data == KDC_RECENT || cat.data == KDC_FREQUENT => {
                     let items = known(&id, cat.data, &mut budget, px);
                     if !items.is_empty() {
-                        let title = if cat.data == KDC_RECENT { "Gần đây" } else { "Thường dùng" };
+                        let title = if cat.data == KDC_RECENT { tr("Gần đây") } else { tr("Thường dùng") };
                         sections.push(Section { title: title.into(), items });
                     }
                 }
@@ -259,7 +260,7 @@ pub fn load(app_id: &str, px: f32) -> Vec<Section> {
             tasks.remove(0);
         }
         if !tasks.is_empty() {
-            sections.push(Section { title: "Tác vụ".into(), items: tasks });
+            sections.push(Section { title: tr("Tác vụ").into(), items: tasks });
         }
     }
     sections
@@ -618,8 +619,9 @@ unsafe fn open_document(si: &IShellItem, source: Source, hwnd: HWND, app: &App) 
     let Some(path) = si.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok().and_then(|p| take_pwstr(p)) else { return };
     if is_local_path(&path) && GetFileAttributesW(&HSTRING::from(path.as_str())) == INVALID_FILE_ATTRIBUTES {
         let name = si.GetDisplayName(SIGDN_NORMALDISPLAY).ok().and_then(|p| take_pwstr(p)).unwrap_or_else(|| path.clone());
-        let text = HSTRING::from(format!(
-            "Không tìm thấy “{name}”.\n\nMục này có thể đã bị đổi tên, di chuyển hoặc xoá. Gỡ nó khỏi danh sách?"
+        let text = HSTRING::from(trf(
+            "Không tìm thấy “{}”.\n\nMục này có thể đã bị đổi tên, di chuyển hoặc xoá. Gỡ nó khỏi danh sách?",
+            &[&name],
         ));
         if MessageBoxW(Some(hwnd), &text, w!("WinDock"), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES {
             remove(si, source, app.id);

@@ -1,5 +1,6 @@
 //! User configuration stored in %APPDATA%\WinDock\config.toml
 
+use crate::i18n::trf;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,8 @@ pub struct Config {
     pub menubar_height: f32,
     /// Độ đậm nền menu bar (0-255).
     pub menubar_opacity: u8,
+    /// Ngôn ngữ giao diện: "auto" (theo Windows), "en", "vi", "zh", "ko".
+    pub language: String,
     /// Định dạng ngày (GetDateFormatEx), ví dụ "ddd d MMM".
     pub date_format: String,
     /// Định dạng giờ (GetTimeFormatEx); để trống = theo hệ thống.
@@ -80,6 +83,7 @@ impl Default for Config {
             dock_opacity: 175,
             menubar_height: 28.0,
             menubar_opacity: 185,
+            language: "auto".into(),
             date_format: "ddd d MMM".into(),
             time_format: String::new(),
             tray_hidden: vec![],
@@ -118,13 +122,9 @@ pub fn load() -> Config {
             Err(e) => {
                 BROKEN.store(true, Ordering::SeqCst);
                 let _ = std::fs::copy(&p, dir().join("config.toml.bad"));
-                warn_once(&format!(
-                    "File cấu hình có lỗi nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.
-
-{}
-
-Lỗi: {e}",
-                    p.display()
+                warn_once(&trf(
+                    "File cấu hình có lỗi nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}",
+                    &[&p.display(), &e],
                 ));
                 Config::default()
             }
@@ -139,13 +139,9 @@ Lỗi: {e}",
         }
         Err(e) => {
             BROKEN.store(true, Ordering::SeqCst);
-            warn_once(&format!(
-                "Không đọc được file cấu hình nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file.
-
-{}
-
-Lỗi: {e}",
-                p.display()
+            warn_once(&trf(
+                "Không đọc được file cấu hình nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}",
+                &[&p.display(), &e],
             ));
             Config::default()
         }

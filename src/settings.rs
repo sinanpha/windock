@@ -7,6 +7,7 @@
 //!   responsive 2-column cards); detail tabs use individual Windows 11 `SettingsCard` rows with
 //!   leading Fluent icons.
 
+use crate::i18n::{tr, trf};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +63,7 @@ fn table_columns(cx: f32, cw: f32, n: usize, s: f32) -> Vec<f32> {
 fn header_commands(tab: Tab, _active: bool) -> Vec<(char, &'static str, Act)> {
     match tab {
         Tab::Overview => vec![
-            ('\u{E72C}', "Khởi động lại", Act::Restart),
+            ('\u{E72C}', tr("Khởi động lại"), Act::Restart),
         ],
         _ => vec![],
     }
@@ -145,22 +146,22 @@ impl Tab {
 
     fn title(self) -> &'static str {
         match self {
-            Tab::Overview => "Tổng quan",
-            Tab::Dock => "Dock",
-            Tab::MenuBar => "Menu bar",
-            Tab::Pins => "App đã ghim",
-            Tab::Displays => "Màn hình",
+            Tab::Overview => tr("Tổng quan"),
+            Tab::Dock => tr("Dock"),
+            Tab::MenuBar => tr("Menu bar"),
+            Tab::Pins => tr("App đã ghim"),
+            Tab::Displays => tr("Màn hình"),
         }
     }
 
     #[allow(dead_code)] // indexed by search (Task 7)
     fn subtitle(self) -> &'static str {
         match self {
-            Tab::Overview => "Trạng thái WinDock, khởi động cùng Windows và tích hợp hệ thống",
-            Tab::Dock => "Kích thước, hiệu ứng phóng to, nút Start, thùng rác và xem trước cửa sổ",
-            Tab::MenuBar => "Thanh trên cùng, định dạng ngày giờ và quản lý icon khay hệ thống",
-            Tab::Pins => "Sắp xếp ứng dụng đã ghim (cũng có thể kéo thả trực tiếp trên Dock)",
-            Tab::Displays => "Màn hình đang kết nối và cách hiển thị trên nhiều màn hình",
+            Tab::Overview => tr("Trạng thái WinDock, khởi động cùng Windows và tích hợp hệ thống"),
+            Tab::Dock => tr("Kích thước, hiệu ứng phóng to, nút Start, thùng rác và xem trước cửa sổ"),
+            Tab::MenuBar => tr("Thanh trên cùng, định dạng ngày giờ và quản lý icon khay hệ thống"),
+            Tab::Pins => tr("Sắp xếp ứng dụng đã ghim (cũng có thể kéo thả trực tiếp trên Dock)"),
+            Tab::Displays => tr("Màn hình đang kết nối và cách hiển thị trên nhiều màn hình"),
         }
     }
 
@@ -199,6 +200,7 @@ enum Field {
     StartButton,
     TrashButton,
     DesktopButton,
+    Language,
 }
 
 impl Field {
@@ -224,6 +226,7 @@ impl Field {
             Field::StartButton => '\u{E80F}',
             Field::TrashButton => '\u{E74D}',
             Field::DesktopButton => '\u{E7F4}',
+            Field::Language => '\u{E774}',
         }
     }
 }
@@ -599,12 +602,12 @@ fn date_options() -> Vec<(&'static str, &'static str)> {
         ("dddd, d MMMM", ""),
         ("dd/MM", ""),
         ("dd/MM/yyyy", ""),
-        ("", "Theo Windows"),
+        ("", tr("Theo Windows")),
     ]
 }
 
 fn time_options() -> Vec<(&'static str, &'static str)> {
-    vec![("", "Theo Windows"), ("HH:mm", ""), ("h:mm tt", ""), ("HH:mm:ss", "")]
+    vec![("", tr("Theo Windows")), ("HH:mm", ""), ("h:mm tt", ""), ("HH:mm:ss", "")]
 }
 
 fn sample(fmt: &str, time: bool) -> String {
@@ -631,18 +634,26 @@ fn option_label(fmt: &str, fixed: &str, time: bool) -> String {
     }
 }
 
+/// The `language` setting's choices: "auto" (Windows' language), then each language by its
+/// own name.
+fn language_options() -> Vec<(&'static str, String)> {
+    let mut v = vec![("auto", trf("Theo Windows ({})", &[&crate::i18n::windows_lang().native_name()]))];
+    v.extend(crate::i18n::Lang::ALL.iter().map(|l| (l.code(), l.native_name().to_string())));
+    v
+}
+
 fn autostart_desc(a: Autostart) -> &'static str {
     match a {
-        Autostart::Off => "Không tự chạy khi mở máy",
-        Autostart::Normal => "Tự chạy khi đăng nhập Windows (quyền thường)",
-        Autostart::Admin => "Tự chạy quyền quản trị qua Task Scheduler, không hiện UAC",
+        Autostart::Off => tr("Không tự chạy khi mở máy"),
+        Autostart::Normal => tr("Tự chạy khi đăng nhập Windows (quyền thường)"),
+        Autostart::Admin => tr("Tự chạy quyền quản trị qua Task Scheduler, không hiện UAC"),
     }
 }
 
 fn pin_subtitle(path: &str, target: Option<&str>) -> String {
     let lower = path.to_lowercase();
     if lower.starts_with("shell:appsfolder\\") {
-        return "Ứng dụng Microsoft Store".into();
+        return tr("Ứng dụng Microsoft Store").into();
     }
     if let Some(t) = target {
         if let Some(fname) = std::path::Path::new(t).file_name() {
@@ -771,7 +782,7 @@ impl Settings {
         match f {
             Field::IconSize | Field::MenubarHeight | Field::IconGap | Field::TrayIconSize => format!("{} px", v.round()),
             Field::IconScale => format!("{:.0}%", v * 100.0),
-            Field::Magnification if v <= 1.001 => "Tắt".into(),
+            Field::Magnification if v <= 1.001 => tr("Tắt").into(),
             Field::Magnification => format!("{:.0}%", v * 100.0),
             Field::DockOpacity | Field::MenubarOpacity => format!("{:.0}%", v / 255.0 * 100.0),
             _ => String::new(),
@@ -855,6 +866,11 @@ impl Settings {
                 let fixed = opts.iter().find(|(v, _)| *v == self.cfg.time_format).map(|(_, l)| *l).unwrap_or("");
                 option_label(&self.cfg.time_format, fixed, true)
             }
+            Field::Language => language_options()
+                .into_iter()
+                .find(|(code, _)| *code == self.cfg.language)
+                .map(|(_, label)| label)
+                .unwrap_or_else(|| language_options()[0].1.clone()),
             _ => String::new(),
         }
     }
@@ -945,7 +961,7 @@ impl Settings {
 
     fn page_title(&self) -> String {
         match &self.search {
-            Some(q) if self.searching() => format!("Kết quả cho “{}”", q.edit.text.trim()),
+            Some(q) if self.searching() => trf("Kết quả cho “{}”", &[&q.edit.text.trim()]),
             _ => self.tab.title().to_string(),
         }
     }
@@ -974,13 +990,13 @@ impl Settings {
                 match r.kind {
                     Kind::Pin(_) => {
                         if !std::mem::replace(&mut pins_head, true) {
-                            out.table_header(vec!["Tên", "Vị trí"]);
+                            out.table_header(vec![tr("Tên"), tr("Vị trí")]);
                         }
                         out.table_row(r.kind, &r.label, &r.sub);
                     }
                     Kind::Tray(_) => {
                         if !std::mem::replace(&mut tray_head, true) {
-                            out.table_header(vec!["Tên", "Tiến trình", "Hiển thị"]);
+                            out.table_header(vec![tr("Tên"), tr("Tiến trình"), tr("Hiển thị")]);
                         }
                         out.table_row(r.kind, &r.label, &r.sub);
                     }
@@ -989,7 +1005,7 @@ impl Settings {
             }
         }
         if out.rows.is_empty() {
-            let msg = format!("Không tìm thấy cài đặt nào cho “{query}”");
+            let msg = trf("Không tìm thấy cài đặt nào cho “{}”", &[&query]);
             out.card(Kind::Info(msg), Some('\u{E721}'), "", "", 0.0);
         }
         self.content_h = out.y + 24.0 * s;
@@ -1009,142 +1025,142 @@ impl Settings {
         match tab {
             Tab::Overview => {}
             Tab::Dock => {
-                lay.section("Kích thước & Giao diện");
+                lay.section(tr("Kích thước & Giao diện"));
                 lay.card(
                     Kind::Slider(Field::IconSize),
                     Some(Field::IconSize.glyph()),
-                    "Cỡ icon",
-                    "Kích thước ô mặc định của mỗi biểu tượng trên Dock",
+                    tr("Cỡ icon"),
+                    tr("Kích thước ô mặc định của mỗi biểu tượng trên Dock"),
                     64.0,
                 );
                 lay.card(
                     Kind::Slider(Field::IconScale),
                     Some(Field::IconScale.glyph()),
-                    "Độ gọn icon trong ô",
-                    "Thu nhỏ hoặc phóng rộng biểu tượng bên trong ô mà vẫn giữ nguyên cỡ thanh Dock",
+                    tr("Độ gọn icon trong ô"),
+                    tr("Thu nhỏ hoặc phóng rộng biểu tượng bên trong ô mà vẫn giữ nguyên cỡ thanh Dock"),
                     64.0,
                 );
                 lay.card(
                     Kind::Slider(Field::IconGap),
                     Some(Field::IconGap.glyph()),
-                    "Khoảng cách giữa các icon",
-                    "Khoảng trống ngang giữa hai biểu tượng liền kề",
+                    tr("Khoảng cách giữa các icon"),
+                    tr("Khoảng trống ngang giữa hai biểu tượng liền kề"),
                     62.0,
                 );
                 lay.card(
                     Kind::Slider(Field::DockOpacity),
                     Some(Field::DockOpacity.glyph()),
-                    "Độ đậm nền dock",
-                    "Điều chỉnh độ trong suốt của thanh nền Dock",
+                    tr("Độ đậm nền dock"),
+                    tr("Điều chỉnh độ trong suốt của thanh nền Dock"),
                     62.0,
                 );
 
-                lay.section("Thành phần hiển thị");
+                lay.section(tr("Thành phần hiển thị"));
                 lay.card(
                     Kind::Toggle(Field::StartButton),
                     Some(Field::StartButton.glyph()),
-                    "Nút Start",
-                    "Logo Windows ở đầu dock: bấm mở Start, chuột phải mở menu Win+X",
+                    tr("Nút Start"),
+                    tr("Logo Windows ở đầu dock: bấm mở Start, chuột phải mở menu Win+X"),
                     64.0,
                 );
                 lay.card(
                     Kind::Toggle(Field::DesktopButton),
                     Some(Field::DesktopButton.glyph()),
-                    "Màn hình nền",
-                    "Ở cuối dock: bấm để hiện desktop, bấm lần nữa để mở lại các cửa sổ",
+                    tr("Màn hình nền"),
+                    tr("Ở cuối dock: bấm để hiện desktop, bấm lần nữa để mở lại các cửa sổ"),
                     64.0,
                 );
                 lay.card(
                     Kind::Toggle(Field::TrashButton),
                     Some(Field::TrashButton.glyph()),
-                    "Thùng rác",
-                    "Ở cuối dock: bấm để mở, kéo thả file vào để xóa",
+                    tr("Thùng rác"),
+                    tr("Ở cuối dock: bấm để mở, kéo thả file vào để xóa"),
                     64.0,
                 );
                 lay.card(
                     Kind::Toggle(Field::ShowRunning),
                     Some(Field::ShowRunning.glyph()),
-                    "Hiện ứng dụng đang chạy",
-                    "Hiển thị thêm các cửa sổ đang mở chưa được ghim",
+                    tr("Hiện ứng dụng đang chạy"),
+                    tr("Hiển thị thêm các cửa sổ đang mở chưa được ghim"),
                     64.0,
                 );
 
-                lay.section("Hiệu ứng & Xem trước");
+                lay.section(tr("Hiệu ứng & Xem trước"));
                 lay.card(
                     Kind::Toggle(Field::Magnify),
                     Some(Field::Magnify.glyph()),
-                    "Phóng to khi rê chuột",
-                    "Tắt để chỉ làm sáng ô icon gọn như taskbar Windows 11",
+                    tr("Phóng to khi rê chuột"),
+                    tr("Tắt để chỉ làm sáng ô icon gọn như taskbar Windows 11"),
                     64.0,
                 );
                 if self.cfg.magnification > 1.001 {
                     lay.card(
                         Kind::Slider(Field::Magnification),
                         Some(Field::Magnification.glyph()),
-                        "Mức phóng to",
-                        "Tỉ lệ phóng đại tối đa khi di chuột qua biểu tượng",
+                        tr("Mức phóng to"),
+                        tr("Tỉ lệ phóng đại tối đa khi di chuột qua biểu tượng"),
                         62.0,
                     );
                 }
                 lay.card(
                     Kind::Toggle(Field::Previews),
                     Some(Field::Previews.glyph()),
-                    "Xem trước cửa sổ",
-                    "Rê chuột lên icon để xem ảnh trực tiếp các cửa sổ đang mở",
+                    tr("Xem trước cửa sổ"),
+                    tr("Rê chuột lên icon để xem ảnh trực tiếp các cửa sổ đang mở"),
                     64.0,
                 );
             }
             Tab::MenuBar => {
-                lay.section("Thanh trên cùng & Đồng hồ");
+                lay.section(tr("Thanh trên cùng & Đồng hồ"));
                 lay.card(
                     Kind::Slider(Field::MenubarHeight),
                     Some(Field::MenubarHeight.glyph()),
-                    "Chiều cao thanh",
-                    "Độ cao của Menu bar ở cạnh trên màn hình",
+                    tr("Chiều cao thanh"),
+                    tr("Độ cao của Menu bar ở cạnh trên màn hình"),
                     62.0,
                 );
                 lay.card(
                     Kind::Slider(Field::MenubarOpacity),
                     Some(Field::MenubarOpacity.glyph()),
-                    "Độ đậm nền",
-                    "Điều chỉnh độ trong suốt của nền Menu bar",
+                    tr("Độ đậm nền"),
+                    tr("Điều chỉnh độ trong suốt của nền Menu bar"),
                     62.0,
                 );
                 lay.card(
                     Kind::Choice(Field::DateFormat),
                     Some(Field::DateFormat.glyph()),
-                    "Định dạng ngày",
-                    "Cách hiển thị ngày ở góc phải Menu bar",
+                    tr("Định dạng ngày"),
+                    tr("Cách hiển thị ngày ở góc phải Menu bar"),
                     62.0,
                 );
                 lay.card(
                     Kind::Choice(Field::TimeFormat),
                     Some(Field::TimeFormat.glyph()),
-                    "Định dạng giờ",
-                    "Cách hiển thị đồng hồ trên Menu bar",
+                    tr("Định dạng giờ"),
+                    tr("Cách hiển thị đồng hồ trên Menu bar"),
                     62.0,
                 );
 
-                lay.section("Khay hệ thống");
+                lay.section(tr("Khay hệ thống"));
                 lay.card(
                     Kind::Toggle(Field::TrayHost),
                     Some(Field::TrayHost.glyph()),
-                    "Hiện icon khay hệ thống",
-                    "Chọn hiện trên thanh, đưa vào ngăn thu gọn (⌄) hoặc ẩn hẳn · Chuột giữa lên icon để chuyển nhanh · Kéo icon để đổi chỗ",
+                    tr("Hiện icon khay hệ thống"),
+                    tr("Chọn hiện trên thanh, đưa vào ngăn thu gọn (⌄) hoặc ẩn hẳn · Chuột giữa lên icon để chuyển nhanh · Kéo icon để đổi chỗ"),
                     64.0,
                 );
                 if self.cfg.tray_host {
                     lay.card(
                         Kind::Slider(Field::TrayIconSize),
                         Some(Field::TrayIconSize.glyph()),
-                        "Kích thước icon khay",
-                        "Cỡ icon khay trên Menu bar · tự thu nhỏ nếu thanh thấp hơn",
+                        tr("Kích thước icon khay"),
+                        tr("Cỡ icon khay trên Menu bar · tự thu nhỏ nếu thanh thấp hơn"),
                         62.0,
                     );
                 }
                 if !active {
                     lay.card(
-                        Kind::Info("WinDock đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại WinDock.".into()),
+                        Kind::Info(tr("WinDock đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại WinDock.").into()),
                         Some('\u{E946}'),
                         "",
                         "",
@@ -1152,7 +1168,7 @@ impl Settings {
                     );
                 } else if !self.cfg.tray_host {
                     lay.card(
-                        Kind::Info("Bật mục trên để chọn hiện hoặc ẩn từng icon khay.".into()),
+                        Kind::Info(tr("Bật mục trên để chọn hiện hoặc ẩn từng icon khay.").into()),
                         Some('\u{E946}'),
                         "",
                         "",
@@ -1160,14 +1176,14 @@ impl Settings {
                     );
                 } else if self.tray.is_empty() {
                     lay.card(
-                        Kind::Info("Chưa ghi nhận icon khay nào trên Menu bar.".into()),
+                        Kind::Info(tr("Chưa ghi nhận icon khay nào trên Menu bar.").into()),
                         Some('\u{E946}'),
                         "",
                         "",
                         52.0,
                     );
                 } else {
-                    lay.table_header(vec!["Tên", "Tiến trình", "Hiển thị"]);
+                    lay.table_header(vec![tr("Tên"), tr("Tiến trình"), tr("Hiển thị")]);
                     for i in 0..self.tray.len() {
                         let (exe, tip, _) = &self.tray[i];
                         lay.table_row(Kind::Tray(i), if tip.is_empty() { exe } else { tip }, exe);
@@ -1177,14 +1193,14 @@ impl Settings {
             Tab::Pins => {
                 if self.pins.is_empty() {
                     lay.card(
-                        Kind::Info("Chưa có ứng dụng nào được ghim — chuột phải vào icon trên Dock rồi chọn \"Giữ trong Dock\".".into()),
+                        Kind::Info(tr("Chưa có ứng dụng nào được ghim — chuột phải vào icon trên Dock rồi chọn \"Giữ trong Dock\".").into()),
                         Some('\u{E718}'),
                         "",
                         "",
                         58.0,
                     );
                 } else {
-                    lay.table_header(vec!["Tên", "Vị trí"]);
+                    lay.table_header(vec![tr("Tên"), tr("Vị trí")]);
                     for i in 0..self.pins.len() {
                         let (path, name, loc, _) = &self.pins[i];
                         let sub = pin_subtitle(path, loc.as_deref());
@@ -1193,42 +1209,44 @@ impl Settings {
                 }
             }
             Tab::Displays => {
-                lay.section(format!("Màn hình đang kết nối ({})", self.monitors.len()));
+                lay.section(trf("Màn hình đang kết nối ({})", &[&self.monitors.len()]));
                 for i in 0..self.monitors.len() {
                     let m = &self.monitors[i];
                     let title = if m.primary {
-                        format!("Màn hình {} (Chính)", i + 1)
+                        trf("Màn hình {} (Chính)", &[&(i + 1)])
                     } else {
-                        format!("Màn hình {}", i + 1)
+                        trf("Màn hình {}", &[&(i + 1)])
                     };
-                    let sub = format!(
-                        "{} × {} px  ·  Tỉ lệ {:.0}%  ·  {}",
-                        m.rect.right - m.rect.left,
-                        m.rect.bottom - m.rect.top,
-                        m.scale * 100.0,
-                        m.device
+                    let sub = trf(
+                        "{} × {} px  ·  Tỉ lệ {}%  ·  {}",
+                        &[
+                            &(m.rect.right - m.rect.left),
+                            &(m.rect.bottom - m.rect.top),
+                            &format!("{:.0}", m.scale * 100.0),
+                            &m.device,
+                        ],
                     );
                     lay.card(Kind::MonitorInfo(i), Some('\u{E7F4}'), &title, &sub, 62.0);
                 }
 
-                lay.section("Tuỳ chọn đa màn hình");
+                lay.section(tr("Tuỳ chọn đa màn hình"));
                 lay.card(
                     Kind::Toggle(Field::AllMonitors),
                     Some(Field::AllMonitors.glyph()),
-                    "Dock và Menu bar trên mọi màn hình",
-                    "Tắt để chỉ hiển thị ở màn hình chính (đổi mục này sẽ tự khởi động lại WinDock)",
+                    tr("Dock và Menu bar trên mọi màn hình"),
+                    tr("Tắt để chỉ hiển thị ở màn hình chính (đổi mục này sẽ tự khởi động lại WinDock)"),
                     66.0,
                 );
                 lay.card(
                     Kind::Toggle(Field::DockAllWindows),
                     Some(Field::DockAllWindows.glyph()),
-                    "Mỗi dock hiện ứng dụng của mọi màn hình",
-                    "Tắt để mỗi dock chỉ hiện cửa sổ đang mở trên màn hình tương ứng",
+                    tr("Mỗi dock hiện ứng dụng của mọi màn hình"),
+                    tr("Tắt để mỗi dock chỉ hiện cửa sổ đang mở trên màn hình tương ứng"),
                     66.0,
                 );
                 if self.monitors.len() <= 1 {
                     lay.card(
-                        Kind::Info("Hiện chỉ phát hiện 1 màn hình — cài đặt sẽ tự áp dụng khi bạn cắm thêm màn hình phụ.".into()),
+                        Kind::Info(tr("Hiện chỉ phát hiện 1 màn hình — cài đặt sẽ tự áp dụng khi bạn cắm thêm màn hình phụ.").into()),
                         Some('\u{E946}'),
                         "",
                         "",
@@ -1385,8 +1403,8 @@ impl Settings {
         let quit_y = h as f32 - (8.0 * s).round() - ng.item_h;
         let cfg_y = quit_y - ng.item_h;
         gfx::fill_rect(&mut pm, item_x, (cfg_y - 6.0 * s).round(), item_w, 1.0, theme::DIVIDER);
-        draw_item(&mut pm, &mut sidebar_hots, cfg_y, '\u{E8A5}', "Mở file cấu hình", false, Act::OpenConfig);
-        draw_item(&mut pm, &mut sidebar_hots, quit_y, '\u{E7E8}', "Thoát WinDock", false, Act::QuitApp);
+        draw_item(&mut pm, &mut sidebar_hots, cfg_y, '\u{E8A5}', tr("Mở file cấu hình"), false, Act::OpenConfig);
+        draw_item(&mut pm, &mut sidebar_hots, quit_y, '\u{E7E8}', tr("Thoát WinDock"), false, Act::QuitApp);
 
         self.sidebar_hots = sidebar_hots;
         self.content_hots = content_hots;
@@ -1552,7 +1570,7 @@ impl Settings {
                         gfx::fill_rect(&mut pm, sx + 1.0, sy + sh - 2.0 * s, sw - 2.0, 2.0 * s, self.accent);
                     }
                     if q.edit.text.is_empty() {
-                        gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, "Tìm cài đặt", theme::TEXT_SECONDARY);
+                        gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, tr("Tìm cài đặt"), theme::TEXT_SECONDARY);
                     } else {
                         let t = gfx::fit_text(&fonts.regular, bfs, &q.edit.text, sw - 52.0 * s);
                         gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, &t, theme::TEXT_PRIMARY);
@@ -1568,7 +1586,7 @@ impl Settings {
                     }
                 }
                 None => {
-                    gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, "Tìm cài đặt", theme::TEXT_SECONDARY);
+                    gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, tr("Tìm cài đặt"), theme::TEXT_SECONDARY);
                 }
             }
         }
@@ -1621,7 +1639,7 @@ impl Settings {
         let mid = hy + hero_h / 2.0;
         let (sw_w, sw_h) = (44.0 * s, 22.0 * s);
         let sw_x = cx + cw - pad - 4.0 * s - sw_w;
-        let state = if active { "Bật" } else { "Tắt" };
+        let state = if active { tr("Bật") } else { tr("Tắt") };
         let state_w = gfx::text_width(&fonts.regular, fs, state);
         let block_x = sw_x - 12.0 * s - state_w;
 
@@ -1630,19 +1648,18 @@ impl Settings {
         gfx::draw_text(pm, &fonts.bold, (17.0 * s).round(), tx, hy + 32.0 * s, "WinDock", TEXT);
         let dot = if active { [76, 194, 120, 255] } else { [255, 255, 255, 110] };
         gfx::fill_circle(pm, tx + 4.0 * s, hy + 50.0 * s, 3.5 * s, dot);
-        let status = if active { "Đang hoạt động · Dock và Menu bar đang chạy" } else { "Đang tạm tắt · Đang dùng taskbar Windows" };
+        let status = if active { tr("Đang hoạt động · Dock và Menu bar đang chạy") } else { tr("Đang tạm tắt · Đang dùng taskbar Windows") };
         let status = gfx::fit_text(&fonts.regular, fs_sub, status, tmax - 14.0 * s);
         gfx::draw_text(pm, &fonts.regular, fs_sub, tx + 14.0 * s, hy + 54.0 * s, &status, TEXT_SEC);
-        let meta = format!(
+        let meta = trf(
             "Phiên bản {} · {}",
-            env!("CARGO_PKG_VERSION"),
-            if elevated { "Quyền quản trị" } else { "Quyền thường" }
+            &[&env!("CARGO_PKG_VERSION"), &if elevated { tr("Quyền quản trị") } else { tr("Quyền thường") }],
         );
         let meta_end = gfx::draw_text(pm, &fonts.regular, fs_sub, tx, hy + 74.0 * s, &meta, TEXT_MUTED);
         if !elevated {
             // Inline link right after the privilege level: only offered when it would change something.
             let lx = meta_end + 10.0 * s;
-            let link = "Nâng quyền";
+            let link = tr("Nâng quyền");
             let lw = gfx::text_width(&fonts.regular, fs_sub, link);
             if lx + lw <= block_x - 8.0 * s {
                 let idx = hots.len();
@@ -1672,17 +1689,17 @@ impl Settings {
             (
                 Tab::Dock.glyph(),
                 format!("{} px", self.cfg.icon_size.round()),
-                if self.cfg.magnification > 1.001 { "Icon Dock · phóng to" } else { "Icon Dock" },
+                if self.cfg.magnification > 1.001 { tr("Icon Dock · phóng to") } else { tr("Icon Dock") },
                 Tab::Dock,
             ),
             (
                 Tab::MenuBar.glyph(),
                 format!("{} px", self.cfg.menubar_height.round()),
-                if self.cfg.tray_host { "Menu bar · có khay" } else { "Menu bar" },
+                if self.cfg.tray_host { tr("Menu bar · có khay") } else { tr("Menu bar") },
                 Tab::MenuBar,
             ),
-            (Tab::Pins.glyph(), self.pins.len().to_string(), "App đã ghim", Tab::Pins),
-            (Tab::Displays.glyph(), self.monitors.len().to_string(), "Màn hình", Tab::Displays),
+            (Tab::Pins.glyph(), self.pins.len().to_string(), tr("App đã ghim"), Tab::Pins),
+            (Tab::Displays.glyph(), self.monitors.len().to_string(), tr("Màn hình"), Tab::Displays),
         ];
         for (k, (glyph, value, label, tab)) in tiles.into_iter().enumerate() {
             let x = cx + (k % per_row) as f32 * (tile_w + gap);
@@ -1730,32 +1747,32 @@ impl Settings {
 
         // Left: Windows integration toggles.
         let left_y0 = grid_end + 6.0 * s;
-        section(pm, cols.left_x, left_y0, "Tích hợp Windows");
+        section(pm, cols.left_x, left_y0, tr("Tích hợp Windows"));
         let card_y0 = left_y0 + sec_h;
         let row_h = (60.0 * s).round();
         let rows: [(char, &str, &str, bool, Act); 4] = [
             (
                 Field::ExplorerSingleWindow.glyph(),
-                "File Explorer dạng tab",
-                "Một cửa sổ duy nhất · giữ Shift để mở riêng",
+                tr("File Explorer dạng tab"),
+                tr("Một cửa sổ duy nhất · giữ Shift để mở riêng"),
                 self.cfg.explorer_single_window,
                 Act::Toggle(Field::ExplorerSingleWindow),
             ),
             (
                 Field::HideTaskbar.glyph(),
-                "Ẩn taskbar gốc",
-                "Tự hiện lại khi tạm tắt hoặc thoát",
+                tr("Ẩn taskbar gốc"),
+                tr("Tự hiện lại khi tạm tắt hoặc thoát"),
                 self.cfg.hide_taskbar,
                 Act::Toggle(Field::HideTaskbar),
             ),
             (
                 Field::ReserveSpace.glyph(),
-                "Giữ chỗ trên màn hình",
-                "Cửa sổ phóng to không che Dock và Menu bar",
+                tr("Giữ chỗ trên màn hình"),
+                tr("Cửa sổ phóng to không che Dock và Menu bar"),
                 self.cfg.reserve_space,
                 Act::Toggle(Field::ReserveSpace),
             ),
-            ('\u{E8A7}', "Lối tắt Start Menu", "Tìm WinDock ngay trong Start", self.start_menu_shortcut, Act::ToggleStartMenu),
+            ('\u{E8A7}', tr("Lối tắt Start Menu"), tr("Tìm WinDock ngay trong Start"), self.start_menu_shortcut, Act::ToggleStartMenu),
         ];
         let n = rows.len();
         let (lx, lw) = (cols.left_x, cols.left_w);
@@ -1787,7 +1804,7 @@ impl Settings {
         // Right (below when narrow): startup mode, then quick actions.
         let (rx, rw) = (cols.right_x, cols.right_w);
         let mut ry0 = if cols.two_col { left_y0 } else { left_end + 6.0 * s };
-        section(pm, rx, ry0, "Khởi động cùng Windows");
+        section(pm, rx, ry0, tr("Khởi động cùng Windows"));
         let cy0 = ry0 + sec_h;
         let auto_h = (92.0 * s).round();
         draw_card_box(pm, rx, cy0 + off, rw, auto_h, card_r);
@@ -1800,7 +1817,7 @@ impl Settings {
         if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, 6.0 * s) {
             gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
         }
-        let opts = [(Autostart::Off, "Tắt"), (Autostart::Normal, "Thường"), (Autostart::Admin, "Quản trị")];
+        let opts = [(Autostart::Off, tr("Tắt")), (Autostart::Normal, tr("Thường")), (Autostart::Admin, tr("Quản trị"))];
         let inset = 3.0 * s;
         let seg_w = (sw - 2.0 * inset) / 3.0;
         let seg_h = sh - 2.0 * inset;
@@ -1822,12 +1839,12 @@ impl Settings {
         }
         ry0 = cy0 + auto_h + 6.0 * s;
 
-        section(pm, rx, ry0, "Tác vụ nhanh");
+        section(pm, rx, ry0, tr("Tác vụ nhanh"));
         let qy0 = ry0 + sec_h;
         let qy = qy0 + off;
         draw_card_box(pm, rx, qy, rw, row_h, card_r);
         let mid = qy + row_h / 2.0;
-        let btn = "Gộp ngay";
+        let btn = tr("Gộp ngay");
         let btn_w = (gfx::text_width(&fonts.regular, (12.0 * s).round(), btn) + 32.0 * s).round();
         let btn_h = (30.0 * s).round();
         let btn_x = rx + rw - pad - btn_w;
@@ -1835,14 +1852,46 @@ impl Settings {
             gfx::draw_glyph_centered(pm, icons, (16.0 * s).round(), Field::ExplorerSingleWindow.glyph(), rx + 26.0 * s, mid, TEXT_SEC);
         }
         let tmax = (btn_x - rx - 52.0 * s - 12.0 * s).max(60.0 * s);
-        let t1 = gfx::fit_text(&fonts.regular, fs, "Gộp cửa sổ File Explorer", tmax);
-        let t2 = gfx::fit_text(&fonts.regular, fs_sub, "Gom các cửa sổ đang mở thành tab", tmax);
+        let t1 = gfx::fit_text(&fonts.regular, fs, tr("Gộp cửa sổ File Explorer"), tmax);
+        let t2 = gfx::fit_text(&fonts.regular, fs_sub, tr("Gom các cửa sổ đang mở thành tab"), tmax);
         gfx::draw_text(pm, &fonts.regular, fs, rx + 52.0 * s, mid - 2.5 * s, &t1, TEXT);
         gfx::draw_text(pm, &fonts.regular, fs_sub, rx + 52.0 * s, mid + fs_sub + 2.0 * s, &t2, TEXT_MUTED);
         let idx = hots.len();
         draw_win11_button(pm, btn_x, mid - btn_h / 2.0, btn_w, btn_h, s, btn, hovered_content == Some(idx));
         hots.push(Hot { rect: (btn_x, qy0 + (row_h - btn_h) / 2.0, btn_w, btn_h), act: Act::MergeExplorerNow });
-        let right_end = qy0 + row_h;
+
+        // Language: a choice button, like the detail pages' (`Kind::Choice`).
+        let ly0 = qy0 + row_h + 6.0 * s;
+        section(pm, rx, ly0, tr("Ngôn ngữ"));
+        let lr0 = ly0 + sec_h;
+        let lry = lr0 + off;
+        draw_card_box(pm, rx, lry, rw, row_h, card_r);
+        let mid = lry + row_h / 2.0;
+        if let Some(icons) = &fonts.icons {
+            gfx::draw_glyph_centered(pm, icons, (16.0 * s).round(), Field::Language.glyph(), rx + 26.0 * s, mid, TEXT_SEC);
+        }
+        let txt = self.choice_text(Field::Language);
+        let bw = (gfx::text_width(&fonts.regular, fs_sub, &txt) + 48.0 * s).max(150.0 * s).min(rw * 0.5);
+        let (bx, bh) = (rx + rw - pad - bw, (32.0 * s).round());
+        let tmax = (bx - rx - 52.0 * s - 12.0 * s).max(60.0 * s);
+        let t1 = gfx::fit_text(&fonts.regular, fs, tr("Ngôn ngữ"), tmax);
+        let t2 = gfx::fit_text(&fonts.regular, fs_sub, tr("Ngôn ngữ giao diện của WinDock"), tmax);
+        gfx::draw_text(pm, &fonts.regular, fs, rx + 52.0 * s, mid - 2.5 * s, &t1, TEXT);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, rx + 52.0 * s, mid + fs_sub + 2.0 * s, &t2, TEXT_MUTED);
+        let idx = hots.len();
+        let by = mid - bh / 2.0;
+        let bg = if hovered_content == Some(idx) { CONTROL_HOVER } else { CONTROL_BG };
+        if let Some(p) = gfx::rounded_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 4.0 * s) {
+            gfx::fill_path(pm, &p, bg);
+            gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
+        }
+        let t = gfx::fit_text(&fonts.regular, fs_sub, &txt, bw - 34.0 * s);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, bx + 12.0 * s, mid + fs_sub * 0.35, &t, TEXT);
+        if let Some(icons) = &fonts.icons {
+            gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), '\u{E70D}', bx + bw - 14.0 * s, mid, TEXT_SEC);
+        }
+        hots.push(Hot { rect: (bx, lr0 + (row_h - bh) / 2.0, bw, bh), act: Act::Choice(Field::Language) });
+        let right_end = lr0 + row_h;
 
         left_end.max(right_end) + 24.0 * s
     }
@@ -1949,7 +1998,7 @@ impl Settings {
                     draw_label(pm, text_x, right - text_x - 94.0 * s);
                     let on = self.toggle_value(f);
                     draw_win11_switch(pm, right - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, accent);
-                    let lbl = if on { "Bật" } else { "Tắt" };
+                    let lbl = if on { tr("Bật") } else { tr("Tắt") };
                     let lw = gfx::text_width(&fonts.regular, fs, lbl);
                     gfx::draw_text(pm, &fonts.regular, fs, right - 52.0 * s - lw, mid + fs * 0.35, lbl, TEXT);
                     hots.push(Hot { rect: (cx, row.y, cw, rh), act: Act::Toggle(f) });
@@ -2025,7 +2074,7 @@ impl Settings {
                     let sy = (mid - seg_h / 2.0).round();
                     gfx::fill_rrect(pm, sx, sy, seg_w, seg_h, theme::RADIUS_CONTROL * s, SEGMENT_WELL);
                     let cur = classify_exe(exe, &self.cfg.tray_hidden, &self.cfg.tray_overflow);
-                    let opts = [(TrayPlacement::Show, "Hiện"), (TrayPlacement::Overflow, "Thu gọn"), (TrayPlacement::Hidden, "Ẩn")];
+                    let opts = [(TrayPlacement::Show, tr("Hiện")), (TrayPlacement::Overflow, tr("Thu gọn")), (TrayPlacement::Hidden, tr("Ẩn"))];
                     let bw = seg_w / 3.0;
                     for (k, (state, label)) in opts.into_iter().enumerate() {
                         let bx = sx + k as f32 * bw;
@@ -2520,6 +2569,11 @@ fn choice_menu(f: Field, hwnd: HWND) {
             .enumerate()
             .map(|(i, (v, l))| crate::menu::Entry::checked_item(i + 1, option_label(v, l, true), *v == cfg.time_format))
             .collect(),
+        Field::Language => language_options()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (code, label))| crate::menu::Entry::checked_item(i + 1, label, code == cfg.language))
+            .collect(),
         _ => return,
     };
     let cmd = crate::menu::show(hwnd, anchor, &entries);
@@ -2541,6 +2595,20 @@ fn choice_menu(f: Field, hwnd: HWND) {
                 s.apply();
                 s.render();
             });
+        }
+        Field::Language => {
+            let code = language_options()[i].0;
+            let changed = with(|s| {
+                let changed = s.cfg.language != code;
+                s.cfg.language = code.to_string();
+                s.apply();
+                changed
+            })
+            .unwrap_or(false);
+            if changed {
+                // every string on screen was made in the old language: start again in the new one
+                crate::restart();
+            }
         }
         _ => {}
     }
@@ -2746,12 +2814,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             });
             if failed {
-                MessageBoxW(
-                    Some(hwnd),
-                    w!("Không đổi được cách khởi động (có thể bạn đã từ chối hộp thoại quyền quản trị)."),
-                    w!("WinDock"),
-                    MB_OK | MB_ICONWARNING,
-                );
+                let text = windows::core::HSTRING::from(tr("Không đổi được cách khởi động (có thể bạn đã từ chối hộp thoại quyền quản trị)."));
+                MessageBoxW(Some(hwnd), &text, w!("WinDock"), MB_OK | MB_ICONWARNING);
             }
             LRESULT(0)
         }
@@ -2913,10 +2977,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let tip = with(|s| match s.hover {
                 Some(HoverTarget::Sidebar(i)) => {
                     let label = match i {
-                        0 => if s.nav_compact { "Mở rộng menu" } else { "Thu gọn menu" },
+                        0 => if s.nav_compact { tr("Mở rộng menu") } else { tr("Thu gọn menu") },
                         i if i <= Tab::ALL.len() => Tab::ALL[i - 1].title(),
-                        i if i == Tab::ALL.len() + 1 => "Mở file cấu hình",
-                        _ => "Thoát WinDock",
+                        i if i == Tab::ALL.len() + 1 => tr("Mở file cấu hình"),
+                        _ => tr("Thoát WinDock"),
                     };
                     let r = s.sidebar_hots.get(i)?.rect;
                     let top = settings_frame::frame_metrics(s.scale).title_h;
@@ -3147,11 +3211,11 @@ fn window_menu(hwnd: HWND, x: i32, y: i32) {
         }
     };
     let items = vec![
-        pick(zoomed || iconic, 1, "Khôi phục", '\u{E923}'),
-        pick(!iconic, 2, "Thu nhỏ", '\u{E921}'),
-        pick(!zoomed, 3, "Phóng to", '\u{E922}'),
+        pick(zoomed || iconic, 1, tr("Khôi phục"), '\u{E923}'),
+        pick(!iconic, 2, tr("Thu nhỏ"), '\u{E921}'),
+        pick(!zoomed, 3, tr("Phóng to"), '\u{E922}'),
         Entry::Separator,
-        Entry::item(4, "Đóng", Some('\u{E8BB}')),
+        Entry::item(4, tr("Đóng"), Some('\u{E8BB}')),
     ];
     let cmd = menu::show(hwnd, Anchor::BelowLeft { x, top: y }, &items);
     unsafe {

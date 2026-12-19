@@ -10,6 +10,7 @@
 //! it reads the file list (CF_HDROP), draws the drag image with a description through
 //! `IDropTargetHelper`, and performs "open with" launches.
 
+use crate::i18n::tr;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -137,10 +138,10 @@ fn files_of(data: &IDataObject) -> Vec<String> {
 fn set_description(data: &IDataObject, hint: &Hint) {
     let (kind, msg, insert) = match hint {
         Hint::None => (DROPIMAGE_INVALID, String::new(), String::new()),
-        Hint::OpenWith(app) => (DROPIMAGE_COPY, "Mở bằng %1".to_string(), app.clone()),
-        Hint::OpenLocation => (DROPIMAGE_LINK, "Mở trong %1".to_string(), "File Explorer".to_string()),
-        Hint::Pin => (DROPIMAGE_LINK, "Ghim vào %1".to_string(), "Dock".to_string()),
-        Hint::Trash => (DROPIMAGE_MOVE, "Chuyển vào %1".to_string(), "Thùng rác".to_string()),
+        Hint::OpenWith(app) => (DROPIMAGE_COPY, tr("Mở bằng %1").to_string(), app.clone()),
+        Hint::OpenLocation => (DROPIMAGE_LINK, tr("Mở trong %1").to_string(), "File Explorer".to_string()),
+        Hint::Pin => (DROPIMAGE_LINK, tr("Ghim vào %1").to_string(), "Dock".to_string()),
+        Hint::Trash => (DROPIMAGE_MOVE, tr("Chuyển vào %1").to_string(), tr("Thùng rác").to_string()),
     };
     unsafe {
         // DROPDESCRIPTION is a packed struct: fill plain arrays, then build it in one go

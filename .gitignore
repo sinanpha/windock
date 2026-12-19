@@ -4,3 +4,7 @@
 /app_settings.json
 /ctdozlite.lock
 /zalo_history.db
+/accounts/
+/cache/
+/session.json
+/sync_debug.log

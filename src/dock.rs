@@ -1,5 +1,6 @@
 //! The macOS-style dock at the bottom of the primary monitor.
 
+use crate::i18n::{tr, trf};
 use std::cell::RefCell;
 use std::f32::consts::PI;
 use std::rc::Rc;
@@ -579,7 +580,7 @@ impl Dock {
             let (rx, ry, rsz) = icon_draw_rect(dx, dy, sz, icon_scale);
             draw_icon(pm, &self.entries[i], rx, ry, rsz, if *remove { 0.45 } else { 0.9 });
             if *remove {
-                draw_label(pm, s, w, dx + sz / 2.0, dy, "Bỏ khỏi Dock");
+                draw_label(pm, s, w, dx + sz / 2.0, dy, tr("Bỏ khỏi Dock"));
             }
         }
 
@@ -587,12 +588,12 @@ impl Dock {
         let show_label = self.hovering && (self.hover > 0.5 || self.maxs <= 1.001) && dragging.is_none() && !preview::is_visible();
         if show_label && self.trash_hover {
             if let Some((tx, ty, tsz)) = self.trash_rect {
-                draw_label(pm, s, w, tx + tsz / 2.0, ty, "Thùng rác");
+                draw_label(pm, s, w, tx + tsz / 2.0, ty, tr("Thùng rác"));
             }
         }
         if show_label && self.desktop_hover {
             if let Some((dx, dy, dsz)) = self.desktop_rect {
-                draw_label(pm, s, w, dx + dsz / 2.0, dy, "Màn hình nền");
+                draw_label(pm, s, w, dx + dsz / 2.0, dy, tr("Màn hình nền"));
             }
         }
         if show_label && self.start_hover {
@@ -1524,11 +1525,11 @@ pub fn is_point_over_dock(p: POINT) -> bool {
 fn trash_menu(hwnd: HWND, anchor: Anchor) {
     let full = crate::trash::cached_full().unwrap_or(true);
     let items = vec![
-        MenuEntry::item(1, "Mở thùng rác", Some('\u{E8DA}')),
+        MenuEntry::item(1, tr("Mở thùng rác"), Some('\u{E8DA}')),
         if full {
-            MenuEntry::danger_item(2, "Dọn sạch thùng rác…", Some('\u{E74D}'))
+            MenuEntry::danger_item(2, tr("Dọn sạch thùng rác…"), Some('\u{E74D}'))
         } else {
-            MenuEntry::disabled_item(2, "Dọn sạch thùng rác…", Some('\u{E74D}'))
+            MenuEntry::disabled_item(2, tr("Dọn sạch thùng rác…"), Some('\u{E74D}'))
         },
     ];
     match menu::show(hwnd, anchor, &items) {
@@ -1817,7 +1818,7 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                     .map(|(j, (p, _))| MenuEntry::item(200 + j, &p.name, None))
                     .collect();
                 items.push(MenuEntry::submenu(
-                    format!("Mở {} với tài khoản", kind.label()),
+                    trf("Mở {} với tài khoản", &[&kind.label()]),
                     Some('\u{E77B}'),
                     open_sub,
                 ));
@@ -1829,7 +1830,7 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
                     .map(|(j, (p, _))| MenuEntry::item(300 + j, &p.name, None))
                     .collect();
                 if !pin_sub.is_empty() {
-                    items.push(MenuEntry::submenu("Ghim tài khoản vào Dock", Some('\u{E718}'), pin_sub));
+                    items.push(MenuEntry::submenu(tr("Ghim tài khoản vào Dock"), Some('\u{E718}'), pin_sub));
                 }
                 items.push(MenuEntry::Separator);
             }
@@ -1842,15 +1843,15 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
             }
             if mi.launch.is_some() || mi.pinned {
                 items.push(if mi.pinned {
-                    MenuEntry::item(2, "Bỏ khỏi Dock", Some('\u{E77A}'))
+                    MenuEntry::item(2, tr("Bỏ khỏi Dock"), Some('\u{E77A}'))
                 } else {
-                    MenuEntry::item(2, "Giữ trong Dock", Some('\u{E718}'))
+                    MenuEntry::item(2, tr("Giữ trong Dock"), Some('\u{E718}'))
                 });
             }
             // "End task" is always offered (greyed when nothing of the app runs), also for an
             // app without a window: one closed to the tray keeps running in the background.
             if !mi.exe.to_ascii_lowercase().ends_with(r"\explorer.exe") {
-                let label = "Kết thúc tác vụ";
+                let label = tr("Kết thúc tác vụ");
                 let running = match scan {
                     Some(t) => {
                         let list = t.join().unwrap_or_default();
@@ -1868,7 +1869,7 @@ fn context_menu(idx: Option<usize>, anchor: Anchor) {
             if !mi.windows.is_empty() {
                 items.push(MenuEntry::item(
                     3,
-                    if mi.windows.len() > 1 { "Đóng tất cả cửa sổ" } else { "Đóng cửa sổ" },
+                    if mi.windows.len() > 1 { tr("Đóng tất cả cửa sổ") } else { tr("Đóng cửa sổ") },
                     Some('\u{E711}'),
                 ));
             }

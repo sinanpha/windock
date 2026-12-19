@@ -1,5 +1,6 @@
 //! Battery, volume and network status for the menu bar.
 
+use crate::i18n::trf;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -55,16 +56,16 @@ pub struct Status {
     pub net: Net,
 }
 
-pub fn format_duration_vi(secs: u32) -> String {
+pub fn format_duration(secs: u32) -> String {
     let mins = secs / 60;
     let h = mins / 60;
     let m = mins % 60;
     if h > 0 && m > 0 {
-        format!("{h}g {m}p")
+        trf("{}g {}p", &[&h, &m])
     } else if h > 0 {
-        format!("{h} giờ")
+        trf("{} giờ", &[&h])
     } else {
-        format!("{} phút", m.max(1))
+        trf("{} phút", &[&m.max(1)])
     }
 }
 

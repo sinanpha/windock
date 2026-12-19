@@ -1,5 +1,6 @@
 //! The macOS-style menu bar at the top: active app, tray icons, status icons and clock.
 
+use crate::i18n::{tr, trf};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -832,30 +833,30 @@ fn tray_anchor(range: (f32, f32), bar: &MenuBar) -> POINT {
 
 fn status_tooltip(hit: Hit, sys: &Status, overflow_count: usize) -> Option<String> {
     match hit {
-        Hit::TrayOverflow => Some(format!("Ngăn thu gọn ({overflow_count} biểu tượng)")),
+        Hit::TrayOverflow => Some(trf("Ngăn thu gọn ({} biểu tượng)", &[&overflow_count])),
         Hit::Volume => {
             let (lvl, muted) = sys.volume?;
             let pct = (lvl * 100.0).round() as u32;
             let line1 = if muted || pct == 0 {
-                format!("Âm lượng: Tắt tiếng ({pct}%)")
+                trf("Âm lượng: Tắt tiếng ({}%)", &[&pct])
             } else {
-                format!("Âm lượng: {pct}%")
+                trf("Âm lượng: {}%", &[&pct])
             };
-            Some(format!("{line1}\nCuộn chuột để chỉnh"))
+            Some(format!("{line1}\n{}", tr("Cuộn chuột để chỉnh")))
         }
         Hit::Network => Some(match sys.net {
-            Net::Wifi => "Mạng: Wi-Fi".into(),
-            Net::Ethernet => "Mạng: Ethernet".into(),
-            Net::None => "Mạng: Không có kết nối".into(),
+            Net::Wifi => tr("Mạng: Wi-Fi").into(),
+            Net::Ethernet => tr("Mạng: Ethernet").into(),
+            Net::None => tr("Mạng: Không có kết nối").into(),
         }),
         Hit::Battery => {
             let (pct, ac) = sys.battery?;
             if ac {
-                Some(format!("Pin: {pct}% — Đang cắm sạc"))
+                Some(trf("Pin: {}% — Đang cắm sạc", &[&pct]))
             } else if let Some(secs) = sys.battery_secs {
-                Some(format!("Pin: {pct}% — Còn khoảng {}", sysinfo::format_duration_vi(secs)))
+                Some(trf("Pin: {}% — Còn khoảng {}", &[&pct, &sysinfo::format_duration(secs)]))
             } else {
-                Some(format!("Pin: {pct}%"))
+                Some(trf("Pin: {}%", &[&pct]))
             }
         }
         _ => None,
@@ -866,9 +867,9 @@ fn volume_osd_text(sys: &Status) -> Option<String> {
     let (lvl, muted) = sys.volume?;
     let pct = (lvl * 100.0).round() as u32;
     if muted || pct == 0 {
-        Some("Âm lượng: Tắt tiếng".into())
+        Some(tr("Âm lượng: Tắt tiếng").into())
     } else {
-        Some(format!("Âm lượng: {pct}%"))
+        Some(trf("Âm lượng: {}%", &[&pct]))
     }
 }
 
@@ -894,20 +895,20 @@ fn app_window_menu() {
 
     let mut items = Vec::with_capacity(7);
     if valid {
-        items.push(crate::menu::Entry::item(1, "Thu nhỏ", Some('\u{E921}')));
+        items.push(crate::menu::Entry::item(1, tr("Thu nhỏ"), Some('\u{E921}')));
         if zoomed {
-            items.push(crate::menu::Entry::item(2, "Thu gọn kích thước", Some('\u{E923}')));
+            items.push(crate::menu::Entry::item(2, tr("Thu gọn kích thước"), Some('\u{E923}')));
         } else if can_max {
-            items.push(crate::menu::Entry::item(2, "Phóng to", Some('\u{E922}')));
+            items.push(crate::menu::Entry::item(2, tr("Phóng to"), Some('\u{E922}')));
         } else {
-            items.push(crate::menu::Entry::disabled_item(2, "Phóng to", Some('\u{E922}')));
+            items.push(crate::menu::Entry::disabled_item(2, tr("Phóng to"), Some('\u{E922}')));
         }
-        items.push(crate::menu::Entry::checked_item(3, "Luôn trên cùng", topmost));
+        items.push(crate::menu::Entry::checked_item(3, tr("Luôn trên cùng"), topmost));
         items.push(crate::menu::Entry::Separator);
-        items.push(crate::menu::Entry::danger_item(4, "Đóng cửa sổ", Some('\u{E8BB}')));
+        items.push(crate::menu::Entry::danger_item(4, tr("Đóng cửa sổ"), Some('\u{E8BB}')));
         items.push(crate::menu::Entry::Separator);
     }
-    items.push(crate::menu::Entry::item(5, "Mở cài đặt WinDock", Some('\u{E713}')));
+    items.push(crate::menu::Entry::item(5, tr("Mở cài đặt WinDock"), Some('\u{E713}')));
 
     match crate::menu::show(hwnd, anchor, &items) {
         1 if valid => util::minimize_window(fg),
@@ -936,9 +937,9 @@ fn overflow_chevron_menu() {
         return;
     };
     let items = vec![
-        crate::menu::Entry::item(1, "Quản lý icon khay hệ thống…", Some('\u{EA8F}')),
+        crate::menu::Entry::item(1, tr("Quản lý icon khay hệ thống…"), Some('\u{EA8F}')),
         crate::menu::Entry::Separator,
-        crate::menu::Entry::item(2, "Mở cài đặt WinDock", Some('\u{E713}')),
+        crate::menu::Entry::item(2, tr("Mở cài đặt WinDock"), Some('\u{E713}')),
     ];
     match crate::menu::show(hwnd, anchor, &items) {
         1 => crate::settings::open_menubar_tab(),

@@ -3,6 +3,8 @@ name = "windock"
 version = "0.1.0"
 edition = "2021"
 description = "macOS-style Dock + Menu Bar for Windows 11, written in Rust"
+license = "MIT"
+repository = "https://github.com/sinanpha/windock"
 
 [dependencies]
 tiny-skia = "0.11"

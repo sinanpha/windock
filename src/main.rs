@@ -20,6 +20,7 @@ mod explorer_tabs;
 mod filedrop;
 mod gfx;
 mod host;
+mod i18n;
 mod icon_art;
 mod icons;
 mod menu;
@@ -44,6 +45,7 @@ mod tray_overflow;
 mod util;
 mod window_state;
 
+use crate::i18n::tr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
@@ -87,17 +89,17 @@ pub fn restart() {
 /// WinDock's own menu items (ids 10..20), shared by the dock background and the menu bar.
 pub fn app_menu_items() -> Vec<menu::Entry> {
     let mut items = vec![
-        menu::Entry::item(13, "Task Manager", Some('\u{E9D9}')),
+        menu::Entry::item(13, tr("Task Manager"), Some('\u{E9D9}')),
         menu::Entry::Separator,
-        menu::Entry::item(14, "Mở WinDock…", Some('\u{E713}')),
-        menu::Entry::item(16, "Tạm tắt về Taskbar Windows", Some('\u{E769}')),
-        menu::Entry::item(11, "Khởi động lại WinDock", Some('\u{E72C}')),
+        menu::Entry::item(14, tr("Mở WinDock…"), Some('\u{E713}')),
+        menu::Entry::item(16, tr("Tạm tắt về Taskbar Windows"), Some('\u{E769}')),
+        menu::Entry::item(11, tr("Khởi động lại WinDock"), Some('\u{E72C}')),
     ];
     if !elevation::is_elevated() {
-        items.push(menu::Entry::item(15, "Chạy lại với quyền quản trị", Some('\u{EA18}')));
+        items.push(menu::Entry::item(15, tr("Chạy lại với quyền quản trị"), Some('\u{EA18}')));
     }
     items.push(menu::Entry::Separator);
-    items.push(menu::Entry::danger_item(12, "Thoát hoàn toàn", Some('\u{E7E8}')));
+    items.push(menu::Entry::danger_item(12, tr("Thoát hoàn toàn"), Some('\u{E7E8}')));
     items
 }
 
@@ -201,6 +203,7 @@ fn main() {
         let _ = SetConsoleCtrlHandler(Some(console_handler), true);
 
         gfx::fonts();
+        i18n::init(&config::load().language);
         host::init(keep_taskbar, start_standby);
         if args.iter().any(|a| a == "--settings") {
             settings::open();

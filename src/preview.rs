@@ -4,6 +4,7 @@
 //! composites a live thumbnail of each window on top (`DwmRegisterThumbnail`), which also
 //! works for apps running as administrator.
 
+use crate::i18n::tr;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -591,23 +592,23 @@ fn show_card_menu(owner: HWND, target: HWND, scale: f32) {
     let mut items = Vec::with_capacity(5);
     items.push(crate::menu::Entry::item(
         1,
-        if iconic { "Khôi phục" } else { "Chuyển tới cửa sổ" },
+        if iconic { tr("Khôi phục") } else { tr("Chuyển tới cửa sổ") },
         Some('\u{E8A7}'),
     ));
     if zoomed {
-        items.push(crate::menu::Entry::item(2, "Thu gọn kích thước", Some('\u{E923}')));
+        items.push(crate::menu::Entry::item(2, tr("Thu gọn kích thước"), Some('\u{E923}')));
     } else if can_max {
-        items.push(crate::menu::Entry::item(2, "Phóng to", Some('\u{E922}')));
+        items.push(crate::menu::Entry::item(2, tr("Phóng to"), Some('\u{E922}')));
     } else {
-        items.push(crate::menu::Entry::disabled_item(2, "Phóng to", Some('\u{E922}')));
+        items.push(crate::menu::Entry::disabled_item(2, tr("Phóng to"), Some('\u{E922}')));
     }
     if iconic {
-        items.push(crate::menu::Entry::disabled_item(3, "Thu nhỏ", Some('\u{E921}')));
+        items.push(crate::menu::Entry::disabled_item(3, tr("Thu nhỏ"), Some('\u{E921}')));
     } else {
-        items.push(crate::menu::Entry::item(3, "Thu nhỏ", Some('\u{E921}')));
+        items.push(crate::menu::Entry::item(3, tr("Thu nhỏ"), Some('\u{E921}')));
     }
     items.push(crate::menu::Entry::Separator);
-    items.push(crate::menu::Entry::danger_item(4, "Đóng cửa sổ", Some('\u{E8BB}')));
+    items.push(crate::menu::Entry::danger_item(4, tr("Đóng cửa sổ"), Some('\u{E8BB}')));
 
     let p = util::cursor_pos();
     let anchor = crate::menu::Anchor::AboveCursor {

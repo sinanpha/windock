@@ -2,6 +2,7 @@
 //! lifecycle, IPC routing (`--settings`, `--quit`), session shutdown, and
 //! WinDock's standby tray icon on Explorer's native taskbar.
 
+use crate::i18n::tr;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,7 +62,7 @@ fn standby_nid(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: STANDBY_TRAY_UID,
         ..Default::default()
     };
-    let tip = "WinDock (Đang tạm tắt — bấm để mở)";
+    let tip = tr("WinDock (Đang tạm tắt — bấm để mở)");
     for (i, u) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
         nid.szTip[i] = u;
     }
@@ -203,10 +204,10 @@ fn standby_menu(hwnd: HWND) {
     let p = util::cursor_pos();
     let (_, scale) = util::monitor_at(p);
     let items = vec![
-        crate::menu::Entry::item(1, "Mở WinDock", Some('\u{E713}')),
-        crate::menu::Entry::item(2, "Bật lại WinDock", Some('\u{E768}')),
+        crate::menu::Entry::item(1, tr("Mở WinDock"), Some('\u{E713}')),
+        crate::menu::Entry::item(2, tr("Bật lại WinDock"), Some('\u{E768}')),
         crate::menu::Entry::Separator,
-        crate::menu::Entry::danger_item(3, "Thoát hoàn toàn", Some('\u{E7E8}')),
+        crate::menu::Entry::danger_item(3, tr("Thoát hoàn toàn"), Some('\u{E7E8}')),
     ];
     let anchor = crate::menu::Anchor::AboveCursor { x: p.x, y: p.y - (8.0 * scale).round() as i32 };
     match crate::menu::show(hwnd, anchor, &items) {
