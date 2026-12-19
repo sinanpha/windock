@@ -230,5 +230,9 @@ fn main() {
                 let _ = cmd.spawn();
             }
         }
+        // Everything is released: end here instead of unloading the DLLs, where a shell DLL
+        // (windowsudk.shellcommon) now and then crashes releasing a thread-pool timer, which
+        // left a crash report and dump behind a clean quit.
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
 }

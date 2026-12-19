@@ -234,6 +234,69 @@ fn re_add_icons_now(was_passed: bool, passed_now: bool) -> (bool, bool) {
     }
 }
 
+/// Windows told about an Explorer restart by our tray: the bars, which must reserve their
+/// space again (as administrator they can miss Explorer's own TaskbarCreated).
+fn relays_explorer_restart(class: &str) -> bool {
+    matches!(class, "WinDock.Dock" | "WinDock.MenuBar")
+}
+
+/// Explorer's taskbar window last seen by the tray thread (0 = none yet).
+static LAST_EXPLORER_TRAY: AtomicIsize = AtomicIsize::new(0);
+
+/// Explorer restarted: its taskbar is a new window. Explorer's own TaskbarCreated cannot be
+/// relied on: it does not reach WinDock's windows while our tray comes first.
+fn explorer_restarted(last: isize, now: isize) -> bool {
+    last != 0 && now != 0 && now != last
+}
+
+fn relay_explorer_restart(msg: u32) {
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() && relays_explorer_restart(&util::class_name(h)) {
+            let _ = PostMessageW(Some(h), lp.0 as u32, WPARAM(0), LPARAM(0));
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(msg as isize));
+    }
+}
+
+/// Whether our bars' own app-bar call should go straight to Explorer's taskbar: forwarded
+/// through our tray, Explorer answers but does not update the work area, so maximized windows
+/// would cover the bars. Not while Explorer hangs (moving its window would wait for it).
+fn lend_first_place(ours_first: bool, explorer_answers: bool) -> bool {
+    ours_first && explorer_answers
+}
+
+/// Run one of WinDock's own `SHAppBarMessage` calls with Explorer's taskbar found first, then
+/// take first place back at once (a few milliseconds: an app adding its tray icon in that window
+/// would reach Explorer's hidden taskbar).
+pub fn with_explorer_first<R>(call: impl FnOnce() -> R) -> R {
+    let ours = fake_tray();
+    let explorer = if ours.is_invalid() { None } else { explorer_tray() };
+    let lend = match explorer {
+        Some(e) => {
+            let first = unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok() };
+            lend_first_place(first == Some(ours), util::answers(e))
+        }
+        None => false,
+    };
+    if lend {
+        if let Some(e) = explorer {
+            unsafe {
+                let _ = SetWindowPos(e, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+    let r = call();
+    if lend {
+        take_first_place(ours);
+    }
+    r
+}
+
 fn fake_tray() -> HWND {
     HWND(FAKE_TRAY.load(Ordering::Relaxed) as *mut _)
 }
@@ -744,6 +807,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_TIMER if wp.0 == T_FIRST => {
+            if let Some(now) = explorer_tray().map(|h| h.0 as isize) {
+                if explorer_restarted(LAST_EXPLORER_TRAY.swap(now, Ordering::Relaxed), now) {
+                    relay_explorer_restart(crate::taskbar_created_msg());
+                }
+            }
             let passed_now = take_first_place(hwnd);
             let (re_add, passed) = re_add_icons_now(PASSED_BY_EXPLORER.load(Ordering::Relaxed), passed_now);
             PASSED_BY_EXPLORER.store(passed, Ordering::Relaxed);
@@ -774,6 +842,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Explorer now, and while we come first those calls go through this tray's forwarding.
             REBROADCASTS_LEFT.store(2, Ordering::Relaxed);
             SetTimer(Some(hwnd), T_REBROADCAST, 1500, None);
+            relay_explorer_restart(msg);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1287,6 +1356,31 @@ mod tests {
             click_params(4, 7, WM_LBUTTONDBLCLK, pt),
             (makelong(1200, 28), makelong(WM_LBUTTONDBLCLK, 7) as isize)
         );
+    }
+
+    #[test]
+    fn a_new_explorer_taskbar_window_means_explorer_restarted() {
+        assert!(explorer_restarted(0x10, 0x20));
+        assert!(!explorer_restarted(0x10, 0x10), "same taskbar");
+        assert!(!explorer_restarted(0, 0x20), "first sighting at start");
+        assert!(!explorer_restarted(0x10, 0), "Explorer gone, not back yet");
+    }
+
+    #[test]
+    fn an_explorer_restart_is_passed_on_to_the_dock_and_menu_bars() {
+        // an elevated WinDock's bars can miss Explorer's own TaskbarCreated
+        assert!(relays_explorer_restart("WinDock.Dock"));
+        assert!(relays_explorer_restart("WinDock.MenuBar"));
+        assert!(!relays_explorer_restart("WinDock.Preview"));
+        assert!(!relays_explorer_restart("Shell_TrayWnd"));
+    }
+
+    #[test]
+    fn our_bars_reach_explorers_taskbar_directly_only_while_it_answers() {
+        // forwarded through our tray, Explorer answers but leaves the work area as it was
+        assert!(lend_first_place(true, true));
+        assert!(!lend_first_place(false, true), "Explorer's is first already");
+        assert!(!lend_first_place(true, false), "a hung Explorer would block the bars");
     }
 
     #[test]

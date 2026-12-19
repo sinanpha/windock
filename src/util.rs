@@ -1394,7 +1394,7 @@ pub static OWN_APPBAR_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::A
 
 pub fn shappbar(msg: u32, abd: &mut windows::Win32::UI::Shell::APPBARDATA) -> usize {
     OWN_APPBAR_CALLS.fetch_add(1, Ordering::SeqCst);
-    let r = unsafe { windows::Win32::UI::Shell::SHAppBarMessage(msg, abd) };
+    let r = crate::tray::with_explorer_first(|| unsafe { windows::Win32::UI::Shell::SHAppBarMessage(msg, abd) });
     OWN_APPBAR_CALLS.fetch_sub(1, Ordering::SeqCst);
     r
 }
