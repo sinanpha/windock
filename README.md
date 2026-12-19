@@ -1,11 +1,11 @@
 <div align="center">
 
-<img src="docs/images/social-preview.png" alt="WinDock – a macOS-style Dock and Menu Bar for Windows 11" width="820">
+<img src="docs/images/social-preview.png" alt="WinDock – the Windows 11 taskbar, split into a Dock and a Menu Bar" width="820">
 
-# WinDock: a macOS-style Dock and Menu Bar for Windows 11
+# WinDock: the Windows 11 taskbar, split into a Dock and a Menu Bar
 
-**A free, open-source, lightweight taskbar replacement for Windows 11, written in native Rust.**
-A magnifying Dock at the bottom, a Menu Bar with your tray icons at the top, live window previews, drag and drop, and about 15 MB of RAM.
+**Not another macOS clone.** WinDock keeps everything that makes Windows 11 Windows (Start, notifications, Quick Settings, jump lists, live previews) and changes one thing: the taskbar becomes a Dock at the bottom and a Menu Bar at the top.
+Free, open source, native Rust, about 15 MB of RAM.
 
 [![Latest release](https://img.shields.io/github/v/release/sinanpha/windock?label=download&color=2f81f7)](https://github.com/sinanpha/windock/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/sinanpha/windock/total?color=2f81f7)](https://github.com/sinanpha/windock/releases)
@@ -24,10 +24,18 @@ A magnifying Dock at the bottom, a Menu Bar with your tray icons at the top, liv
 
 ## Why WinDock?
 
-Want the **Mac Dock on Windows 11** without a heavy skin or an Electron app? WinDock replaces the Windows taskbar with a **macOS-style Dock** and a **top Menu Bar**, while still behaving like the taskbar you know: badges, progress bars, jump lists, live previews and the system tray all keep working.
+Most "Mac dock for Windows" projects copy macOS: a fake Launchpad, a fake Control Center, a fake notification panel, and a learning curve. WinDock goes the other way.
 
+**It is still Windows 11.**
+- The **Start button opens the real Windows 11 Start menu** (right-click for Win+X).
+- The **clock opens Windows notifications and the calendar**; volume, network and battery open **Windows Quick Settings** (Wi-Fi, Bluetooth, brightness, volume).
+- The **Dock behaves like the Windows 11 taskbar**: click to switch or minimize, live window previews, jump lists, unread badges, progress bars, flashing alerts, one icon per Chrome/Edge profile, drag files onto apps.
+- **Every tray icon** keeps working as it does on the taskbar.
+
+**Only the layout changes.** The taskbar is split in two: apps in a Dock at the bottom, and the active window's title, tray icons and clock in a slim Menu Bar at the top. Turn magnification off and the Dock looks like a floating Windows 11 taskbar.
+
+And it stays light:
 - **Native and tiny.** Pure Rust on the Win32 API, drawn with tiny-skia and DirectWrite. No WebView, no Electron, no .NET. About a 3 MB download and around 15 MB of RAM while running.
-- **Feels like Windows 11.** Segoe UI Variable, Fluent icons, Mica/Acrylic menus and a Task Manager-style settings window.
 - **Easy to undo.** Pause or quit WinDock and the original Windows taskbar comes straight back.
 - **Four languages.** English, Tiếng Việt, 中文 (简体) and 한국어. WinDock follows your Windows display language, or you can choose one in Settings.
 
@@ -106,8 +114,11 @@ Settings live in `%APPDATA%\WinDock\config.toml`. Every change made in the setti
 
 ## FAQ
 
+**Is WinDock a macOS theme for Windows?**
+No. It borrows the Dock-and-Menu-Bar layout, but everything else is Windows 11: the Start menu, notifications, Quick Settings, jump lists and taskbar behavior. If you want a Mac-like layout without giving up how Windows works, that is what WinDock is for.
+
 **How do I get a Mac-like dock on Windows 11?**
-Install WinDock. It replaces the taskbar with a magnifying Dock at the bottom and a Menu Bar at the top, and you can switch it off at any time from its tray icon or with `windock.exe --quit`.
+Install WinDock. It turns the taskbar into a Dock at the bottom and a Menu Bar at the top, and you can switch it off at any time from its tray icon or with `windock.exe --quit`.
 
 **Does WinDock modify Windows system files?**
 No. It only hides the taskbar window and registers its bars as app bars. It saves the taskbar's original state in `%APPDATA%\WinDock\taskbar_state.txt` and restores it when you pause or quit WinDock, and even after a crash.
@@ -157,4 +168,4 @@ If WinDock is useful to you, please ⭐ **star the repository**. It helps other 
 
 WinDock is released under the [MIT License](LICENSE).
 
-<sub>Keywords: macOS dock for Windows 11, Mac menu bar for Windows, taskbar replacement, dock app for Windows, Rust Win32 app.</sub>
+<sub>Keywords: Windows 11 taskbar replacement, dock for Windows 11, top menu bar for Windows, macOS-style dock for Windows, Rust Win32 app.</sub>

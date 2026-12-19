@@ -3414,6 +3414,24 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_language_button_on_the_overview_hits_it() {
+        for (w, h, scale) in [(1000.0, 1100.0, 1.0), (1400.0, 900.0, 1.0), (700.0, 1600.0, 1.0), (1924.0, 1420.0, 1.5), (1924.0, 1420.0, 2.0), (2400.0, 1700.0, 1.5)] {
+            let mut s = test_settings(Tab::Overview, scale);
+            s.w = w as i32;
+            s.h = h as i32;
+            s.render();
+            let i = s
+                .content_hots
+                .iter()
+                .position(|h| h.act == Act::Choice(Field::Language))
+                .expect("the Overview has a language button");
+            let r = s.content_hots[i].rect;
+            let (x, y) = (r.0 + r.2 / 2.0, s.content_to_client_y(r.1 + r.3 / 2.0));
+            assert_eq!(s.hit(x, y), Some(HoverTarget::Content(i)), "window {w}x{h} @{scale}, hots {:?}", s.content_hots.iter().map(|h| (h.rect, h.act.clone())).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn standby_apply_never_triggers_live_shell_side_effects() {
         assert!(!should_run_live_side_effects(false));
         assert!(should_run_live_side_effects(true));
