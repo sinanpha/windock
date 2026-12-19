@@ -46,7 +46,7 @@ fn taskbars() -> Vec<HWND> {
 
 fn get_state() -> isize {
     let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
-    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as isize }
+    crate::util::shappbar(ABM_GETSTATE, &mut abd) as isize
 }
 
 fn set_state(state: isize) {
@@ -56,9 +56,7 @@ fn set_state(state: isize) {
         lParam: LPARAM(state),
         ..Default::default()
     };
-    unsafe {
-        SHAppBarMessage(ABM_SETSTATE, &mut abd);
-    }
+    crate::util::shappbar(ABM_SETSTATE, &mut abd);
 }
 
 pub fn hide() {
@@ -170,9 +168,7 @@ fn ensure_autohide() {
 
 fn taskbar_edge() -> i32 {
     let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
-    unsafe {
-        SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd);
-    }
+    crate::util::shappbar(ABM_GETTASKBARPOS, &mut abd);
     abd.uEdge as i32
 }
 

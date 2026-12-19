@@ -722,7 +722,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 Some((h, false)) => {
                     hide();
-                    util::focus_window(h);
+                    util::window_op_async(util::WindowOp::Focus(h.0 as isize));
                 }
                 None => {}
             }

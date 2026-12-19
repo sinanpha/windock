@@ -585,6 +585,44 @@ fn is_foreground_of(h: HWND) -> bool {
     }
 }
 
+/// A window command run on the "window-ops" thread (see `window_op_async`).
+pub enum WindowOp {
+    Focus(isize),
+    Minimize(isize),
+}
+
+/// Run a focus / minimize off the UI thread: both wait for the target app to answer (restore,
+/// activate, repaint: tens of ms for a busy app), which would stall the Dock's click and
+/// animation. One thread, so commands keep their order. Foreground rights belong to the process
+/// that got the click, so the worker may bring windows forward too.
+pub fn window_op_async(op: WindowOp) {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<WindowOp>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<WindowOp>();
+        std::thread::Builder::new()
+            .name("window-ops".into())
+            .spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    match op {
+                        WindowOp::Focus(h) => focus_window(HWND(h as *mut _)),
+                        WindowOp::Minimize(h) => minimize_window(HWND(h as *mut _)),
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match tx {
+        Some(tx) => {
+            let _ = tx.send(op);
+        }
+        None => match op {
+            WindowOp::Focus(h) => focus_window(HWND(h as *mut _)),
+            WindowOp::Minimize(h) => minimize_window(HWND(h as *mut _)),
+        },
+    }
+}
+
 /// Bring a window to the front, restoring it if minimized.
 /// Never injects keystrokes (a synthetic ALT tap makes Office show KeyTips / opens classic menu bars).
 pub fn focus_window(h: HWND) {
@@ -1308,8 +1346,15 @@ thread_local! {
     static APPBAR_POS: std::cell::RefCell<std::collections::HashMap<isize, (i32, i32, i32, i32)>> = Default::default();
 }
 
-/// True while WinDock itself broadcasts TaskbarCreated (our own bars must ignore it).
-pub static SELF_BROADCAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// lParam of WinDock's own TaskbarCreated broadcast (Explorer's is 0; apps only look at the
+/// message). A flag set around the broadcast would not do: our tray broadcasts from its own
+/// thread, and the bars on the UI thread get the message only after it returns.
+pub const SELF_BROADCAST_MARK: LPARAM = LPARAM(0x5744_4B21); // "WDK!"
+
+/// TaskbarCreated from WinDock itself (tray start), not an Explorer restart.
+pub fn is_own_taskbar_created(lp: LPARAM) -> bool {
+    lp == SELF_BROADCAST_MARK
+}
 
 /// Timer the Dock and the menu bar get when Explorer was too busy to reserve their space:
 /// they register and reserve again when it fires.
@@ -1340,9 +1385,18 @@ pub fn appbar_register(hwnd: HWND) {
         uCallbackMessage: WM_APP_APPBAR,
         ..Default::default()
     };
-    unsafe {
-        SHAppBarMessage(ABM_NEW, &mut abd);
-    }
+    shappbar(ABM_NEW, &mut abd);
+}
+
+/// WinDock's own `SHAppBarMessage` calls in flight: our tray (on its own thread) gives them
+/// more time to reach a busy Explorer than other apps' calls.
+pub static OWN_APPBAR_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn shappbar(msg: u32, abd: &mut windows::Win32::UI::Shell::APPBARDATA) -> usize {
+    OWN_APPBAR_CALLS.fetch_add(1, Ordering::SeqCst);
+    let r = unsafe { windows::Win32::UI::Shell::SHAppBarMessage(msg, abd) };
+    OWN_APPBAR_CALLS.fetch_sub(1, Ordering::SeqCst);
+    r
 }
 
 /// How long app bars wait after an `ABN_POSCHANGED` before checking their position again.
@@ -1364,41 +1418,44 @@ pub fn appbar_set_pos(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
         rc: mon,
         ..Default::default()
     };
-    unsafe {
-        if edge == ABE_TOP {
-            abd.rc.bottom = abd.rc.top + thickness;
-        } else {
-            abd.rc.top = abd.rc.bottom - thickness;
-        }
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        if edge == ABE_TOP {
-            abd.rc.bottom = abd.rc.top + thickness;
-        } else {
-            abd.rc.top = abd.rc.bottom - thickness;
-        }
-        // Setting the same position again would make the shell notify every other app bar
-        // (ours included), which then re-sets theirs: skip it.
-        let same = APPBAR_POS.with(|m| m.borrow().get(&(hwnd.0 as isize)) == Some(&(abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom)));
-        if same {
-            return;
-        }
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
-        APPBAR_POS.with(|m| m.borrow_mut().insert(hwnd.0 as isize, (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom)));
+    if edge == ABE_TOP {
+        abd.rc.bottom = abd.rc.top + thickness;
+    } else {
+        abd.rc.top = abd.rc.bottom - thickness;
     }
+    shappbar(ABM_QUERYPOS, &mut abd);
+    if edge == ABE_TOP {
+        abd.rc.bottom = abd.rc.top + thickness;
+    } else {
+        abd.rc.top = abd.rc.bottom - thickness;
+    }
+    // Setting the same position again would make the shell notify every other app bar
+    // (ours included), which then re-sets theirs: skip it.
+    let same = APPBAR_POS.with(|m| m.borrow().get(&(hwnd.0 as isize)) == Some(&(abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom)));
+    if same {
+        return;
+    }
+    shappbar(ABM_SETPOS, &mut abd);
+    APPBAR_POS.with(|m| m.borrow_mut().insert(hwnd.0 as isize, (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom)));
 }
 
 pub fn appbar_remove(hwnd: HWND) {
     use windows::Win32::UI::Shell::*;
     APPBAR_POS.with(|m| m.borrow_mut().remove(&(hwnd.0 as isize)));
     let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
-    unsafe {
-        SHAppBarMessage(ABM_REMOVE, &mut abd);
-    }
+    shappbar(ABM_REMOVE, &mut abd);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn our_own_taskbar_created_broadcast_is_told_from_explorers() {
+        // Explorer sends it with lParam 0; ours carries a mark that reaches every thread
+        assert!(is_own_taskbar_created(SELF_BROADCAST_MARK));
+        assert!(!is_own_taskbar_created(LPARAM(0)));
+    }
 
     #[test]
     fn apps_folder_items_are_opened_by_explorer() {

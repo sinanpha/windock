@@ -1618,22 +1618,26 @@ fn activate(i: usize) {
     };
     match decide_click_action(wins.len(), fg_index, single_minimized, shift_held) {
         ClickAction::Launch => {
+            let _prof = crate::prof::Scope::new("click", 0, 1);
             preview::hide();
             launch_entry(i);
         }
         ClickAction::Focus(idx) => {
+            let _prof = crate::prof::Scope::new("click", 0, 2);
             util::bump_launch_focus_gen();
             preview::hide();
-            util::focus_window(wins[idx]);
+            util::window_op_async(util::WindowOp::Focus(wins[idx].0 as isize));
             request_refresh();
         }
         ClickAction::Minimize(idx) => {
+            let _prof = crate::prof::Scope::new("click", 0, 3);
             util::bump_launch_focus_gen();
             preview::hide();
-            util::minimize_window(wins[idx]);
+            util::window_op_async(util::WindowOp::Minimize(wins[idx].0 as isize));
             request_refresh();
         }
         ClickAction::TogglePreview => {
+            let _prof = crate::prof::Scope::new("click", 0, 4);
             util::bump_launch_focus_gen();
             if let Some(t) = target {
                 preview::toggle_click(t);
@@ -2186,6 +2190,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let act = with(|d| {
                 let hit = d.hit_x(x as f32);
                 let p = d.pressed.take();
+                let _prof = crate::prof::Scope::new("click", 0, 0);
                 d.render();
                 if hit.is_some() && hit == p {
                     hit
@@ -2445,7 +2450,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             if msg == crate::taskbar_created_msg() && msg != 0 {
-                if util::SELF_BROADCAST.load(Ordering::SeqCst) {
+                if util::is_own_taskbar_created(lp) {
                     return LRESULT(0); // our own broadcast (tray start), not an Explorer restart
                 }
                 // Explorer restarted: re-register our app bar, auto-hide and hide the new taskbar.

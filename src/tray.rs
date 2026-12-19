@@ -41,11 +41,9 @@ const MAX_TRAY_ICON_PX: u32 = 40;
 /// Ask every app to (re-)add its notification icons. Our own bars get the message too
 /// (synchronously, same thread) and must not treat it as an Explorer restart.
 fn broadcast_taskbar_created(msg: u32) {
-    util::SELF_BROADCAST.store(true, Ordering::SeqCst);
     unsafe {
-        let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+        let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), util::SELF_BROADCAST_MARK);
     }
-    util::SELF_BROADCAST.store(false, Ordering::SeqCst);
 }
 
 /// NOTIFYICONDATAW as marshalled by shell32 (handles are always 32-bit).
@@ -626,6 +624,57 @@ fn forward_copydata_async(real: HWND, wp: WPARAM, cds: &COPYDATASTRUCT) {
     });
 }
 
+/// Core: one `Shell_NotifyIcon` call (wParam: `*const ShellTrayData`); returns 1 when it
+/// changes an icon this tray does not know.
+const WM_TRAY_NIM: u32 = WM_APP + 40;
+/// The UI thread's message-only window that owns the icon list (`ICONS`).
+static CORE: AtomicIsize = AtomicIsize::new(0);
+
+fn forward_timeout_ms(own_call: bool) -> u32 {
+    if own_call {
+        3000
+    } else {
+        SYNC_FORWARD_TIMEOUT_MS
+    }
+}
+
+unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _prof = crate::prof::Scope::new("traycore", msg, if msg == WM_TIMER { wp.0 } else { 0 });
+    match msg {
+        WM_TRAY_NIM if wp.0 != 0 => {
+            let data = &*(wp.0 as *const ShellTrayData);
+            if let Some(dir) = dump_dir() {
+                debug_log(dir, data);
+            }
+            let mut unknown_modify = false;
+            if data.signature == TRAY_SIGNATURE && data.message == NIM_MODIFY {
+                unknown_modify = ICONS.with(|c| c.try_borrow().map(|v| find_index(&v, &data.nid).is_none()).unwrap_or(false));
+            }
+            if data.signature == TRAY_SIGNATURE && handle(data.message, &data.nid) {
+                crate::menubar::request_tray_refresh();
+            }
+            LRESULT(unknown_modify as isize)
+        }
+        WM_TIMER if wp.0 == T_PRUNE => {
+            // drop icons of dead windows
+            let removed = ICONS.with(|c| {
+                let Ok(mut v) = c.try_borrow_mut() else { return false };
+                let before = v.len();
+                v.retain(|t| IsWindow(Some(HWND(t.hwnd as usize as *mut _))).as_bool());
+                before != v.len()
+            });
+            if removed {
+                crate::menubar::request_tray_refresh();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Our `Shell_TrayWnd`, on its own thread ("tray"): apps' `Shell_NotifyIcon` and
+/// `SHAppBarMessage` calls arrive here, and app-bar calls wait for Explorer's answer on this
+/// thread instead of stalling the Dock and Menu Bar.
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let sub = match msg {
         WM_TIMER => wp.0,
@@ -649,14 +698,13 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let mut data: ShellTrayData = std::mem::zeroed();
                 let n = (cds.cbData as usize).min(std::mem::size_of::<ShellTrayData>());
                 std::ptr::copy_nonoverlapping(cds.lpData as *const u8, &mut data as *mut _ as *mut u8, n);
-                if let Some(dir) = dump_dir() {
-                    debug_log(dir, &data);
-                }
-                if data.signature == TRAY_SIGNATURE && data.message == NIM_MODIFY {
-                    unknown_modify = ICONS.with(|c| c.try_borrow().map(|v| find_index(&v, &data.nid).is_none()).unwrap_or(false));
-                }
-                if data.signature == TRAY_SIGNATURE && handle(data.message, &data.nid) {
-                    crate::menubar::request_tray_refresh();
+                // the icon list lives on the UI thread: a short synchronous call there
+                let core = HWND(CORE.load(Ordering::Relaxed) as *mut _);
+                let mut res: usize = 0;
+                if !core.is_invalid()
+                    && SendMessageTimeoutW(core, WM_TRAY_NIM, WPARAM(&data as *const _ as usize), LPARAM(0), SMTO_NORMAL, 2000, Some(&mut res)).0 != 0
+                {
+                    unknown_modify = res != 0;
                 }
             }
             // Always let Explorer see the message too, without blocking the caller on Shell_NotifyIcon.
@@ -666,9 +714,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     return LRESULT(!unknown_modify as isize);
                 }
                 let mut res: usize = 0;
-                // Our own bars' app-bar calls (sent from this thread) can wait for a busy, just
-                // restarted Explorer: dropping one leaves a bar's screen space unreserved.
-                let timeout = if InSendMessage().as_bool() { SYNC_FORWARD_TIMEOUT_MS } else { 3000 };
+                // Our own bars' app-bar calls can wait for a busy, just restarted Explorer:
+                // dropping one leaves a bar's screen space unreserved.
+                let timeout = forward_timeout_ms(util::OWN_APPBAR_CALLS.load(Ordering::Relaxed) > 0);
                 let ok = SendMessageTimeoutW(
                     real,
                     WM_COPYDATA,
@@ -704,17 +752,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             LRESULT(0)
         }
-        WM_TIMER => {
-            // drop icons of dead windows
-            let removed = ICONS.with(|c| {
-                let Ok(mut v) = c.try_borrow_mut() else { return false };
-                let before = v.len();
-                v.retain(|t| IsWindow(Some(HWND(t.hwnd as usize as *mut _))).as_bool());
-                before != v.len()
-            });
-            if removed {
-                crate::menubar::request_tray_refresh();
-            }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            PostQuitMessage(0);
             LRESULT(0)
         }
         WM_SYSCOMMAND | WM_COMMAND | WM_HOTKEY => {
@@ -726,7 +766,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        _ if msg == crate::taskbar_created_msg() && msg != 0 && !util::SELF_BROADCAST.load(Ordering::SeqCst) => {
+        _ if msg == crate::taskbar_created_msg() && msg != 0 && !util::is_own_taskbar_created(lp) => {
             // Explorer restarted. Its new taskbar is found before ours, so the apps re-adding their
             // icons for it right now send them to Explorer: take first place again a little later
             // and ask them once more, twice, as Explorer's start keeps the machine busy for a few
@@ -851,6 +891,40 @@ pub fn start(hidden_exes: &[String], overflow_exes: &[String]) {
     HIDDEN_EXES.with(|h| *h.borrow_mut() = hidden_exes.iter().map(|s| s.to_lowercase()).collect());
     OVERFLOW_EXES.with(|o| *o.borrow_mut() = overflow_exes.iter().map(|s| s.to_lowercase()).collect());
     unsafe {
+        util::register_class(w!("WinDock.TrayCore"), Some(core_proc));
+        if let Ok(core) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("WinDock.TrayCore"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(util::hinstance()),
+            None,
+        ) {
+            CORE.store(core.0 as isize, Ordering::Relaxed);
+            SetTimer(Some(core), T_PRUNE, 5000, None);
+        }
+    }
+    let (tx, rx) = mpsc::channel::<isize>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    if std::thread::Builder::new().name("tray".into()).spawn(move || run_tray_thread(tx, go_rx)).is_err() {
+        return;
+    }
+    // (the tray thread does not call into this thread before it has sent its window)
+    let Ok(h) = rx.recv_timeout(std::time::Duration::from_secs(3)) else { return };
+    if h != 0 {
+        start_taskband(HWND(h as *mut _));
+    }
+    let _ = go_tx.send(());
+}
+
+fn run_tray_thread(tx: mpsc::Sender<isize>, go: mpsc::Receiver<()>) {
+    unsafe {
         util::register_class(w!("Shell_TrayWnd"), Some(tray_proc));
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -866,21 +940,27 @@ pub fn start(hidden_exes: &[String], overflow_exes: &[String]) {
             Some(util::hinstance()),
             None,
         ) else {
+            let _ = tx.send(0);
             return;
         };
         FAKE_TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
         // When WinDock runs as administrator, normal apps must still be able to reach us.
         crate::elevation::allow_messages(hwnd, &[WM_COPYDATA, WM_SYSCOMMAND, WM_COMMAND, WM_HOTKEY, crate::taskbar_created_msg()]);
-        start_taskband(hwnd);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetTimer(Some(hwnd), T_PRUNE, 5000, None);
         SetTimer(Some(hwnd), T_FIRST, 2000, None);
+        let _ = tx.send(hwnd.0 as isize);
+        // the UI thread sets up the taskband first
+        let _ = go.recv_timeout(std::time::Duration::from_secs(3));
         // Ask every running app to (re-)add its notification icons.
-        let msg = crate::taskbar_created_msg();
-        broadcast_taskbar_created(msg);
+        broadcast_taskbar_created(crate::taskbar_created_msg());
         // once more a bit later, for apps that were busy the first time
         REBROADCASTS_LEFT.store(1, Ordering::Relaxed);
         SetTimer(Some(hwnd), T_REBROADCAST, 3000, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 
@@ -902,9 +982,16 @@ pub fn stop() {
             if tb != 0 {
                 let _ = DestroyWindow(HWND(tb as *mut _));
             }
-            let _ = DestroyWindow(h);
+            // closed on its own thread; icon calls it forwards here meanwhile still get answers
+            let _ = SendMessageTimeoutW(h, WM_CLOSE, WPARAM(0), LPARAM(0), SMTO_NORMAL, 2000, None);
         }
         FAKE_TRAY.store(0, Ordering::Relaxed);
+        let core = CORE.swap(0, Ordering::Relaxed);
+        if core != 0 {
+            unsafe {
+                let _ = DestroyWindow(HWND(core as *mut _));
+            }
+        }
         // Make apps re-register with Explorer in case it missed anything.
         broadcast_taskbar_created(crate::taskbar_created_msg());
     }
@@ -1200,6 +1287,14 @@ mod tests {
             click_params(4, 7, WM_LBUTTONDBLCLK, pt),
             (makelong(1200, 28), makelong(WM_LBUTTONDBLCLK, 7) as isize)
         );
+    }
+
+    #[test]
+    fn our_own_app_bar_calls_wait_longer_for_explorer_than_other_apps() {
+        // an app's call is capped so App -> WinDock -> Explorer -> App never deadlocks for long;
+        // our bars' own calls can wait for a busy, just restarted Explorer
+        assert_eq!(forward_timeout_ms(false), SYNC_FORWARD_TIMEOUT_MS);
+        assert_eq!(forward_timeout_ms(true), 3000);
     }
 
     #[test]

@@ -245,7 +245,7 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         _ => {
             if msg == crate::taskbar_created_msg() && msg != 0 {
-                if !util::SELF_BROADCAST.load(Ordering::SeqCst) && !is_active() {
+                if !util::is_own_taskbar_created(lp) && !is_active() {
                     add_standby_tray();
                 }
                 return LRESULT(0);

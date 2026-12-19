@@ -1420,8 +1420,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(Some(hwnd), T_TITLE_DEBOUNCE);
             LAST_TITLE_UPDATE.with(|c| c.set(Some(Instant::now())));
             with_all(|b| {
-                b.check_fullscreen();
-                if b.update_foreground() {
+                {
+                    let _prof = crate::prof::Scope::new("fgswitch", 0, 1);
+                    b.check_fullscreen();
+                }
+                let changed = {
+                    let _prof = crate::prof::Scope::new("fgswitch", 0, 2);
+                    b.update_foreground()
+                };
+                if changed {
+                    let _prof = crate::prof::Scope::new("fgswitch", 0, 3);
                     b.render();
                 }
             });
@@ -1465,7 +1473,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         _ => {
             if msg == crate::taskbar_created_msg() && msg != 0 {
-                if util::SELF_BROADCAST.load(Ordering::SeqCst) {
+                if util::is_own_taskbar_created(lp) {
                     return LRESULT(0); // our own broadcast (tray start), not an Explorer restart
                 }
                 let reserve = with(|b| b.cfg.reserve_space).unwrap_or(false);
