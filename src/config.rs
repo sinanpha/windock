@@ -44,7 +44,7 @@ pub struct Config {
     pub menubar_height: f32,
     /// Độ đậm nền menu bar (0-255).
     pub menubar_opacity: u8,
-    /// Ngôn ngữ giao diện: "auto" (theo Windows), "en", "vi", "zh", "ko".
+    /// Ngôn ngữ giao diện: "en" (mặc định), "vi", "zh", "ko", hoặc "auto" (theo Windows).
     pub language: String,
     /// Định dạng ngày (GetDateFormatEx), ví dụ "ddd d MMM".
     pub date_format: String,
@@ -83,7 +83,7 @@ impl Default for Config {
             dock_opacity: 175,
             menubar_height: 28.0,
             menubar_opacity: 185,
-            language: "auto".into(),
+            language: "en".into(),
             date_format: "ddd d MMM".into(),
             time_format: String::new(),
             tray_hidden: vec![],

@@ -37,7 +37,7 @@ Most "Mac dock for Windows" projects copy macOS: a fake Launchpad, a fake Contro
 And it stays light:
 - **Native and tiny.** Pure Rust on the Win32 API, drawn with tiny-skia and DirectWrite. No WebView, no Electron, no .NET. About a 3 MB download and around 15 MB of RAM while running.
 - **Easy to undo.** Pause or quit WinDock and the original Windows taskbar comes straight back.
-- **Four languages.** English, Tiếng Việt, 中文 (简体) and 한국어. WinDock follows your Windows display language, or you can choose one in Settings.
+- **Four languages.** English, Tiếng Việt, 中文 (简体) and 한국어. English by default; pick another, or *Windows default*, in Settings › Overview › Language.
 
 ## Features
 
@@ -133,7 +133,7 @@ The installer is not code-signed yet, so SmartScreen shows "Windows protected yo
 Yes. It is free and open source under the MIT License, with no ads and no telemetry.
 
 **Which languages does WinDock support?**
-English, Vietnamese (Tiếng Việt), Simplified Chinese (中文) and Korean (한국어). It follows your Windows display language; change it under **Settings › Overview › Language**.
+English, Vietnamese (Tiếng Việt), Simplified Chinese (中文) and Korean (한국어). English is the default. Change it under **Settings › Overview › Language**, where *Windows default* follows your Windows display language.
 
 **Does it work with several monitors?**
 Yes. Each display gets its own Dock and Menu Bar, and they rebuild themselves when you plug a display in or out.

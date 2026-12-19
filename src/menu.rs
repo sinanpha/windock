@@ -132,6 +132,10 @@ pub enum Anchor {
     AboveCenter { x: i32, bottom: i32 },
     /// Left-aligned at `x`, sitting cleanly below `top` (used for Menu bar & Settings dropdowns).
     BelowLeft { x: i32, top: i32 },
+    /// A dropdown control's menu: left-aligned at `x` below `top` (under the control), or, when
+    /// there is no room below, ending at `above` (over the control's top edge) so it never covers
+    /// the control: the release of the click that opened it would otherwise pick an item.
+    Dropdown { x: i32, top: i32, above: i32 },
     /// Centered on cursor `x`, opening above `y` (used for Standby Explorer tray icon).
     AboveCursor { x: i32, y: i32 },
 }
@@ -140,6 +144,7 @@ fn anchor_point(anchor: Anchor) -> POINT {
     match anchor {
         Anchor::AboveCenter { x, bottom } => POINT { x, y: bottom },
         Anchor::BelowLeft { x, top } => POINT { x, y: top },
+        Anchor::Dropdown { x, top, .. } => POINT { x, y: top },
         Anchor::AboveCursor { x, y } => POINT { x, y },
     }
 }
@@ -169,6 +174,15 @@ fn place_popup(anchor: Anchor, w: i32, h: i32, mon: RECT, margin: i32) -> (i32, 
                 top.max(min_y)
             } else {
                 clamp_i32(top - h, min_y, max_y)
+            };
+            (px, py)
+        }
+        Anchor::Dropdown { x, top, above } => {
+            let px = clamp_i32(x, min_x, max_x);
+            let py = if top + h <= mon.bottom - margin {
+                top.max(min_y)
+            } else {
+                clamp_i32(above - h, min_y, max_y)
             };
             (px, py)
         }
@@ -915,6 +929,17 @@ mod tests {
         assert_eq!((x, y), (100, 40));
         let (_, fy) = place_popup(Anchor::BelowLeft { x: 100, top: 980 }, 200, 180, mon(), 8);
         assert_eq!(fy, 800);
+    }
+
+    #[test]
+    fn dropdown_opens_below_its_control_or_wholly_above_it() {
+        // room below: just under the control
+        let (x, y) = place_popup(Anchor::Dropdown { x: 100, top: 400, above: 352 }, 200, 180, mon(), 8);
+        assert_eq!((x, y), (100, 400));
+        // no room below: above the control, never over it (the click's release would pick an item)
+        let (_, fy) = place_popup(Anchor::Dropdown { x: 100, top: 984, above: 936 }, 200, 180, mon(), 8);
+        assert_eq!(fy, 936 - 180);
+        assert!(fy + 180 <= 936, "the menu must not cover the control");
     }
 
     #[test]

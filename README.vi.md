@@ -1,4 +1,4 @@
-# WinDock: taskbar Windows 11, tách thành Dock và Menu Bar
+﻿# WinDock: taskbar Windows 11, tách thành Dock và Menu Bar
 
 [English](README.md) · **Tiếng Việt** · [⬇ Tải về](https://github.com/sinanpha/windock/releases/latest)
 
@@ -6,7 +6,7 @@
 
 **Không phải bản sao macOS.** Start, Thông báo, Quick Settings (Wi-Fi, âm lượng, độ sáng) vẫn là của Windows 11; Dock hoạt động như taskbar Windows 11 (xem trước cửa sổ, jump list, badge, tiến trình). WinDock chỉ đổi bố cục: tách taskbar thành Dock ở dưới và Menu Bar ở trên.
 
-Dock + Menu Bar kiểu macOS cho Windows 11, miễn phí, mã nguồn mở, viết hoàn toàn bằng Rust (Win32 API qua crate `windows`, vẽ hình bằng `tiny-skia`, vẽ chữ bằng DirectWrite với Segoe UI Variable và Segoe Fluent Icons). Không dùng WebView hay Electron, file exe khoảng 3 MB, chạy tốn khoảng 15 MB RAM. Giao diện có 4 ngôn ngữ: English, Tiếng Việt, 中文 (简体), 한국어 (mặc định theo ngôn ngữ Windows, đổi ở Cài đặt › Tổng quan › Ngôn ngữ).
+Dock + Menu Bar kiểu macOS cho Windows 11, miễn phí, mã nguồn mở, viết hoàn toàn bằng Rust (Win32 API qua crate `windows`, vẽ hình bằng `tiny-skia`, vẽ chữ bằng DirectWrite với Segoe UI Variable và Segoe Fluent Icons). Không dùng WebView hay Electron, file exe khoảng 3 MB, chạy tốn khoảng 15 MB RAM. Giao diện có 4 ngôn ngữ: English, Tiếng Việt, 中文 (简体), 한국어 (mặc định tiếng Anh; đổi ở Cài đặt › Tổng quan › Ngôn ngữ, chọn *Theo Windows* để theo ngôn ngữ của Windows).
 
 ## Cài đặt
 
@@ -113,7 +113,7 @@ window_previews = true     # rê chuột lên icon để xem trước cửa sổ
 dock_opacity = 175
 menubar_height = 28.0
 menubar_opacity = 185
-language = "auto"          # "auto" (theo Windows), "en", "vi", "zh", "ko"
+language = "en"            # "en" (mặc định), "vi", "zh", "ko", "auto" (theo Windows)
 date_format = "ddd d MMM"  # theo GetDateFormatEx
 time_format = ""           # trống = theo hệ thống
 tray_hidden = ["onedrive.exe"]   # ẩn icon khay của các exe này

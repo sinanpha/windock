@@ -323,6 +323,13 @@ mod tests {
     }
 
     #[test]
+    fn english_is_the_default_whatever_the_windows_language() {
+        let default = crate::config::Config::default().language;
+        assert_eq!(resolve(&default, 0x0412), Lang::En, "Korean Windows");
+        assert_eq!(resolve(&default, 0x042A), Lang::En, "Vietnamese Windows");
+    }
+
+    #[test]
     fn a_string_is_looked_up_by_its_vietnamese_source() {
         assert_eq!(lookup(Lang::En, "Thùng rác"), "Trash");
         assert_eq!(lookup(Lang::Zh, "Thùng rác"), "回收站");

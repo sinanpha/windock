@@ -2545,10 +2545,13 @@ fn choice_menu(f: Field, hwnd: HWND) {
             .find(|h| matches!(h.act, Act::Choice(g) if g == f))
             .map(|h| {
                 let mut pt = POINT { x: h.rect.0.round() as i32, y: s.content_to_client_y(h.rect.1 + h.rect.3).round() as i32 };
+                let mut up = POINT { x: pt.x, y: s.content_to_client_y(h.rect.1).round() as i32 };
                 unsafe {
                     let _ = ClientToScreen(hwnd, &mut pt);
+                    let _ = ClientToScreen(hwnd, &mut up);
                 }
-                crate::menu::Anchor::BelowLeft { x: pt.x, top: pt.y + (4.0 * s.scale).round() as i32 }
+                let gap = (4.0 * s.scale).round() as i32;
+                crate::menu::Anchor::Dropdown { x: pt.x, top: pt.y + gap, above: up.y - gap }
             })
             .unwrap_or_else(|| {
                 let p = util::cursor_pos();
