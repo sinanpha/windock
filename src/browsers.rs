@@ -166,10 +166,9 @@ pub fn profile_key_from_aumid(base: &str, aumid: &str) -> Option<String> {
         return Some("Default".into());
     }
     let prefix = format!("{base}.UserData.");
-    if aumid.len() > prefix.len() && aumid[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-        return Some(aumid[prefix.len()..].to_string());
-    }
-    None
+    // (`split_at_checked`: another app's id may have an accented letter at that place)
+    let (head, dir) = aumid.split_at_checked(prefix.len())?;
+    (!dir.is_empty() && head.eq_ignore_ascii_case(&prefix)).then(|| dir.to_string())
 }
 
 #[derive(Deserialize)]
@@ -262,6 +261,13 @@ pub fn delete_own_shortcut(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_aumid_with_accented_letters_is_no_profile_and_no_crash() {
+        // the prefix "Chrome.UserData." ends inside the three bytes of the last letter
+        assert_eq!(profile_key_from_aumid("Chrome", "Chrome.UserDataả"), None);
+        assert_eq!(profile_key_from_aumid("Chrome", "Trình duyệt của tôi"), None);
+    }
 
     #[test]
     fn aumid_round_trip() {

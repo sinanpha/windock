@@ -143,10 +143,11 @@ fn explorer_window_of(h: HWND) -> HWND {
 }
 
 fn post_sync_tabs(tid: u32) {
-    if !SYNC_PENDING.swap(true, Ordering::AcqRel) {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0));
-        }
+    if !SYNC_PENDING.swap(true, Ordering::AcqRel)
+        && unsafe { PostThreadMessageW(tid, WM_SYNC_TABS, WPARAM(0), LPARAM(0)) }.is_err()
+    {
+        // The worker is gone: nobody would clear the flag, and tabs would never sync again.
+        SYNC_PENDING.store(false, Ordering::Release);
     }
 }
 
@@ -496,6 +497,8 @@ fn worker_main() {
         // Ensure the thread message queue exists before publishing tid.
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        // A sync the previous worker was asked for but did not get to is not coming any more.
+        SYNC_PENDING.store(false, Ordering::SeqCst);
         WORKER_TID.store(tid, Ordering::SeqCst);
         WORKER_STATE.store(WORKER_RUNNING, Ordering::SeqCst);
 
@@ -2684,6 +2687,13 @@ fn merge_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_sync_that_cannot_be_sent_does_not_block_the_next_ones() {
+        // the worker thread is gone (merging was turned off): nobody would clear the flag
+        post_sync_tabs(0);
+        assert!(!SYNC_PENDING.load(Ordering::Acquire));
+    }
 
     #[test]
     fn tab_title_changes_are_watched_in_explorer_only() {

@@ -1,6 +1,6 @@
 [package]
 name = "windock"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "macOS-style Dock + Menu Bar for Windows 11, written in Rust"
 license = "MIT"
@@ -42,6 +42,8 @@ features = [
   "Win32_System_Power",
   "Win32_System_LibraryLoader",
   "Win32_System_Console",
+  "Win32_System_Recovery",
+  "Win32_System_SystemInformation",
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_RemoteDesktop",

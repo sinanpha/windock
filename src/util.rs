@@ -84,7 +84,13 @@ fn monitor_of(hm: HMONITOR) -> Option<Monitor> {
     }
 }
 
-/// All monitors, the primary one first.
+/// While no display is on (standby, a remote session disconnected) Windows stands in a monitor
+/// named "WinDisc", 1024x768, that nobody sees.
+fn is_stand_in_monitor(device: &str) -> bool {
+    device.eq_ignore_ascii_case("WinDisc")
+}
+
+/// All monitors, the primary one first; none while every display is off.
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> windows::core::BOOL {
         let v = &mut *(lp.0 as *mut Vec<HMONITOR>);
@@ -95,9 +101,15 @@ pub fn monitors() -> Vec<Monitor> {
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut handles as *mut _ as isize));
     }
-    let mut v: Vec<Monitor> = handles.into_iter().filter_map(monitor_of).collect();
+    let mut v: Vec<Monitor> =
+        handles.into_iter().filter_map(monitor_of).filter(|m| !is_stand_in_monitor(&m.device)).collect();
     v.sort_by_key(|m| (!m.primary, m.rect.left, m.rect.top));
     v
+}
+
+/// False once the monitor behind a handle is gone (or got a new handle).
+pub fn monitor_exists(hm: HMONITOR) -> bool {
+    monitor_of(hm).is_some()
 }
 
 /// Rectangle and DPI scale of a monitor.
@@ -339,7 +351,7 @@ fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
 }
 
 /// The foreground app holds the mouse with a hidden window: OLE's drag & drop tracker, so a
-/// drag (a file, an image, textâ€¦) is under way rather than a selection or a window move.
+/// drag (a file, an image, text…) is under way rather than a selection or a window move.
 pub fn foreground_drag_capture() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -494,7 +506,7 @@ fn syscommand(h: HWND, cmd: u32) {
 const ANSWER_MS: u32 = 150;
 
 /// Does the window's app answer within [`ANSWER_MS`]? Every synchronous call into another
-/// app's window (ShowWindow, SetWindowPos, BringWindowToTopâ€¦) waits until that app handles
+/// app's window (ShowWindow, SetWindowPos, BringWindowToTop…) waits until that app handles
 /// it: a hung or busy app would freeze WinDock's UI thread with it. Those calls go
 /// asynchronously (or are skipped) when it doesn't answer.
 pub fn answers(h: HWND) -> bool {
@@ -892,7 +904,7 @@ pub fn launch(path: &str, args: Option<&str>) {
     launch_verb("open", path, args);
 }
 
-/// ShellExecute on a background thread ("open", "runas", â€¦).
+/// ShellExecute on a background thread ("open", "runas", …).
 pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
     crate::explorer_tabs::note_own_launch();
     unsafe {
@@ -1295,7 +1307,7 @@ fn rect_covers(r: &RECT, mon: &RECT) -> bool {
     r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
 }
 
-/// For windows in z-order: None = ignore this window (invisible, ours, a small overlayâ€¦),
+/// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
 /// Some(covers) = the first real window on the monitor, and whether it covers it all.
 unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
@@ -1381,6 +1393,13 @@ pub const APPBAR_SETTLE_MS: u32 = 150;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stand_in_for_switched_off_displays_gets_no_bars() {
+        assert!(is_stand_in_monitor("WinDisc"));
+        assert!(!is_stand_in_monitor(r"\\.\DISPLAY1"));
+        assert!(!monitor_exists(HMONITOR::default()));
+    }
 
     #[test]
     fn our_own_taskbar_created_broadcast_is_told_from_explorers() {

@@ -7,7 +7,7 @@
 ; start-with-Windows entries; settings in %APPDATA%\WinDock are kept unless the user asks.
 
 #define AppName "WinDock"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 #define AppPublisher "WinDock contributors"
 #define AppURL "https://github.com/sinanpha/windock"
 #define AppExe "windock.exe"

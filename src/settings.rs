@@ -2464,7 +2464,7 @@ fn run(act: Act, hwnd: HWND, x: f32) {
         Act::Choice(f) => choice_menu(f, hwnd),
         Act::RunElevated => {
             if elevation::relaunch_elevated() {
-                crate::quit();
+                crate::quit("starting again as administrator");
             }
         }
         Act::SetTrayState(exe, state) => {
@@ -2533,7 +2533,7 @@ fn run(act: Act, hwnd: HWND, x: f32) {
             crate::explorer_tabs::merge_once_async();
         }
         Act::Restart => crate::restart(),
-        Act::QuitApp => crate::quit(),
+        Act::QuitApp => crate::quit("settings"),
     }
 }
 

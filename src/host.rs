@@ -25,6 +25,11 @@ use crate::tray;
 use crate::util::{self, HOST_HWND, WM_APP_HOST_TRAY, WM_APP_SETTINGS};
 
 const STANDBY_TRAY_UID: u32 = 1;
+/// Monitors came, went or changed: look again once things settle.
+const T_DISPLAY: usize = 1;
+const DISPLAY_SETTLE_MS: u32 = 1000;
+/// Every display is off (standby, lid closed): keep the bars and look again this much later.
+const DISPLAY_OFF_MS: u32 = 5000;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KEEP_TASKBAR: AtomicBool = AtomicBool::new(false);
@@ -137,6 +142,40 @@ fn stop_bars() {
     taskbar::restore();
 }
 
+/// Give every monitor its bars soon (monitors or the settings about them changed).
+pub fn request_monitor_sync() {
+    let hwnd = util::hwnd_of(&HOST_HWND);
+    if !hwnd.is_invalid() {
+        unsafe { SetTimer(Some(hwnd), T_DISPLAY, 1, None) };
+    }
+}
+
+fn sync_monitors(hwnd: HWND) {
+    if !is_active() {
+        return; // the bars are made for the monitors of the moment when WinDock is on again
+    }
+    if crate::menu::dismiss() {
+        // the menu belongs to a bar that may go: let its own message loop end first
+        unsafe { SetTimer(Some(hwnd), T_DISPLAY, 50, None) };
+        return;
+    }
+    let cfg = config::load();
+    let mons = dock::bar_monitors(&cfg);
+    if mons.is_empty() {
+        unsafe { SetTimer(Some(hwnd), T_DISPLAY, DISPLAY_OFF_MS, None) };
+        return;
+    }
+    let (have, want) = (dock::monitor_devices().len(), mons.len());
+    if have != want {
+        crate::log::write(&format!("monitors: {have} -> {want}"));
+    }
+    preview::hide();
+    crate::tray_overflow::hide();
+    tooltip::hide();
+    menubar::sync_monitors(&cfg, &mons);
+    dock::sync_monitors(&cfg, &mons);
+}
+
 /// Create the persistent hidden `WinDock.Host` controller window and start either
 /// Active (default) or Standby (when restarted from inside Standby).
 pub fn init(keep_tb: bool, start_standby: bool) {
@@ -213,7 +252,7 @@ fn standby_menu(hwnd: HWND) {
     match crate::menu::show(hwnd, anchor, &items) {
         1 => settings::open(),
         2 => set_active(true),
-        3 => crate::quit(),
+        3 => crate::quit("menu"),
         _ => {}
     }
 }
@@ -236,12 +275,21 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                crate::cleanup();
+                crate::end_session();
             }
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            SetTimer(Some(hwnd), T_DISPLAY, DISPLAY_SETTLE_MS, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_DISPLAY => {
+            let _ = KillTimer(Some(hwnd), T_DISPLAY);
+            sync_monitors(hwnd);
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            crate::quit();
+            crate::quit("asked to close");
             LRESULT(0)
         }
         _ => {

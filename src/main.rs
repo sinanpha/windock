@@ -33,6 +33,7 @@ mod settings_frame;
 mod shellq;
 mod spring;
 mod jumplist;
+mod log;
 mod shellview;
 mod sysinfo;
 mod taskbar;
@@ -52,6 +53,7 @@ use std::sync::OnceLock;
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Console::*;
+use windows::Win32::System::Recovery::RESTART_NO_REBOOT;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -75,15 +77,25 @@ pub fn cleanup() {
     host::shutdown();
 }
 
-pub fn quit() {
+/// End WinDock; `why` goes into the journal.
+pub fn quit(why: &str) {
+    log::write(&format!("quit: {why}"));
     unsafe { PostQuitMessage(0) };
+}
+
+/// Windows is signing out, or closes WinDock to update or replace a file. In the second case
+/// nobody ends the process for us: without quitting it stayed on with no bars, and no other
+/// copy could start.
+pub fn end_session() {
+    quit("Windows ends the session or closes the app");
+    cleanup();
 }
 
 pub fn restart() {
     RESTART.store(true, Ordering::SeqCst);
     REOPEN_SETTINGS.store(settings::is_open(), Ordering::SeqCst);
     RESTART_STANDBY.store(!host::is_active(), Ordering::SeqCst);
-    quit();
+    quit("restart");
 }
 
 /// WinDock's own menu items (ids 10..20), shared by the dock background and the menu bar.
@@ -107,12 +119,12 @@ pub fn run_app_menu(cmd: usize) {
     match cmd {
         10 => util::launch("notepad.exe", Some(&format!("\"{}\"", config::path().display()))),
         11 => restart(),
-        12 => quit(),
+        12 => quit("menu"),
         13 => util::open_task_manager(),
         14 => settings::open(),
         15 => {
             if elevation::relaunch_elevated() {
-                quit();
+                quit("starting again as administrator");
             }
         }
         16 => host::set_active(false),
@@ -181,7 +193,7 @@ fn main() {
                 }) == Some(true);
             if !acquired {
                 // Started again while running: show the WinDock window of the running copy.
-                if let Some(h) = find_running_host() {
+                if let Some(h) = find_running_host().filter(|_| !restarting) {
                     let _ = PostMessageW(Some(h), util::WM_APP_SETTINGS, WPARAM(0), LPARAM(0));
                 }
                 return;
@@ -189,10 +201,20 @@ fn main() {
         }
 
         taskbar_created_msg();
+        log::write(&format!(
+            "start {}{} {}",
+            env!("CARGO_PKG_VERSION"),
+            if elevation::is_elevated() { " (administrator)" } else { "" },
+            args[1..].join(" ")
+        ));
+        // Should WinDock ever crash or hang, Windows starts it again (once it ran for a minute).
+        let _ = windows::Win32::System::Recovery::RegisterApplicationRestart(w!("--restart"), RESTART_NO_REBOOT);
 
         // Never leave the user without a taskbar, even if we panic.
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+            log::write(&format!("panic at {at}"));
             // A panic on a worker thread (Explorer tabs, launcher) leaves the app running: then
             // restoring would show the native taskbar next to the Dock until a restart.
             if GetCurrentThreadId() == MAIN_THREAD.load(Ordering::SeqCst) {
@@ -231,7 +253,9 @@ fn main() {
                     host::keep_taskbar(),
                 );
                 cmd.args(&flags);
-                let _ = cmd.spawn();
+                if let Err(e) = cmd.spawn() {
+                    log::write(&format!("could not start again: {e}"));
+                }
             }
         }
         // Everything is released: end here instead of unloading the DLLs, where a shell DLL

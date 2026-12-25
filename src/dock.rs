@@ -33,7 +33,6 @@ const T_ANIM: usize = 1;
 const T_REFRESH: usize = 2;
 const T_TASKBAR: usize = 3;
 const T_PROGRESS: usize = 4;
-const T_DISPLAY: usize = 5;
 const T_REFRESH_DEBOUNCE: usize = 6;
 /// Coalesces bursts of ABN_POSCHANGED (see `APPBAR_SETTLE_MS`).
 const T_APPBAR: usize = 7;
@@ -539,7 +538,7 @@ impl Dock {
             let (ix, iy, sz) = self.layout[i];
             if let Some((key, (cx, cy), _)) = &dragging {
                 if *key == e.key {
-                    let dx = (cx - sz / 2.0).clamp(0.0, w as f32 - sz);
+                    let dx = (cx - sz / 2.0).clamp(0.0, (w as f32 - sz).max(0.0));
                     let dy = (cy - sz / 2.0).min(iy).max(0.0);
                     dragged = Some((i, dx, dy, sz));
                     continue;
@@ -1969,15 +1968,8 @@ fn sync_appbar_all() {
     }
 }
 
-/// After WM_DISPLAYCHANGE: rebuild the bars if monitors came or went, else just re-layout.
-fn on_display_change() {
-    let Some(cfg) = with(|d| d.cfg.clone()) else { return };
-    let want: Vec<String> = bar_monitors(&cfg).iter().map(|m| m.device.clone()).collect();
-    if want != monitor_devices() {
-        crate::restart();
-        return;
-    }
-    let mons = util::monitors();
+/// The monitors changed resolution, scale or position: re-layout every dock.
+fn relayout(mons: &[util::Monitor]) {
     let mut scale_changed = false;
     with_all(|d| {
         let old_scale = d.scale;
@@ -2274,10 +2266,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // settings changed config.toml: apply it to every dock (wp.0 == 1 => live slider preview)
             let preview_only = wp.0 != 0;
             let cfg = config::load();
-            let layout_changed = with(|d| d.cfg.all_monitors != cfg.all_monitors || d.cfg.dock_all_windows != cfg.dock_all_windows);
-            if layout_changed == Some(true) {
-                crate::restart(); // docks are added / removed: rebuild them all
-                return LRESULT(0);
+            if with(|d| d.cfg.all_monitors != cfg.all_monitors || d.cfg.dock_all_windows != cfg.dock_all_windows) == Some(true) {
+                crate::host::request_monitor_sync(); // docks are added / removed
             }
             let resized_icons = with(|d| {
                 d.icons_need_reload
@@ -2339,10 +2329,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 T_SPRING => {
                     let now = crate::spring::now_ms();
                     with(|d| d.spring_poll(now));
-                }
-                T_DISPLAY => {
-                    let _ = KillTimer(Some(hwnd), T_DISPLAY);
-                    on_display_change();
                 }
                 T_APPBAR => {
                     let _ = KillTimer(Some(hwnd), T_APPBAR);
@@ -2425,13 +2411,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
-            // monitors connected / disconnected / resized: look again once things settle
-            if hwnd == hwnd_of(&DOCK_HWND) {
-                SetTimer(Some(hwnd), T_DISPLAY, 1000, None);
-            }
-            LRESULT(0)
-        }
+        // (a dock whose monitor just went waits for `sync_monitors`: laid out now, it would land
+        // on the primary monitor and reserve space there)
+        WM_DPICHANGED if with(|d| util::monitor_exists(d.hmon)) == Some(false) => LRESULT(0),
         WM_DPICHANGED => {
             let mut scale_changed = false;
             with(|d| {
@@ -2457,12 +2439,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                crate::cleanup();
+                crate::end_session();
             }
             LRESULT(0)
         }
         WM_CLOSE => {
-            crate::quit();
+            crate::quit("closed by another program");
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -2683,12 +2665,92 @@ pub fn create(cfg: &Config) {
     for (i, m) in mons.iter().enumerate() {
         create_one(cfg, m, i == 0, multi && !cfg.dock_all_windows);
     }
+    install_hooks();
+    elect_hub();
+}
+
+/// Which monitors lose and gain a bar, from the monitors that have one now to those that should.
+#[derive(Debug, PartialEq)]
+pub struct BarChanges {
+    pub remove: Vec<String>,
+    pub add: Vec<String>,
+}
+
+pub fn bar_changes(have: &[String], want: &[String]) -> BarChanges {
+    BarChanges {
+        remove: have.iter().filter(|d| !want.contains(d)).cloned().collect(),
+        add: want.iter().filter(|d| !have.contains(d)).cloned().collect(),
+    }
+}
+
+/// Monitors came or went, or changed: give each its dock. The docks of the monitors that stayed
+/// are kept as they are (WinDock used to restart here: every sleep or wake-up with an external
+/// monitor made the Dock and the menu bar vanish and the Windows taskbar flash by).
+pub fn sync_monitors(cfg: &Config, mons: &[util::Monitor]) {
+    let want: Vec<String> = mons.iter().map(|m| m.device.clone()).collect();
+    let changes = bar_changes(&monitor_devices(), &want);
+    let gone: Vec<(HWND, bool)> = DOCKS.with(|d| {
+        d.borrow().iter().filter(|x| changes.remove.contains(&x.device)).map(|x| (x.hwnd, x.cfg.reserve_space)).collect()
+    });
+    for &(hwnd, reserve) in &gone {
+        destroy_one(hwnd, reserve);
+    }
+    let own_windows_only = mons.len() > 1 && !cfg.dock_all_windows;
+    DOCKS.with(|d| {
+        let mut d = d.borrow_mut();
+        d.retain(|x| !gone.iter().any(|(h, _)| *h == x.hwnd));
+        for x in d.iter_mut() {
+            x.own_windows_only = own_windows_only;
+        }
+    });
+    for m in mons.iter().filter(|m| changes.add.contains(&m.device)) {
+        create_one(cfg, m, hwnd_of(&DOCK_HWND).is_invalid(), own_windows_only);
+    }
+    // the primary monitor's dock comes first: it is the hub
+    DOCKS.with(|d| d.borrow_mut().sort_by_key(|x| want.iter().position(|w| *w == x.device)));
+    elect_hub();
+    relayout(mons);
+    perform_refresh_all(); // windows moved to the monitors that are left
+}
+
+/// Make the first dock the hub, the window that gets the app-wide messages and timer.
+fn elect_hub() {
+    let Some(hub) = DOCKS.with(|d| d.borrow().first().map(|x| x.hwnd)) else { return };
+    let docks: Vec<HWND> = DOCKS.with(|d| d.borrow().iter().map(|x| x.hwnd).collect());
     unsafe {
-        let hub = hwnd_of(&DOCK_HWND);
-        install_hooks();
+        for h in docks.into_iter().filter(|h| *h != hub) {
+            let _ = DeregisterShellHookWindow(h);
+            let _ = KillTimer(Some(h), T_TASKBAR);
+        }
+        DOCK_HWND.store(hub.0 as isize, Ordering::SeqCst);
         // shell hook: HSHELL_FLASH when an app flashes its taskbar button (new message…)
         let _ = RegisterShellHookWindow(hub);
         crate::elevation::allow_messages(hub, &[shellhook_msg()]);
+        SetTimer(Some(hub), T_TASKBAR, 2500, None);
+    }
+    apps::announce_finished_icons(hub);
+}
+
+/// Requests still queued for a hub that is gone would keep these set forever: badges, progress,
+/// new windows and full-screen hiding would stop updating.
+fn forget_pending() {
+    REFRESH_PENDING.store(false, Ordering::SeqCst);
+    FG_PENDING.store(false, Ordering::SeqCst);
+    REDRAW_PENDING.store(false, Ordering::SeqCst);
+}
+
+fn destroy_one(hwnd: HWND, reserve: bool) {
+    if reserve {
+        crate::shellq::remove(hwnd);
+    }
+    unsafe {
+        if hwnd == hwnd_of(&DOCK_HWND) {
+            let _ = DeregisterShellHookWindow(hwnd);
+            DOCK_HWND.store(0, Ordering::SeqCst);
+            forget_pending();
+        }
+        filedrop::unregister(hwnd);
+        let _ = DestroyWindow(hwnd);
     }
 }
 
@@ -2796,9 +2858,6 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
         if std::env::var_os("WINDOCK_FAKE_CURSOR").is_some() && primary {
             with_hwnd(hwnd, |d| d.ensure_anim());
         }
-        if primary {
-            SetTimer(Some(hwnd), T_TASKBAR, 2500, None);
-        }
         filedrop::register(hwnd);
     }
 }
@@ -2815,26 +2874,12 @@ pub fn destroy() {
     });
     let docks: Vec<(HWND, bool)> =
         DOCKS.with(|d| d.borrow().iter().map(|x| (x.hwnd, x.cfg.reserve_space)).collect());
-    let hub = hwnd_of(&DOCK_HWND);
     for (hwnd, reserve) in docks {
-        if reserve {
-            crate::shellq::remove(hwnd);
-        }
-        unsafe {
-            if hwnd == hub {
-                let _ = DeregisterShellHookWindow(hwnd);
-            }
-            filedrop::unregister(hwnd);
-            let _ = DestroyWindow(hwnd);
-        }
+        destroy_one(hwnd, reserve);
     }
     DOCKS.with(|d| d.borrow_mut().clear());
     DOCK_HWND.store(0, Ordering::SeqCst);
-    REFRESH_PENDING.store(false, Ordering::SeqCst);
-    // A redraw / foreground request still queued for the destroyed hub would keep these set
-    // forever (badges, progress and fullscreen hiding would stop updating after Standby).
-    FG_PENDING.store(false, Ordering::SeqCst);
-    REDRAW_PENDING.store(false, Ordering::SeqCst);
+    forget_pending();
 }
 
 /// Device names of the monitors that have a dock, to notice monitors being (dis)connected.
@@ -2855,6 +2900,18 @@ fn dock_appbar_thickness(panel_h: f32, bottom_margin: f32, scale: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_bars_of_monitors_that_came_or_went_change() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // the external monitor sleeps, then wakes up
+        assert_eq!(bar_changes(&v(&["D1", "D2"]), &v(&["D1"])), BarChanges { remove: v(&["D2"]), add: vec![] });
+        assert_eq!(bar_changes(&v(&["D1"]), &v(&["D1", "D2"])), BarChanges { remove: vec![], add: v(&["D2"]) });
+        // another monitor became the primary one: nothing to rebuild
+        assert_eq!(bar_changes(&v(&["D1", "D2"]), &v(&["D2", "D1"])), BarChanges { remove: vec![], add: vec![] });
+        // lid closed: only the external monitor is left
+        assert_eq!(bar_changes(&v(&["D1"]), &v(&["D2"])), BarChanges { remove: v(&["D1"]), add: v(&["D2"]) });
+    }
 
     #[test]
     fn compact_dock_reserves_less_height_than_windows_taskbar_at_32px_icons() {

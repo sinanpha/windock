@@ -10,9 +10,9 @@ Dock + Menu Bar kiểu macOS cho Windows 11, miễn phí, mã nguồn mở, vi�
 
 ## Cài đặt
 
-1. Tải **`WinDock-Setup-0.1.0.exe`** ở [bản phát hành mới nhất](https://github.com/sinanpha/windock/releases/latest).
+1. Tải **`WinDock-Setup-0.1.1.exe`** ở [bản phát hành mới nhất](https://github.com/sinanpha/windock/releases/latest).
 2. Chạy file cài. WinDock cài cho tài khoản của bạn, không cần quyền quản trị, vào `%LOCALAPPDATA%\Programs\WinDock`.
-3. Không muốn cài: tải **`WinDock-0.1.0-portable-x64.zip`**, giải nén rồi chạy `windock.exe`.
+3. Không muốn cài: tải **`WinDock-0.1.1-portable-x64.zip`**, giải nén rồi chạy `windock.exe`.
 
 Yêu cầu Windows 11 64-bit. File cài chưa được ký số nên SmartScreen có thể cảnh báo: bấm *More info › Run anyway*. Gỡ cài đặt ở *Settings › Apps › Installed apps › WinDock*: taskbar Windows trở lại, bạn chọn giữ hoặc xoá cài đặt.
 

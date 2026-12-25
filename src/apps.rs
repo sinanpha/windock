@@ -481,6 +481,17 @@ pub fn take_finished_icons() -> bool {
     any
 }
 
+/// A new hub Dock `hub`: tell it about icons whose message went to a Dock that is gone. The icon
+/// thread only announces the first icon of a batch, so without this no icon would arrive again.
+pub fn announce_finished_icons(hub: HWND) {
+    let waiting = !ICONS_DONE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if waiting {
+        unsafe {
+            let _ = PostMessageW(Some(hub), crate::util::WM_APP_ICONS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 struct IconJob {
     key: String,
     source: String,
@@ -625,6 +636,37 @@ impl Pin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_finished_while_the_hub_dock_changed_are_announced_to_the_new_one() {
+        unsafe {
+            let hub = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let msg = crate::util::WM_APP_ICONS;
+            let announced = || PeekMessageW(&mut MSG::default(), Some(hub), msg, msg, PM_REMOVE).as_bool();
+            announce_finished_icons(hub);
+            assert!(!announced(), "nothing is waiting");
+            // extracted, but its message went to the Dock that is gone
+            ICONS_DONE.lock().unwrap().push(("test:undelivered".into(), None, None));
+            announce_finished_icons(hub);
+            assert!(announced(), "the new hub must hear about it");
+            assert!(take_finished_icons());
+            let _ = DestroyWindow(hub);
+        }
+    }
 
     fn meta(exe: &str, aumid: Option<&str>) -> WinMeta {
         WinMeta { pid: 1, exe: exe.into(), aumid: aumid.map(str::to_string), class: String::new() }

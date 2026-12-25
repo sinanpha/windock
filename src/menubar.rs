@@ -1476,6 +1476,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             let mons = (msg == WM_DISPLAYCHANGE).then(util::monitors);
+            // A bar whose monitor just went waits for `sync_monitors`: laid out now, it would land
+            // on the primary monitor and reserve a second strip there.
+            let here = with(|b| match &mons {
+                Some(v) => v.iter().any(|m| m.device == b.device),
+                None => util::monitor_exists(b.hmon),
+            });
+            if here == Some(false) {
+                return LRESULT(0);
+            }
             with(|b| {
                 let old = (b.w, b.h, b.scale, b.clock.clone());
                 if let Some(m) = mons.as_ref().and_then(|v| v.iter().find(|m| m.device == b.device)) {
@@ -1621,6 +1630,58 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
     }
 }
 
+/// Give each monitor its menu bar after monitors came or went (see `dock::sync_monitors`).
+pub fn sync_monitors(cfg: &Config, mons: &[util::Monitor]) {
+    let want: Vec<String> = mons.iter().map(|m| m.device.clone()).collect();
+    let have: Vec<String> = BARS.with(|b| b.borrow().iter().map(|x| x.device.clone()).collect());
+    let changes = crate::dock::bar_changes(&have, &want);
+    let gone: Vec<(HWND, bool)> = BARS.with(|b| {
+        b.borrow().iter().filter(|x| changes.remove.contains(&x.device)).map(|x| (x.hwnd, x.cfg.reserve_space)).collect()
+    });
+    for &(hwnd, reserve) in &gone {
+        if reserve {
+            crate::shellq::remove(hwnd);
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    BARS.with(|b| b.borrow_mut().retain(|x| !gone.iter().any(|(h, _)| *h == x.hwnd)));
+    for m in mons.iter().filter(|m| changes.add.contains(&m.device)) {
+        create_one(cfg, m, false);
+    }
+    // the primary monitor's bar comes first: it is the hub
+    let hub = BARS.with(|b| {
+        let mut b = b.borrow_mut();
+        b.sort_by_key(|x| want.iter().position(|w| *w == x.device));
+        b.first().map(|x| x.hwnd.0 as isize).unwrap_or(0)
+    });
+    if MENUBAR_HWND.swap(hub, Ordering::SeqCst) != hub {
+        forget_pending();
+        request_foreground();
+        request_tray_refresh();
+    }
+    with_all(|b| {
+        if let Some(m) = mons.iter().find(|m| m.device == b.device) {
+            b.hmon = m.handle;
+        }
+        b.update_metrics();
+        b.render();
+    });
+    let hwnds: Vec<HWND> = BARS.with(|b| b.borrow().iter().map(|x| x.hwnd).collect());
+    for h in hwnds {
+        sync_appbar_of(h);
+    }
+}
+
+/// Requests still queued for a hub that is gone would keep these set forever: the title and the
+/// tray icons would stop updating.
+fn forget_pending() {
+    FG_PENDING.store(false, Ordering::SeqCst);
+    TITLE_PENDING.store(false, Ordering::SeqCst);
+    TRAY_PENDING.store(false, Ordering::SeqCst);
+}
+
 pub fn destroy() {
     let bars: Vec<(HWND, bool)> = BARS.with(|b| b.borrow().iter().map(|x| (x.hwnd, x.cfg.reserve_space)).collect());
     crate::tray_overflow::hide();
@@ -1635,6 +1696,7 @@ pub fn destroy() {
     }
     BARS.with(|b| b.borrow_mut().clear());
     MENUBAR_HWND.store(0, Ordering::SeqCst);
+    forget_pending();
 }
 
 #[cfg(test)]

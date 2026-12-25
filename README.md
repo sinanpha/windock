@@ -80,11 +80,11 @@ And it stays light:
 
 ## Download and install
 
-1. Download **`WinDock-Setup-0.1.0.exe`** from the [latest release](https://github.com/sinanpha/windock/releases/latest).
+1. Download **`WinDock-Setup-0.1.1.exe`** from the [latest release](https://github.com/sinanpha/windock/releases/latest).
 2. Run it. It installs for your account only, with no administrator rights, into `%LOCALAPPDATA%\Programs\WinDock`.
 3. WinDock starts, hides the Windows taskbar and puts your pinned taskbar apps on the Dock.
 
-Prefer no installer? Download **`WinDock-0.1.0-portable-x64.zip`**, unzip it anywhere and run `windock.exe`.
+Prefer no installer? Download **`WinDock-0.1.1-portable-x64.zip`**, unzip it anywhere and run `windock.exe`.
 
 **Requirements:** Windows 11 (64-bit). Windows 10 is not supported.
 

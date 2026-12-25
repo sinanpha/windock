@@ -551,6 +551,15 @@ impl ActiveMenu {
 
 /// Show a Fluent Windows 11 dark context menu synchronously.
 /// Returns the selected item's `id`, or `0` if dismissed without choosing.
+/// Close the open menu, choosing nothing; false when there is none. It is gone once its own
+/// message loop has gone round.
+pub fn dismiss() -> bool {
+    ACTIVE.with(|a| match a.try_borrow_mut() {
+        Ok(mut a) => a.as_mut().map(|m| m.result = m.result.or(Some(0))).is_some(),
+        Err(_) => true,
+    })
+}
+
 pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
     if items.is_empty() {
         return 0;
