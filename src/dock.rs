@@ -40,6 +40,8 @@ const T_APPBAR: usize = 7;
 const T_SPRING: usize = 8;
 /// Some time after Explorer restarted: reserve the Dock's screen space again (see `TaskbarCreated`).
 const T_APPBAR_RENEW: usize = 9;
+/// A new window's AppUserModelID is due to be read again (see `apps::next_recheck`).
+const T_IDENTITY: usize = 10;
 const REFRESH_DEBOUNCE_MS: u32 = 50;
 const ATTN_SECS: f32 = 1.5;
 
@@ -2023,6 +2025,19 @@ fn perform_refresh_all() {
     for h in resized {
         sync_appbar_of(h);
     }
+    watch_new_windows();
+}
+
+/// Nothing tells when a window changes its AppUserModelID: look again while there are new windows
+/// (no timer runs otherwise).
+fn watch_new_windows() {
+    let hub = hwnd_of(&DOCK_HWND);
+    if hub.is_invalid() {
+        return;
+    }
+    if let Some(wait) = apps::next_recheck(Instant::now()) {
+        unsafe { SetTimer(Some(hub), T_IDENTITY, (wait.as_millis() as u32).max(10), None) };
+    }
 }
 
 // ---------------------------------------------------------------- window procedure
@@ -2316,6 +2331,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         d.check_fullscreen();
                     });
+                    watch_new_windows();
                 }
                 T_TASKBAR => {
                     crate::taskbar::enforce();
@@ -2340,6 +2356,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if with(|d| d.cfg.reserve_space).unwrap_or(false) {
                         crate::shellq::register(hwnd);
                         sync_appbar();
+                    }
+                }
+                T_IDENTITY => {
+                    let _ = KillTimer(Some(hwnd), T_IDENTITY);
+                    if apps::recheck_new_windows(Instant::now()) {
+                        crate::menubar::window_identity_changed();
+                        perform_refresh_all(); // (keeps watching)
+                    } else {
+                        watch_new_windows();
                     }
                 }
                 T_REFRESH_DEBOUNCE => {
@@ -2721,6 +2746,7 @@ fn elect_hub() {
         for h in docks.into_iter().filter(|h| *h != hub) {
             let _ = DeregisterShellHookWindow(h);
             let _ = KillTimer(Some(h), T_TASKBAR);
+            let _ = KillTimer(Some(h), T_IDENTITY);
         }
         DOCK_HWND.store(hub.0 as isize, Ordering::SeqCst);
         // shell hook: HSHELL_FLASH when an app flashes its taskbar button (new message…)

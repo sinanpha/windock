@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 use windows::core::{Interface, BOOL, GUID, HSTRING, PWSTR};
@@ -70,9 +71,16 @@ impl IconSet {
 
 /// Process-wide HWND metadata cache shared between the UI thread and background helpers
 /// (e.g. `watch_and_focus_launched`), avoiding redundant `SHGetPropertyStoreForWindow` + `OpenProcess` calls.
-static META: OnceLock<Mutex<HashMap<isize, WinMeta>>> = OnceLock::new();
+static META: OnceLock<Mutex<HashMap<isize, CachedMeta>>> = OnceLock::new();
 
-fn meta_cache() -> &'static Mutex<HashMap<isize, WinMeta>> {
+struct CachedMeta {
+    meta: WinMeta,
+    /// When the window was first seen, and when its AppUserModelID was last read.
+    first: Instant,
+    read: Instant,
+}
+
+fn meta_cache() -> &'static Mutex<HashMap<isize, CachedMeta>> {
     META.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -230,7 +238,7 @@ fn package_aumid(pid: u32) -> Option<String> {
 pub fn window_meta(h: HWND) -> WinMeta {
     let key = h.0 as isize;
     if let Ok(c) = meta_cache().lock() {
-        if let Some(m) = c.get(&key) {
+        if let Some(CachedMeta { meta: m, .. }) = c.get(&key) {
             // UWP frames sometimes publish their AUMID late: retry until we have one.
             if m.aumid.is_some() || m.class != "ApplicationFrameWindow" {
                 return m.clone();
@@ -253,9 +261,58 @@ pub fn window_meta(h: HWND) -> WinMeta {
     }
     let m = WinMeta { pid, exe, aumid, class };
     if let Ok(mut c) = meta_cache().lock() {
-        c.insert(key, m.clone());
+        let now = Instant::now();
+        let first = c.get(&key).map_or(now, |e| e.first);
+        c.insert(key, CachedMeta { meta: m.clone(), first, read: now });
     }
     m
+}
+
+/// How long a new window is watched for a changed AppUserModelID. Apps that borrow a browser's
+/// window (`chrome --app=…`) put their own on it only after it is shown.
+const AUMID_WATCH: Duration = Duration::from_secs(10);
+
+/// How long until a window's AppUserModelID should be read again; `None` once it is final.
+/// Final means read at least once after [`AUMID_WATCH`], so a check that comes late still counts.
+fn aumid_recheck_in(first: Instant, read: Instant, now: Instant) -> Option<Duration> {
+    let age = read.saturating_duration_since(first);
+    if age >= AUMID_WATCH {
+        return None;
+    }
+    let every = Duration::from_millis(if age < Duration::from_secs(3) { 250 } else { 1000 });
+    Some(every.saturating_sub(now.saturating_duration_since(read)))
+}
+
+/// Read the AppUserModelID of new windows again where it is due. True when one changed.
+/// Only the ID is read, not the process: that stays the same.
+pub fn recheck_new_windows(now: Instant) -> bool {
+    let due: Vec<isize> = match meta_cache().lock() {
+        Ok(c) => c
+            .iter()
+            .filter(|(_, e)| aumid_recheck_in(e.first, e.read, now) == Some(Duration::ZERO))
+            .map(|(k, _)| *k)
+            .collect(),
+        Err(_) => return false,
+    };
+    let mut changed = false;
+    for key in due {
+        let fresh = window_aumid(HWND(key as *mut _)); // (not under the lock: other threads use the cache)
+        let Ok(mut c) = meta_cache().lock() else { return changed };
+        let Some(e) = c.get_mut(&key) else { continue };
+        e.read = now;
+        // no ID on the window itself: keep the one of its package, or File Explorer's
+        if fresh.is_some() && fresh != e.meta.aumid {
+            e.meta.aumid = fresh;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// How long until a new window's AppUserModelID is due to be read again; `None` when all are final.
+pub fn next_recheck(now: Instant) -> Option<Duration> {
+    let c = meta_cache().lock().ok()?;
+    c.values().filter_map(|e| aumid_recheck_in(e.first, e.read, now)).min()
 }
 
 pub fn title(h: HWND) -> String {
@@ -692,6 +749,75 @@ mod tests {
         assert!(!nam.matches_aumid(&alpha));
         assert!(!nam.matches_exe(&alpha));
         assert!(!nam.matches_exe_name(&alpha));
+    }
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn a_new_windows_aumid_is_read_again_often_at_first_then_once_a_second() {
+        let t0 = Instant::now();
+        assert_eq!(aumid_recheck_in(t0, t0, t0), Some(MS(250)));
+        assert_eq!(aumid_recheck_in(t0, t0, t0 + MS(100)), Some(MS(150)));
+        assert_eq!(aumid_recheck_in(t0, t0, t0 + MS(400)), Some(Duration::ZERO), "overdue: now");
+        let read = t0 + MS(4000);
+        assert_eq!(aumid_recheck_in(t0, read, read), Some(MS(1000)));
+    }
+
+    #[test]
+    fn an_aumid_is_final_once_read_after_the_watch() {
+        let t0 = Instant::now();
+        // nobody looked for a while: one more read is due, however late
+        let late = t0 + AUMID_WATCH * 3;
+        assert_eq!(aumid_recheck_in(t0, t0 + MS(9000), late), Some(Duration::ZERO));
+        assert_eq!(aumid_recheck_in(t0, late, late + MS(5000)), None);
+    }
+
+    /// A window that is never shown; destroyed on drop.
+    struct TestWindow(HWND);
+    impl TestWindow {
+        fn new() -> Self {
+            let s = windows::core::w!("STATIC");
+            Self(unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), s, None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap()
+            })
+        }
+        fn set_aumid(&self, id: &str) {
+            unsafe {
+                let store: IPropertyStore = SHGetPropertyStoreForWindow(self.0).unwrap();
+                store.SetValue(&PKEY_AUMID, &PROPVARIANT::from(id)).unwrap();
+            }
+        }
+    }
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    // One test, as the checks share the process-wide cache.
+    #[test]
+    fn a_window_that_gets_its_own_aumid_after_it_is_shown_is_recognized() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let id = |w: &TestWindow| window_meta(w.0).aumid;
+        let w = TestWindow::new();
+        w.set_aumid("Chrome.127.0.0.1_/.appwindow.Default");
+        assert_eq!(id(&w).as_deref(), Some("Chrome.127.0.0.1_/.appwindow.Default"));
+        let t0 = Instant::now();
+        assert!(next_recheck(t0).is_some(), "a new window is watched");
+        assert!(!recheck_new_windows(t0 + MS(400)), "nothing changed yet");
+
+        w.set_aumid("Some.App");
+        assert!(!recheck_new_windows(t0 + MS(410)), "just read: not again so soon");
+        assert!(recheck_new_windows(t0 + MS(900)));
+        assert_eq!(id(&w).as_deref(), Some("Some.App"));
+        assert!(!recheck_new_windows(t0 + MS(1400)), "a change is reported once");
+
+        // after the last read the value is final, and nothing is left to wait for
+        assert!(!recheck_new_windows(t0 + AUMID_WATCH * 2));
+        assert_eq!(next_recheck(t0 + AUMID_WATCH * 2), None);
+        w.set_aumid("Too.Late");
+        assert!(!recheck_new_windows(t0 + AUMID_WATCH * 3));
+        assert_eq!(id(&w).as_deref(), Some("Some.App"));
     }
 
     #[test]

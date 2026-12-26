@@ -236,6 +236,12 @@ pub fn request_foreground() {
     }
 }
 
+/// A window turned out to belong to another app than first thought: the name shown may be wrong.
+pub fn window_identity_changed() {
+    with_all(|b| b.raw_fg_hwnd = HWND::default()); // or the same foreground window is not looked up again
+    request_foreground();
+}
+
 /// Coalesced notification that only the foreground window's title changed (e.g. browser tab switch).
 /// Avoids re-running fullscreen checks and window metadata lookups.
 pub fn request_title_refresh() {
