@@ -1170,6 +1170,23 @@ fn fit_later(h: HWND) {
     }
 }
 
+/// Is a window that is no longer minimized back at its own place? Until its app has handled
+/// the restore (seconds, for one that slept for an hour), Windows still reports the place and
+/// the tiny size of minimized windows, for the window or only for its visible frame.
+fn in_place(window: &RECT, frame: &RECT) -> bool {
+    // minimized windows are kept at (-32000, -32000), far from any monitor
+    [window, frame].iter().all(|r| r.left > -30000 || r.top > -30000)
+}
+
+/// The window's rect and its visible frame (the rect without its invisible resize borders).
+unsafe fn window_and_frame(h: HWND) -> Option<(RECT, RECT)> {
+    let mut r = RECT::default();
+    GetWindowRect(h, &mut r).ok()?;
+    let mut frame = r;
+    visible_frame(h, &mut frame);
+    Some((r, frame))
+}
+
 /// Where to put a window's visible frame so it fits the screen space left by the bars, or
 /// `None` when it already does (or is only placed low: the user may have put it there).
 /// A window larger than that space, or with its title bar under the menu bar, would leave
@@ -1202,8 +1219,11 @@ pub fn fit_new_window(h: HWND) {
         return;
     }
     unsafe {
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || is_cloaked(h) {
-            return; // check again once it is shown
+        let shown = IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && !is_cloaked(h);
+        if !shown || !window_and_frame(h).is_some_and(|(r, frame)| in_place(&r, &frame)) {
+            // check again once it is shown, with the whole wait for its animation
+            FIT_ANIM.with(|t| t.borrow_mut().remove(&key));
+            return;
         }
         // Mid restore / minimize animation the rect is not the window's own size: wait.
         let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -1240,13 +1260,7 @@ pub fn fit_new_window(h: HWND) {
         if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0 {
             return;
         }
-        let mut r = RECT::default();
-        if GetWindowRect(h, &mut r).is_err() {
-            return;
-        }
-        // the visible frame: the window rect without its invisible resize borders
-        let mut frame = r;
-        visible_frame(h, &mut frame);
+        let Some((mut r, mut frame)) = window_and_frame(h) else { return };
         let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
@@ -1259,6 +1273,12 @@ pub fn fit_new_window(h: HWND) {
             return;
         }
         FIT_BUSY.with(|b| b.borrow_mut().remove(&key));
+        // the app may have moved, restored or minimized its window before it answered
+        if IsIconic(h).as_bool() || window_and_frame(h) != Some((r, frame)) {
+            FIT_SEEN.with(|s| s.borrow_mut().remove(&key));
+            fit_restored_window(h);
+            return;
+        }
         // Place the window so its visible frame lands on `f`. The invisible borders may only
         // be reported right once the window is on screen, so check and correct once.
         for _ in 0..2 {
@@ -1417,6 +1437,73 @@ mod tests {
         assert!(!opens_via_explorer("runas", r"shell:AppsFolder\x", None));
         assert!(!opens_via_explorer("open", r"C:\Program Files\App\app.exe", None));
         assert!(!opens_via_explorer("open", r"shell:AppsFolder\", None));
+    }
+
+    /// A window of an app that takes `busy` to answer when its window is restored: until then
+    /// the window is no longer minimized but still where Windows keeps minimized ones.
+    fn restoring_window(busy: Duration) -> (HWND, std::thread::JoinHandle<()>) {
+        static BUSY_MS: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == WM_WINDOWPOSCHANGING {
+                std::thread::sleep(Duration::from_millis(BUSY_MS.swap(0, Ordering::SeqCst)));
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            let name = windows::core::w!("WinDockTestRestoring");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() });
+            let style = WS_OVERLAPPEDWINDOW;
+            let h = CreateWindowExW(Default::default(), name, name, style, 300, 250, 1000, 700, None, None, None, None).unwrap();
+            let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+            BUSY_MS.store(busy.as_millis() as u64, Ordering::SeqCst);
+            tx.send(h.0 as isize).unwrap();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        });
+        (HWND(rx.recv().unwrap() as *mut _), thread)
+    }
+
+    #[test]
+    fn a_window_a_slow_app_is_still_restoring_keeps_its_size() {
+        let (h, thread) = restoring_window(Duration::from_millis(140));
+        let size = || {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(h, &mut r).unwrap() };
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        };
+        let t = Instant::now();
+        while unsafe { IsIconic(h).as_bool() } && t.elapsed() < Duration::from_secs(2) {
+            std::thread::yield_now();
+        }
+        assert!(size().0 < -30000, "still being restored: {:?}", size());
+        // found like this for longer than an animation takes
+        FIT_ANIM.with(|a| a.borrow_mut().insert(h.0 as isize, Instant::now() - FIT_ANIM_WAIT * 2));
+        fit_new_window(h);
+        std::thread::sleep(Duration::from_millis(400));
+        let after = size();
+        fit_new_window(h);
+        let checked = FIT_SEEN.with(|s| s.borrow().contains(&(h.0 as isize)));
+        unsafe {
+            let _ = PostThreadMessageW(GetWindowThreadProcessId(h, None), WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        thread.join().unwrap();
+        assert_eq!(after, (300, 250, 1000, 700));
+        assert!(checked, "checked once it is at its place");
+    }
+
+    #[test]
+    fn a_window_is_at_its_place_once_both_its_rects_are() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let (win, frame) = (r(300, 250, 1300, 950), r(311, 250, 1289, 939));
+        let (win0, frame0) = (r(-32000, -32000, -31686, -31950), r(-31989, -32000, -31697, -31950));
+        assert!(in_place(&win, &frame));
+        assert!(!in_place(&win0, &frame0), "still among the minimized windows");
+        assert!(!in_place(&win, &frame0), "the drawn frame comes later than the window");
+        assert!(in_place(&r(-2880, -400, 0, 1300), &r(-2869, -400, -11, 1289)), "a monitor to the left");
     }
 
     #[test]
