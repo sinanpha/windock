@@ -54,6 +54,8 @@ struct Entry {
     /// Executable of the app (pin target or the window's process), may be empty.
     exe: String,
     aumid: Option<String>,
+    /// What its window said about the app, when that gave the name and icon.
+    relaunch: Option<apps::Relaunch>,
     windows: Vec<HWND>,
     icon: Option<Rc<IconSet>>,
     /// Avoid retrying missing shell/window icons on every 4s refresh tick.
@@ -1018,6 +1020,7 @@ impl Dock {
                 launch: Some(Launch::path(&p.path)),
                 exe: p.target.clone().unwrap_or_default(),
                 aumid: p.aumid.clone(),
+                relaunch: None,
                 windows: vec![],
                 icon: None,
                 icon_tried: false,
@@ -1046,16 +1049,21 @@ impl Dock {
                 continue;
             }
             // reuse what we already know about this app
-            let old = self.entries.iter().find(|e| e.key == key);
+            let relaunch = apps::relaunch_of(&m).cloned();
+            let old = self.entries.iter().find(|e| e.key == key && e.relaunch == relaunch);
             let (name, launch, icon, icon_tried) = match old {
                 // (an icon dropped by `invalidate_icons` is not "tried": fetch it again below)
                 Some(o) if o.icon.is_some() || o.icon_tried => (o.name.clone(), o.launch.clone(), o.icon.clone(), o.icon_tried),
                 _ => {
                     let launch = apps::launch_for(&m);
                     let sources = [apps::icon_source(&m, launch.as_ref()), (!m.exe.is_empty()).then(|| m.exe.clone())];
-                    let mut icon = None;
+                    // an app run by another program (pythonw.exe): only its window has its icon
+                    let mut icon = (m.hosted.is_some() && launch.is_none()).then(|| apps::icon_for_window(h)).flatten();
                     let mut pending = false;
                     for src in sources.iter().flatten() {
+                        if icon.is_some() {
+                            break;
+                        }
                         if async_icons {
                             match apps::icon_for_async(src, small, large) {
                                 apps::IconLookup::Ready(set) => icon = Some(set),
@@ -1086,6 +1094,7 @@ impl Dock {
                 launch,
                 exe: m.exe.clone(),
                 aumid: m.aumid.clone(),
+                relaunch,
                 windows: vec![h],
                 icon,
                 icon_tried,
@@ -1123,7 +1132,8 @@ impl Dock {
         }
         let structure_changed = entries.len() != self.entries.len()
             || entries.iter().zip(&self.entries).any(|(a, b)| a.key != b.key);
-        let changed = structure_changed || entries.iter().zip(&self.entries).any(|(a, b)| a.windows != b.windows);
+        let changed = structure_changed
+            || entries.iter().zip(&self.entries).any(|(a, b)| a.windows != b.windows || a.relaunch != b.relaunch);
         self.entries = entries;
         // New windows: ask them for their badge (apps answer TaskbarButtonCreated with it).
         let hub = self.hwnd == hwnd_of(&DOCK_HWND);
@@ -1676,7 +1686,12 @@ fn pin_path_for(e: &Entry) -> Option<String> {
     if let Some((kind, p)) = apps::browser_profile_of(&e.exe, e.aumid.as_deref()) {
         return profile_shortcut(kind, &e.exe, &p);
     }
-    e.launch.as_ref().map(|l| l.path.clone())
+    let l = e.launch.as_ref()?;
+    // (the bare path of its command could be the browser that shows its window)
+    if let (Some(r), Some(id)) = (&e.relaunch, &e.aumid) {
+        return browsers::create_shortcut(&r.name, &l.path, l.args.as_deref().unwrap_or(""), r.icon.as_deref(), id);
+    }
+    Some(l.path.clone())
 }
 
 fn toggle_pin(i: usize) {

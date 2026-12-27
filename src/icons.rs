@@ -22,6 +22,9 @@ unsafe fn fetch_factory_image(f: &IShellItemImageFactory, size: i32) -> Option<P
 pub fn shell_icon_pair(path: &str, small_px: i32, large_px: i32) -> (Option<Pixmap>, Option<Pixmap>) {
     let small_px = small_px.max(1);
     let large_px = large_px.max(small_px);
+    if let Some((file, index)) = icon_resource(path).filter(|(f, _)| std::path::Path::new(f).is_file()) {
+        return resource_icon_pair(file, index, small_px, large_px);
+    }
     unsafe {
         let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(&HSTRING::from(path), None) else {
             return (None, None);
@@ -44,6 +47,27 @@ pub fn shell_icon_pair(path: &str, small_px: i32, large_px: i32) -> (Option<Pixm
         let s = crate::gfx::downscale_pixmap(l.clone(), small_px as u32);
         (Some(s), Some(l))
     }
+}
+
+/// An icon given as "file,index" (a negative index is a resource ID).
+pub fn icon_resource(s: &str) -> Option<(&str, i32)> {
+    let (file, index) = s.rsplit_once(',')?;
+    Some((file.trim().trim_matches('"'), index.trim().parse().ok()?))
+}
+
+/// An icon out of a file that holds several, at both sizes (`None` for the large one if the same).
+fn resource_icon_pair(file: &str, index: i32, small_px: i32, large_px: i32) -> (Option<Pixmap>, Option<Pixmap>) {
+    let get = |px: i32| unsafe {
+        let mut icon = HICON::default();
+        let r = SHDefExtractIconW(&HSTRING::from(file), index, 0, Some(&mut icon), None, px as u32);
+        if r != S_OK || icon.is_invalid() {
+            return None; // (S_FALSE: no such icon)
+        }
+        let pm = hicon_to_pixmap(icon).map(|p| crate::gfx::downscale_pixmap(p, px as u32));
+        let _ = DestroyIcon(icon);
+        pm
+    };
+    (get(small_px), ((large_px - small_px).abs() > 1).then(|| get(large_px)).flatten())
 }
 
 pub fn shell_display_name(path: &str) -> Option<String> {
@@ -158,5 +182,23 @@ pub fn window_icon(h: HWND) -> Option<Pixmap> {
             return None;
         }
         hicon_to_pixmap(HICON(res as *mut _))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_icon_can_be_given_as_a_file_and_an_index() {
+        assert_eq!(icon_resource(r"C:\a b.dll,-12"), Some((r"C:\a b.dll", -12)));
+        assert_eq!(icon_resource(r"C:\a,b.ico,0"), Some((r"C:\a,b.ico", 0)));
+        assert_eq!(icon_resource(r"C:\a,b.ico"), None);
+        assert_eq!(icon_resource("shell:AppsFolder\\x"), None);
+        let exe = format!(r"{}\System32\charmap.exe,0", std::env::var("SystemRoot").unwrap());
+        let (small, large) = shell_icon_pair(&exe, 48, 96);
+        assert_eq!(small.map(|p| p.width()), Some(48));
+        assert_eq!(large.map(|p| p.width()), Some(96));
+        assert!(shell_icon_pair(r"C:\no such file.ico,0", 48, 96).0.is_none());
     }
 }

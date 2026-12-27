@@ -6,7 +6,8 @@
 //! - the processes behind its windows (for a UWP frame, the app inside it, not the frame host);
 //! - every process running its executable, or, for a packaged app, any executable of its
 //!   package. Executables under the Windows folder (cmd, PowerShell, Notepad…) are matched by
-//!   their windows only: their windowless instances are other programs' helpers.
+//!   their windows only: their windowless instances are other programs' helpers. So are ones
+//!   the app only borrows (pythonw.exe running a script, a browser showing the app's window).
 //!
 //! An installed web app (Chrome / Edge PWA) runs inside the browser's own process: ending
 //! that would close the whole browser, so its windows are closed instead.
@@ -66,6 +67,10 @@ pub fn plan(app: &App, running: Option<&[(u32, String)]>) -> Plan {
     if is_web_app(app.aumid, app.args) {
         return if app.windows.is_empty() { Plan::Nothing } else { Plan::Close(app.windows.to_vec()) };
     }
+    let borrowed = |p: &str| borrowed_exe(p, app.aumid);
+    if app.windows.iter().any(|&h| borrowed(&apps::window_meta(h).exe)) && shares_process(app.windows) {
+        return Plan::Close(app.windows.to_vec()); // ending the process would take the others along
+    }
     let own = std::process::id();
     let system = std::env::var("SystemRoot").map(|s| format!("{}\\", s.to_ascii_lowercase())).unwrap_or_default();
     let in_system = |p: &str| !system.is_empty() && p.starts_with(&system);
@@ -89,7 +94,7 @@ pub fn plan(app: &App, running: Option<&[(u32, String)]>) -> Plan {
     // Executables whose every instance is the app's: its own, and the ones behind its windows
     // (an app that updated itself into a new folder runs from there, not from the pinned path).
     let mut exes: Vec<String> = vec![];
-    if !exe.is_empty() && !in_system(&exe) {
+    if !exe.is_empty() && !in_system(&exe) && !borrowed(&exe) {
         exes.push(exe.clone());
     }
     // The processes behind its windows, as the taskbar's End task stops.
@@ -98,7 +103,7 @@ pub fn plan(app: &App, running: Option<&[(u32, String)]>) -> Plan {
         let path = apps::exe_for_pid(pid).to_ascii_lowercase();
         push(pid, &path);
         let name = path.rsplit('\\').next().unwrap_or("");
-        if !path.is_empty() && !in_system(&path) && !SHELL.contains(&name) && !exes.contains(&path) {
+        if !path.is_empty() && !in_system(&path) && !borrowed(&path) && !SHELL.contains(&name) && !exes.contains(&path) {
             exes.push(path);
         }
     }
@@ -162,6 +167,21 @@ pub fn run(plan: Plan) {
 /// id, and its shortcut starts the browser with --app-id.
 fn is_web_app(aumid: Option<&str>, args: Option<&str>) -> bool {
     aumid.is_some_and(|a| a.contains("_crx_")) || args.is_some_and(|a| a.contains("--app-id="))
+}
+
+/// Does the app only borrow this executable? Its other instances are then other apps: scripts
+/// of the same pythonw.exe, or the user's browser when the app shows itself in a browser window.
+fn borrowed_exe(exe: &str, aumid: Option<&str>) -> bool {
+    apps::is_host_exe(exe)
+        || crate::browsers::Kind::from_exe(exe).zip(aumid).is_some_and(|(kind, id)| {
+            crate::browsers::profile_key_from_aumid(kind.base_aumid(), id).is_none()
+        })
+}
+
+/// Do the processes behind these windows also show windows of other apps?
+fn shares_process(windows: &[HWND]) -> bool {
+    let pids: Vec<u32> = windows.iter().map(|&h| window_pid(h)).collect();
+    apps::list_windows().iter().any(|h| !windows.contains(h) && pids.contains(&window_pid(*h)))
 }
 
 /// Install folder of a packaged app (lower case, with a trailing backslash): from its
@@ -251,7 +271,18 @@ pub fn processes() -> Vec<(u32, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_web_app;
+    use super::*;
+
+    #[test]
+    fn ending_an_app_in_a_browser_window_or_a_script_spares_the_others() {
+        let chrome = r"c:\program files\google\chrome\application\chrome.exe";
+        assert!(borrowed_exe(chrome, Some("Coverslip.App")));
+        assert!(!borrowed_exe(chrome, Some("Chrome")));
+        assert!(!borrowed_exe(chrome, Some("Chrome.UserData.Profile8")));
+        assert!(!borrowed_exe(chrome, None));
+        assert!(borrowed_exe(r"c:\python\pythonw.exe", None));
+        assert!(!borrowed_exe(r"c:\slack\slack.exe", None));
+    }
 
     #[test]
     fn installed_web_apps_are_recognised_by_their_id_or_shortcut() {

@@ -233,7 +233,8 @@ pub fn create_shortcut(name: &str, exe: &str, args: &str, icon: Option<&str>, au
             let _ = link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()));
         }
         if let Some(i) = icon {
-            let _ = link.SetIconLocation(&HSTRING::from(i), 0);
+            let (file, index) = crate::icons::icon_resource(i).unwrap_or((i, 0));
+            let _ = link.SetIconLocation(&HSTRING::from(file), index);
         }
         let _ = link.SetDescription(&HSTRING::from(name));
         let store: IPropertyStore = link.cast().ok()?;

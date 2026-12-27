@@ -152,7 +152,7 @@ unsafe fn take_pwstr(p: PWSTR) -> Option<String> {
 /// "@file,-id" / "@{package?ms-resource://…}" names, resolved; others as they are. Only those
 /// two forms: entry titles also come from web pages (Chrome's "Most visited"), and a title
 /// like "@name" must stay text rather than make the shell look for a module.
-fn indirect(s: String) -> String {
+pub fn indirect(s: String) -> String {
     let resource = s.starts_with("@{")
         || (s.starts_with('@')
             && s.rsplit_once(",-").is_some_and(|(file, id)| {
