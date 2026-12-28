@@ -164,12 +164,29 @@ pub fn hicon_to_pixmap(hicon: HICON) -> Option<Pixmap> {
 
 /// Icon a window advertises itself (fallback when the shell has nothing better).
 pub fn window_icon(h: HWND) -> Option<Pixmap> {
+    let icon = window_icon_or_class(h, 40).0;
+    if icon == 0 {
+        return None;
+    }
+    hicon_to_pixmap(HICON(icon as *mut _))
+}
+
+/// Handle of a window's icon (0: it has none), to tell when it sets another; `None` when its app
+/// is too busy to say.
+pub fn window_icon_handle(h: HWND) -> Option<isize> {
+    let (icon, answered) = window_icon_or_class(h, 15);
+    answered.then_some(icon as isize)
+}
+
+/// The icon the window gives, else its class's; and whether its app answered.
+fn window_icon_or_class(h: HWND, wait_ms: u32) -> (usize, bool) {
     unsafe {
         let mut res: usize = 0;
-        if !IsHungAppWindow(h).as_bool() {
-            let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 40, Some(&mut res));
-            if res == 0 {
-                let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_SMALL2 as usize), LPARAM(0), SMTO_ABORTIFHUNG, 40, Some(&mut res));
+        let mut answered = !IsHungAppWindow(h).as_bool();
+        for kind in [ICON_BIG, ICON_SMALL2] {
+            if answered && res == 0 {
+                let r = SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, wait_ms, Some(&mut res));
+                answered = r.0 != 0;
             }
         }
         if res == 0 {
@@ -178,10 +195,7 @@ pub fn window_icon(h: HWND) -> Option<Pixmap> {
         if res == 0 {
             res = GetClassLongPtrW(h, GCLP_HICONSM);
         }
-        if res == 0 {
-            return None;
-        }
-        hicon_to_pixmap(HICON(res as *mut _))
+        (res, answered)
     }
 }
 

@@ -32,6 +32,13 @@ struct Store {
     path: Option<PathBuf>,
 }
 
+/// Without apps known by their command line: every other document or port would add a line, and
+/// WinDock never starts them by that key.
+fn without_command_keys(mut maximized: HashMap<String, bool>) -> HashMap<String, bool> {
+    maximized.retain(|k, _| !crate::apps::is_command_key(k));
+    maximized
+}
+
 impl Store {
     #[cfg(test)]
     fn in_memory() -> Self {
@@ -50,7 +57,7 @@ impl Store {
             .and_then(|s| toml::from_str::<Persisted>(&s).ok())
             .unwrap_or_default();
         Self {
-            maximized: persisted.maximized,
+            maximized: without_command_keys(persisted.maximized),
             settings_bounds: persisted.settings_bounds,
             launch_grace: HashMap::new(),
             path: Some(path),
@@ -72,7 +79,7 @@ impl Store {
 
     /// Update the remembered maximized state for `key`. Returns `true` if persisted state changed.
     fn observe(&mut self, key: &str, is_maximized: bool, now: Instant) -> bool {
-        if self.launch_grace.get(key).is_some_and(|&exp| exp > now) {
+        if crate::apps::is_command_key(key) || self.launch_grace.get(key).is_some_and(|&exp| exp > now) {
             return false;
         }
         if self.maximized.get(key).copied() == Some(is_maximized) {
@@ -223,6 +230,18 @@ mod tests {
         // User un-maximizes window -> remembered as false
         assert!(s.observe("pin:xiom", false, t0 + Duration::from_secs(2)));
         assert!(!s.was_maximized("pin:xiom"));
+    }
+
+    #[test]
+    fn apps_known_by_their_command_line_leave_no_line_in_the_file() {
+        // every other document or port would add one, and WinDock never starts them by it
+        let run = r"c:\python\pythonw.exe|0516404936cbfac4";
+        let mut s = Store::in_memory();
+        assert!(!s.observe(run, true, Instant::now()));
+        assert!(s.maximized.is_empty());
+        // and those of earlier versions go
+        let old = HashMap::from([(run.to_string(), false), ("slack.exe".to_string(), true)]);
+        assert_eq!(without_command_keys(old), HashMap::from([("slack.exe".to_string(), true)]));
     }
 
     #[test]

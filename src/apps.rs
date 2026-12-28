@@ -98,6 +98,8 @@ static META: OnceLock<Mutex<HashMap<isize, CachedMeta>>> = OnceLock::new();
 
 struct CachedMeta {
     meta: WinMeta,
+    /// The window's icon handle when last asked for, and when that was (hosted apps only).
+    icon: Option<(isize, Instant)>,
     /// When the window was first seen, and when its AppUserModelID was last read.
     first: Instant,
     read: Instant,
@@ -312,8 +314,8 @@ pub fn window_meta(h: HWND) -> WinMeta {
     let m = WinMeta { pid, exe, aumid, class, relaunch, hosted };
     if let Ok(mut c) = meta_cache().lock() {
         let now = Instant::now();
-        let first = c.get(&key).map_or(now, |e| e.first);
-        c.insert(key, CachedMeta { meta: m.clone(), first, read: now });
+        let (first, icon) = c.get(&key).map_or((now, None), |e| (e.first, e.icon));
+        c.insert(key, CachedMeta { meta: m.clone(), icon, first, read: now });
     }
     m
 }
@@ -322,31 +324,57 @@ pub fn window_meta(h: HWND) -> WinMeta {
 /// window (`chrome --app=…`) put their own on it only after it is shown.
 const AUMID_WATCH: Duration = Duration::from_secs(10);
 
+/// The same for an app known only by its window's title and icon: scripts and Java programs may
+/// show a window long before they are ready and set those.
+const HOSTED_WATCH: Duration = Duration::from_secs(60);
+
+/// How often the icon of such a window is asked for: the app has to answer.
+const ICON_EVERY: Duration = Duration::from_secs(1);
+
+impl CachedMeta {
+    /// Does the app go by its window's title and icon?
+    fn by_window(&self) -> bool {
+        self.meta.aumid.is_none() && self.meta.hosted.is_some()
+    }
+    fn recheck_in(&self, now: Instant) -> Option<Duration> {
+        let watch = if self.by_window() { HOSTED_WATCH } else { AUMID_WATCH };
+        aumid_recheck_in(self.first, self.read, now, watch)
+    }
+}
+
 /// How long until a window's AppUserModelID should be read again; `None` once it is final.
-/// Final means read at least once after [`AUMID_WATCH`], so a check that comes late still counts.
-fn aumid_recheck_in(first: Instant, read: Instant, now: Instant) -> Option<Duration> {
+/// Final means read at least once after `watch`, so a check that comes late still counts.
+fn aumid_recheck_in(first: Instant, read: Instant, now: Instant, watch: Duration) -> Option<Duration> {
     let age = read.saturating_duration_since(first);
-    if age >= AUMID_WATCH {
+    if age >= watch {
         return None;
     }
     let every = Duration::from_millis(if age < Duration::from_secs(3) { 250 } else { 1000 });
     Some(every.saturating_sub(now.saturating_duration_since(read)))
 }
 
-/// Read the AppUserModelID of new windows again where it is due. True when one changed.
-/// Only the ID is read, not the process: that stays the same.
+/// Read the AppUserModelID of new windows again where it is due, and the title and icon of those
+/// whose app goes by them. True when one changed. The process is not read: that stays the same.
 pub fn recheck_new_windows(now: Instant) -> bool {
-    let due: Vec<isize> = match meta_cache().lock() {
+    // (window, its title is needed, its icon is needed)
+    let due: Vec<(isize, bool, bool)> = match meta_cache().lock() {
         Ok(c) => c
             .iter()
-            .filter(|(_, e)| aumid_recheck_in(e.first, e.read, now) == Some(Duration::ZERO))
-            .map(|(k, _)| *k)
+            .filter(|(_, e)| e.recheck_in(now) == Some(Duration::ZERO))
+            .map(|(k, e)| {
+                let since = e.icon.map_or(e.first, |i| i.1);
+                (*k, e.by_window(), e.by_window() && now.saturating_duration_since(since) >= ICON_EVERY)
+            })
             .collect(),
         Err(_) => return false,
     };
     let mut changed = false;
-    for key in due {
-        let (fresh, relaunch) = window_identity(HWND(key as *mut _)); // (not under the lock: other threads use the cache)
+    for (key, by_title, by_icon) in due {
+        // (not under the lock: other threads use the cache)
+        let h = HWND(key as *mut _);
+        let (fresh, relaunch) = window_identity(h);
+        let title = if by_title { window_text(h) } else { String::new() };
+        let icon = if by_icon { icons::window_icon_handle(h) } else { None };
         let Ok(mut c) = meta_cache().lock() else { return changed };
         let Some(e) = c.get_mut(&key) else { continue };
         e.read = now;
@@ -356,6 +384,31 @@ pub fn recheck_new_windows(now: Instant) -> bool {
             NAMES.with(|n| n.borrow_mut().remove(&app_key(&e.meta)));
             changed = true;
         }
+        if !e.by_window() {
+            continue;
+        }
+        let app = app_key(&e.meta);
+        let old = e.meta.hosted.as_ref().map(|r| r.title.clone()).unwrap_or_default();
+        if !title.is_empty() && title != old {
+            // only the window the app got its name from renames it
+            let named_it = old.is_empty() || NAMES.with(|n| n.borrow().get(&app) == Some(&old));
+            if let Some(r) = &mut e.meta.hosted {
+                r.title = title.clone();
+            }
+            if named_it {
+                NAMES.with(|n| n.borrow_mut().insert(app.clone(), title));
+                bump_identity_rev(&app);
+                changed = true;
+            }
+        }
+        if let Some(i) = icon {
+            // (the first time too: it may have changed since the Dock took it)
+            if e.icon.map(|x| x.0) != Some(i) {
+                bump_identity_rev(&app);
+                changed = true;
+            }
+            e.icon = Some((i, now));
+        }
     }
     changed
 }
@@ -363,7 +416,7 @@ pub fn recheck_new_windows(now: Instant) -> bool {
 /// How long until a new window's AppUserModelID is due to be read again; `None` when all are final.
 pub fn next_recheck(now: Instant) -> Option<Duration> {
     let c = meta_cache().lock().ok()?;
-    c.values().filter_map(|e| aumid_recheck_in(e.first, e.read, now)).min()
+    c.values().filter_map(|e| e.recheck_in(now)).min()
 }
 
 /// Programs that run apps of others (scripts, jars, consoles).
@@ -543,10 +596,31 @@ pub fn app_key(meta: &WinMeta) -> String {
         (None, Some(h)) if !h.command.is_empty() => {
             let mut hash = DefaultHasher::new();
             h.command.to_lowercase().hash(&mut hash);
-            format!("{}|{:016x}", meta.exe.to_lowercase(), hash.finish())
+            format!("{}{COMMAND_KEY}{:016x}", meta.exe.to_lowercase(), hash.finish())
         }
         _ => meta.exe.to_lowercase(),
     }
+}
+
+/// Is this the key of an app told apart by its command line only (see [`app_key`])?
+pub fn is_command_key(key: &str) -> bool {
+    key.contains(COMMAND_KEY)
+}
+
+/// Between the program and the hash of its command line in a key: no path can have it.
+const COMMAND_KEY: char = '|';
+
+thread_local! {
+    static IDENTITY_REV: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+}
+
+fn bump_identity_rev(key: &str) {
+    IDENTITY_REV.with(|r| *r.borrow_mut().entry(key.to_string()).or_default() += 1);
+}
+
+/// Goes up when the name or the icon of the app with this key changed, though its key did not.
+pub fn identity_rev(key: &str) -> u32 {
+    IDENTITY_REV.with(|r| r.borrow().get(key).copied().unwrap_or(0))
 }
 
 /// How to start an app: a path for ShellExecute plus optional arguments.
@@ -758,7 +832,8 @@ fn read_lnk(path: &str) -> (Option<String>, Option<String>, Option<String>) {
             .ok()
             .map(|_| from_wide(&buf))
             .filter(|s| !s.is_empty());
-        let args = link.GetArguments(&mut buf).ok().map(|_| from_wide(&buf)).filter(|s| !s.trim().is_empty());
+        // (Explorer fills in variables when it starts the shortcut)
+        let args = link.GetArguments(&mut buf).ok().map(|_| expand_env(&from_wide(&buf))).filter(|s| !s.trim().is_empty());
         let aumid = link
             .cast::<IPropertyStore>()
             .ok()
@@ -977,7 +1052,7 @@ mod tests {
         let right = old.exe.clone();
         (old.pid, old.exe) = (4, "gone.exe".into());
         let now = Instant::now();
-        meta_cache().lock().unwrap().insert(w.0 .0 as isize, CachedMeta { meta: old, first: now, read: now });
+        meta_cache().lock().unwrap().insert(w.0 .0 as isize, CachedMeta { meta: old, icon: None, first: now, read: now });
         assert_eq!(window_meta(w.0).exe, right);
     }
 
@@ -998,11 +1073,11 @@ mod tests {
     #[test]
     fn a_new_windows_aumid_is_read_again_often_at_first_then_once_a_second() {
         let t0 = Instant::now();
-        assert_eq!(aumid_recheck_in(t0, t0, t0), Some(MS(250)));
-        assert_eq!(aumid_recheck_in(t0, t0, t0 + MS(100)), Some(MS(150)));
-        assert_eq!(aumid_recheck_in(t0, t0, t0 + MS(400)), Some(Duration::ZERO), "overdue: now");
+        assert_eq!(aumid_recheck_in(t0, t0, t0, AUMID_WATCH), Some(MS(250)));
+        assert_eq!(aumid_recheck_in(t0, t0, t0 + MS(100), AUMID_WATCH), Some(MS(150)));
+        assert_eq!(aumid_recheck_in(t0, t0, t0 + MS(400), AUMID_WATCH), Some(Duration::ZERO), "overdue: now");
         let read = t0 + MS(4000);
-        assert_eq!(aumid_recheck_in(t0, read, read), Some(MS(1000)));
+        assert_eq!(aumid_recheck_in(t0, read, read, AUMID_WATCH), Some(MS(1000)));
     }
 
     #[test]
@@ -1010,8 +1085,8 @@ mod tests {
         let t0 = Instant::now();
         // nobody looked for a while: one more read is due, however late
         let late = t0 + AUMID_WATCH * 3;
-        assert_eq!(aumid_recheck_in(t0, t0 + MS(9000), late), Some(Duration::ZERO));
-        assert_eq!(aumid_recheck_in(t0, late, late + MS(5000)), None);
+        assert_eq!(aumid_recheck_in(t0, t0 + MS(9000), late, AUMID_WATCH), Some(Duration::ZERO));
+        assert_eq!(aumid_recheck_in(t0, late, late + MS(5000), AUMID_WATCH), None);
     }
 
     /// A window that is never shown; destroyed on drop.
@@ -1072,6 +1147,70 @@ mod tests {
         w.set_aumid("Too.Late");
         assert!(!recheck_new_windows(t0 + AUMID_WATCH * 3));
         assert_eq!(id(&w).as_deref(), Some("Some.App"));
+        drop(w);
+
+        // an app run by pythonw.exe that sets its title and icon after it is shown
+        let w = TestWindow::new();
+        let title = |t: &str| unsafe { SetWindowTextW(w.0, &HSTRING::from(t)).unwrap() };
+        title("Loading...");
+        let run = Hosted { command: "pythonw.exe late-title-test.pyw".into(), title: "Loading...".into() };
+        let m = WinMeta { pid: std::process::id(), exe: PYW.into(), hosted: Some(run), ..window_meta(w.0) };
+        let key = app_key(&m);
+        NAMES.with(|n| n.borrow_mut().insert(key.clone(), "Loading...".into()));
+        let t0 = Instant::now();
+        meta_cache().lock().unwrap().insert(w.0 .0 as isize, CachedMeta { meta: m, icon: None, first: t0, read: t0 });
+        recheck_new_windows(t0 + MS(1100)); // (the icon is looked at for the first time)
+        let rev = identity_rev(&key);
+        assert!(!recheck_new_windows(t0 + MS(1400)), "nothing changed");
+        title("My tool");
+        assert!(recheck_new_windows(t0 + MS(1700)));
+        assert_eq!(app_name(&window_meta(w.0)), "My tool");
+        assert_ne!(identity_rev(&key), rev, "the Dock has to take the new name");
+        let rev = identity_rev(&key);
+        unsafe {
+            let icon = LoadIconW(None, IDI_WARNING).unwrap();
+            SendMessageW(w.0, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
+        }
+        assert!(recheck_new_windows(t0 + MS(3000)));
+        assert_ne!(identity_rev(&key), rev, "the Dock has to take the new icon");
+        assert!(!recheck_new_windows(t0 + MS(4500)), "reported once");
+        // such apps can take long to start
+        title("My tool, ready");
+        assert!(recheck_new_windows(t0 + AUMID_WATCH * 3));
+        // a second window does not rename the app
+        NAMES.with(|n| n.borrow_mut().insert(key.clone(), "Main window".into()));
+        title("Another title");
+        assert!(!recheck_new_windows(t0 + AUMID_WATCH * 4));
+        assert_eq!(app_name(&window_meta(w.0)), "Main window");
+        recheck_new_windows(t0 + AUMID_WATCH * 30);
+        assert_eq!(next_recheck(t0 + AUMID_WATCH * 30), None, "not watched for ever");
+    }
+
+    #[test]
+    fn a_script_pinned_with_a_variable_in_its_arguments_takes_its_window() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let file = std::env::temp_dir().join(format!("windock-test-{}.lnk", std::process::id()));
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(PYW)).unwrap();
+            link.SetArguments(&HSTRING::from(r#""%SystemRoot%\my tool.pyw" -x"#)).unwrap();
+            link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(file.as_os_str()), true).unwrap();
+        }
+        let p = resolve_pin(&file.to_string_lossy());
+        std::fs::remove_file(&file).unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        // Explorer fills the variable in when it starts the shortcut
+        assert!(p.matches_exe(&hosted(&format!(r#""{PYW}" "{root}\my tool.pyw" -x"#))));
+        assert!(!p.matches_exe(&hosted(&format!(r#""{PYW}" "{root}\other.pyw" -x"#))));
+    }
+
+    #[test]
+    fn keys_made_of_a_command_line_are_told_from_others() {
+        assert!(is_command_key(&app_key(&hosted("pythonw.exe a.pyw"))));
+        for m in [hosted(""), meta(CHROME, None), meta(CHROME, Some("Chrome.UserData.Profile8"))] {
+            assert!(!is_command_key(&app_key(&m)));
+        }
+        assert!(!is_command_key("pin:c:\\a.lnk"));
     }
 
     #[test]

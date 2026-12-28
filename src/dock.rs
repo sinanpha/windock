@@ -56,6 +56,8 @@ struct Entry {
     aumid: Option<String>,
     /// What its window said about the app, when that gave the name and icon.
     relaunch: Option<apps::Relaunch>,
+    /// [`apps::identity_rev`] when the name and icon were taken.
+    rev: u32,
     windows: Vec<HWND>,
     icon: Option<Rc<IconSet>>,
     /// Avoid retrying missing shell/window icons on every 4s refresh tick.
@@ -1021,6 +1023,7 @@ impl Dock {
                 exe: p.target.clone().unwrap_or_default(),
                 aumid: p.aumid.clone(),
                 relaunch: None,
+                rev: 0,
                 windows: vec![],
                 icon: None,
                 icon_tried: false,
@@ -1050,7 +1053,8 @@ impl Dock {
             }
             // reuse what we already know about this app
             let relaunch = apps::relaunch_of(&m).cloned();
-            let old = self.entries.iter().find(|e| e.key == key && e.relaunch == relaunch);
+            let rev = apps::identity_rev(&key);
+            let old = self.entries.iter().find(|e| e.key == key && e.relaunch == relaunch && e.rev == rev);
             let (name, launch, icon, icon_tried) = match old {
                 // (an icon dropped by `invalidate_icons` is not "tried": fetch it again below)
                 Some(o) if o.icon.is_some() || o.icon_tried => (o.name.clone(), o.launch.clone(), o.icon.clone(), o.icon_tried),
@@ -1095,6 +1099,7 @@ impl Dock {
                 exe: m.exe.clone(),
                 aumid: m.aumid.clone(),
                 relaunch,
+                rev,
                 windows: vec![h],
                 icon,
                 icon_tried,
@@ -1133,7 +1138,7 @@ impl Dock {
         let structure_changed = entries.len() != self.entries.len()
             || entries.iter().zip(&self.entries).any(|(a, b)| a.key != b.key);
         let changed = structure_changed
-            || entries.iter().zip(&self.entries).any(|(a, b)| a.windows != b.windows || a.relaunch != b.relaunch);
+            || entries.iter().zip(&self.entries).any(|(a, b)| a.windows != b.windows || a.relaunch != b.relaunch || a.rev != b.rev);
         self.entries = entries;
         // New windows: ask them for their badge (apps answer TaskbarButtonCreated with it).
         let hub = self.hwnd == hwnd_of(&DOCK_HWND);
