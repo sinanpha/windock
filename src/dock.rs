@@ -2560,7 +2560,7 @@ fn unhook_names() {
     }
 }
 
-unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
+pub(crate) unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _: u32, _: u32) {
     let _prof = crate::prof::Scope::new("winevent", event, (id_object == OBJID_WINDOW.0 && id_child == 0) as usize);
     if event == EVENT_SYSTEM_FOREGROUND {
         follow_foreground_names(hwnd);
@@ -2592,6 +2592,7 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     }
     if event == EVENT_OBJECT_DESTROY && id_object == OBJID_WINDOW.0 && id_child == 0 {
         util::fit_forget(hwnd);
+        crate::tray::window_gone(hwnd);
     }
     if event == EVENT_OBJECT_NAMECHANGE {
         if hwnd == GetForegroundWindow() {

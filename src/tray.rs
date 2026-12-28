@@ -8,13 +8,14 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 
 use tiny_skia::Pixmap;
 use windows::core::{w, GUID};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::icons;
@@ -35,6 +36,7 @@ const TRAY_SIGNATURE: i32 = 0x34753423;
 const T_PRUNE: usize = 1;
 const T_FIRST: usize = 2;
 const T_REBROADCAST: usize = 3;
+const T_WATCH: usize = 4;
 /// Cap stored tray icon bitmaps to 40x40 (crisp for 16px logical tray icons up to 250% DPI),
 /// avoiding oversized 128/256px tray bitmaps in RAM and expensive per-frame bicubic scaling.
 const MAX_TRAY_ICON_PX: u32 = 40;
@@ -225,13 +227,63 @@ fn take_first_place(hwnd: HWND) -> bool {
 /// opens) gave its tray icon to Explorer, so it is missing here.
 static PASSED_BY_EXPLORER: AtomicBool = AtomicBool::new(false);
 
-/// Whether to ask every app to add its tray icons again: once we are first again after
-/// Explorer's taskbar was. Returns the new "passed" state as well.
-fn re_add_icons_now(was_passed: bool, passed_now: bool) -> (bool, bool) {
-    if passed_now {
-        (false, true) // wait until we are first again, or the app would give it to Explorer again
+/// Our own bars' app-bar call has Explorer's taskbar first right now (`with_explorer_first`).
+static LENT: AtomicBool = AtomicBool::new(false);
+
+/// How soon to look again which taskbar comes first. (A look takes a few microseconds.)
+fn watch_ms(passed: bool) -> u32 {
+    if passed {
+        100
     } else {
-        (was_passed, false)
+        250
+    }
+}
+
+/// Whether to ask every app to add its tray icons again: once we are first again after
+/// Explorer's taskbar was, and not within a second of asking (`since_ms`), as Explorer's can come
+/// first several times in a row. Returns the new "passed" state as well.
+fn re_add_icons_now(was_passed: bool, passed_now: bool, since_ms: u64) -> (bool, bool) {
+    // wait until we are first again, or the app would give it to Explorer again
+    let wait = passed_now || (was_passed && since_ms < 1000);
+    (was_passed && !wait, wait)
+}
+
+/// Take first place back if Explorer's taskbar has it, and once it is ours again ask the apps for
+/// the icons they gave to Explorer meanwhile. (Tray thread)
+fn keep_first_place(hwnd: HWND) {
+    static ASKED_AT: AtomicU64 = AtomicU64::new(0);
+    if LENT.load(Ordering::Acquire) {
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    let passed_now = take_first_place(hwnd);
+    let since = now.saturating_sub(ASKED_AT.load(Ordering::Relaxed));
+    let (re_add, passed) = re_add_icons_now(PASSED_BY_EXPLORER.load(Ordering::Relaxed), passed_now, since);
+    PASSED_BY_EXPLORER.store(passed, Ordering::Relaxed);
+    if re_add {
+        ASKED_AT.store(now, Ordering::Relaxed);
+        broadcast_taskbar_created(crate::taskbar_created_msg());
+    }
+}
+
+/// Explorer is not just starting: then its taskbar is left first for a moment, as our bars register
+/// with it (see the TaskbarCreated case of `tray_proc`), and the apps are asked again anyway.
+fn explorer_settled() -> bool {
+    REBROADCASTS_LEFT.load(Ordering::Relaxed) == 0
+        && explorer_tray().is_none_or(|h| h.0 as isize == LAST_EXPLORER_TRAY.load(Ordering::Relaxed))
+}
+
+/// A window is gone: so are its tray icons, which an app that is ended or crashes does not remove
+/// itself. (UI thread)
+pub fn window_gone(h: HWND) {
+    let removed = ICONS.with(|c| {
+        let Ok(mut v) = c.try_borrow_mut() else { return false };
+        let before = v.len();
+        v.retain(|t| t.hwnd != h.0 as usize as u32 || unsafe { IsWindow(Some(h)).as_bool() });
+        before != v.len()
+    });
+    if removed {
+        crate::menubar::request_tray_refresh();
     }
 }
 
@@ -285,6 +337,7 @@ pub fn with_explorer_first<R>(call: impl FnOnce() -> R) -> R {
         None => false,
     };
     if lend {
+        LENT.store(true, Ordering::Release);
         if let Some(e) = explorer {
             unsafe {
                 let _ = SetWindowPos(e, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -294,6 +347,7 @@ pub fn with_explorer_first<R>(call: impl FnOnce() -> R) -> R {
     let r = call();
     if lend {
         take_first_place(ours);
+        LENT.store(false, Ordering::Release);
     }
     r
 }
@@ -795,7 +849,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT((calls().answered == (wp.0, true)) as isize)
         }
         WM_TIMER if wp.0 == T_PRUNE => {
-            // drop icons of dead windows
+            // drop icons of dead windows (`window_gone` was not told of)
             let removed = ICONS.with(|c| {
                 let Ok(mut v) = c.try_borrow_mut() else { return false };
                 let before = v.len();
@@ -882,12 +936,14 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     relay_explorer_restart(crate::taskbar_created_msg());
                 }
             }
-            let passed_now = take_first_place(hwnd);
-            let (re_add, passed) = re_add_icons_now(PASSED_BY_EXPLORER.load(Ordering::Relaxed), passed_now);
-            PASSED_BY_EXPLORER.store(passed, Ordering::Relaxed);
-            if re_add {
-                broadcast_taskbar_created(crate::taskbar_created_msg());
+            keep_first_place(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_WATCH => {
+            if explorer_settled() {
+                keep_first_place(hwnd);
             }
+            SetTimer(Some(hwnd), T_WATCH, watch_ms(PASSED_BY_EXPLORER.load(Ordering::Relaxed)), None);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1086,6 +1142,7 @@ fn run_tray_thread(tx: mpsc::Sender<isize>, go: mpsc::Receiver<()>) {
         crate::elevation::allow_messages(hwnd, &[WM_COPYDATA, WM_SYSCOMMAND, WM_COMMAND, WM_HOTKEY, crate::taskbar_created_msg()]);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(Some(hwnd), T_FIRST, 2000, None);
+        SetTimer(Some(hwnd), T_WATCH, watch_ms(false), None);
         let _ = tx.send(hwnd.0 as isize);
         // the UI thread sets up the taskband first
         let _ = go.recv_timeout(std::time::Duration::from_secs(3));
@@ -1330,12 +1387,54 @@ mod tests {
     #[test]
     fn tray_icons_are_asked_for_again_once_we_are_first_after_explorer_was() {
         // Explorer's taskbar first now: don't ask yet (the icons would go to Explorer again)
-        assert_eq!(re_add_icons_now(false, true), (false, true));
-        assert_eq!(re_add_icons_now(true, true), (false, true));
+        assert_eq!(re_add_icons_now(false, true, 5000), (false, true));
+        assert_eq!(re_add_icons_now(true, true, 5000), (false, true));
         // first again after Explorer was: ask once
-        assert_eq!(re_add_icons_now(true, false), (true, false));
+        assert_eq!(re_add_icons_now(true, false, 5000), (true, false));
         // always first: never ask
-        assert_eq!(re_add_icons_now(false, false), (false, false));
+        assert_eq!(re_add_icons_now(false, false, 5000), (false, false));
+        // asked a moment ago (Explorer's keeps coming first): a little later, not never
+        assert_eq!(re_add_icons_now(true, false, 300), (false, true));
+    }
+
+    #[test]
+    fn an_app_opened_while_explorers_taskbar_was_first_shows_its_icon_soon() {
+        // Explorer's taskbar comes first right after a look, the app adds its icon at once: the
+        // time until the apps are asked for their icons again.
+        let (mut t, mut passed, mut first) = (0, false, true);
+        loop {
+            t += watch_ms(passed);
+            let (ask, now) = re_add_icons_now(passed, first, 60_000);
+            (passed, first) = (now, false); // (the look put ours first again)
+            if ask {
+                break;
+            }
+        }
+        assert!(t <= 400, "{t} ms");
+    }
+
+    #[test]
+    fn an_ended_apps_icon_goes_as_soon_as_its_window_does() {
+        let window = || unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+        };
+        let destroyed = |h: HWND| unsafe {
+            crate::dock::win_event(Default::default(), EVENT_OBJECT_DESTROY, h, OBJID_WINDOW.0, 0, 0, 0)
+        };
+        let (ended, other) = (window(), window());
+        for h in [ended, other] {
+            let mut nid: NotifyIconData32 = unsafe { std::mem::zeroed() };
+            (nid.hwnd, nid.uid) = (h.0 as usize as u32, 1);
+            handle(NIM_ADD, &nid);
+        }
+        let shown = || ICONS.with(|c| c.borrow().iter().map(|t| t.hwnd).collect::<Vec<_>>());
+        destroyed(ended); // still there: not its end
+        assert_eq!(shown().len(), 2);
+        unsafe { DestroyWindow(ended).unwrap() };
+        destroyed(ended);
+        assert_eq!(shown(), [other.0 as usize as u32]);
+        unsafe { DestroyWindow(other).unwrap() };
+        clear_icons();
     }
 
     #[test]
