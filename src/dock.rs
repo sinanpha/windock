@@ -1139,6 +1139,11 @@ impl Dock {
             || entries.iter().zip(&self.entries).any(|(a, b)| a.key != b.key);
         let changed = structure_changed
             || entries.iter().zip(&self.entries).any(|(a, b)| a.windows != b.windows || a.relaunch != b.relaunch || a.rev != b.rev);
+        for e in &entries {
+            if let (Some(icon), true) = (&e.icon, self.entries.iter().any(|o| o.key == e.key && o.rev != e.rev)) {
+                preview::icon_changed(&e.key, icon);
+            }
+        }
         self.entries = entries;
         // New windows: ask them for their badge (apps answer TaskbarButtonCreated with it).
         let hub = self.hwnd == hwnd_of(&DOCK_HWND);

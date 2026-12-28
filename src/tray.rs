@@ -6,9 +6,10 @@
 //! breaks. A `TaskbarCreated` broadcast makes running apps re-register their icons.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 
 use tiny_skia::Pixmap;
 use windows::core::{w, GUID};
@@ -687,11 +688,90 @@ fn forward_copydata_async(real: HWND, wp: WPARAM, cds: &COPYDATASTRUCT) {
     });
 }
 
-/// Core: one `Shell_NotifyIcon` call (wParam: `*const ShellTrayData`); returns 1 when it
-/// changes an icon this tray does not know.
+/// An app's `Shell_NotifyIcon` call on its way to the UI thread.
+struct IconCall {
+    id: usize,
+    data: ShellTrayData,
+    /// `data`'s icon is a copy made here, as the app may have destroyed its own since.
+    own_icon: bool,
+}
+
+impl Drop for IconCall {
+    fn drop(&mut self) {
+        if self.own_icon {
+            let _ = unsafe { DestroyIcon(HICON(self.data.nid.hicon as usize as *mut _)) };
+        }
+    }
+}
+
+/// The calls the UI thread has not applied yet, in the order they were made. Windows drops a sent
+/// message whose sender stops waiting for it, so the message only says that there is something here.
+struct IconCalls {
+    last_id: usize,
+    waiting: VecDeque<IconCall>,
+    /// The call applied last, and whether it changed an icon this tray does not know.
+    answered: (usize, bool),
+}
+
+static CALLS: Mutex<IconCalls> = Mutex::new(IconCalls { last_id: 0, waiting: VecDeque::new(), answered: (0, false) });
+
+fn calls() -> std::sync::MutexGuard<'static, IconCalls> {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Core: apply the waiting icon calls; returns 1 when the one with the id in wParam changes an icon
+/// this tray does not know.
 const WM_TRAY_NIM: u32 = WM_APP + 40;
 /// The UI thread's message-only window that owns the icon list (`ICONS`).
 static CORE: AtomicIsize = AtomicIsize::new(0);
+
+/// Have the UI thread (`core`) apply one icon call, waiting for it at most `wait_ms`. True when it
+/// changes an icon this tray does not know.
+fn give_to_core(core: HWND, data: ShellTrayData, wait_ms: u32) -> bool {
+    if core.is_invalid() {
+        return false;
+    }
+    let id = {
+        let mut c = calls();
+        c.last_id += 1;
+        let id = c.last_id;
+        c.waiting.push_back(IconCall { id, data, own_icon: false });
+        id
+    };
+    let mut res: usize = 0;
+    if unsafe { SendMessageTimeoutW(core, WM_TRAY_NIM, WPARAM(id), LPARAM(0), SMTO_NORMAL, wait_ms, Some(&mut res)) }.0 != 0 {
+        return res != 0;
+    }
+    // The UI is busy: the call waits for it, with an icon that lasts.
+    if let Some(call) = calls().waiting.iter_mut().find(|c| c.id == id) {
+        let nid = &mut call.data.nid;
+        if nid.flags & NIF_ICON != 0 && nid.hicon != 0 {
+            let copy = unsafe { CopyIcon(HICON(nid.hicon as usize as *mut _)) };
+            nid.hicon = copy.as_ref().map_or(0, |i| i.0 as usize as u32);
+            call.own_icon = copy.is_ok();
+        }
+    }
+    unsafe {
+        let _ = PostMessageW(Some(core), WM_TRAY_NIM, WPARAM(0), LPARAM(0));
+    }
+    false
+}
+
+/// On the UI thread: apply one icon call. True when it changes an icon this tray does not know.
+fn apply_icon_call(data: &ShellTrayData) -> bool {
+    if let Some(dir) = dump_dir() {
+        debug_log(dir, data);
+    }
+    if data.signature != TRAY_SIGNATURE {
+        return false;
+    }
+    let unknown_modify = data.message == NIM_MODIFY
+        && ICONS.with(|c| c.try_borrow().map(|v| find_index(&v, &data.nid).is_none()).unwrap_or(false));
+    if handle(data.message, &data.nid) {
+        crate::menubar::request_tray_refresh();
+    }
+    unknown_modify
+}
 
 fn forward_timeout_ms(own_call: bool) -> u32 {
     if own_call {
@@ -704,19 +784,15 @@ fn forward_timeout_ms(own_call: bool) -> u32 {
 unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let _prof = crate::prof::Scope::new("traycore", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     match msg {
-        WM_TRAY_NIM if wp.0 != 0 => {
-            let data = &*(wp.0 as *const ShellTrayData);
-            if let Some(dir) = dump_dir() {
-                debug_log(dir, data);
+        WM_TRAY_NIM => {
+            loop {
+                let next = calls().waiting.pop_front(); // (not locked while it is applied)
+                let Some(call) = next else { break };
+                let unknown = apply_icon_call(&call.data);
+                calls().answered = (call.id, unknown);
             }
-            let mut unknown_modify = false;
-            if data.signature == TRAY_SIGNATURE && data.message == NIM_MODIFY {
-                unknown_modify = ICONS.with(|c| c.try_borrow().map(|v| find_index(&v, &data.nid).is_none()).unwrap_or(false));
-            }
-            if data.signature == TRAY_SIGNATURE && handle(data.message, &data.nid) {
-                crate::menubar::request_tray_refresh();
-            }
-            LRESULT(unknown_modify as isize)
+            // (a call can be applied just before its own message comes)
+            LRESULT((calls().answered == (wp.0, true)) as isize)
         }
         WM_TIMER if wp.0 == T_PRUNE => {
             // drop icons of dead windows
@@ -762,13 +838,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let n = (cds.cbData as usize).min(std::mem::size_of::<ShellTrayData>());
                 std::ptr::copy_nonoverlapping(cds.lpData as *const u8, &mut data as *mut _ as *mut u8, n);
                 // the icon list lives on the UI thread: a short synchronous call there
-                let core = HWND(CORE.load(Ordering::Relaxed) as *mut _);
-                let mut res: usize = 0;
-                if !core.is_invalid()
-                    && SendMessageTimeoutW(core, WM_TRAY_NIM, WPARAM(&data as *const _ as usize), LPARAM(0), SMTO_NORMAL, 2000, Some(&mut res)).0 != 0
-                {
-                    unknown_modify = res != 0;
-                }
+                unknown_modify = give_to_core(HWND(CORE.load(Ordering::Relaxed) as *mut _), data, 2000);
             }
             // Always let Explorer see the message too, without blocking the caller on Shell_NotifyIcon.
             if let Some(real) = explorer_tray() {
@@ -1060,6 +1130,7 @@ pub fn stop() {
                 let _ = DestroyWindow(HWND(core as *mut _));
             }
         }
+        calls().waiting.clear();
         // Make apps re-register with Explorer in case it missed anything.
         broadcast_taskbar_created(crate::taskbar_created_msg());
     }
@@ -1427,5 +1498,49 @@ mod tests {
         let big = Pixmap::new(128, 128).unwrap();
         let shrunk = normalize_tray_pixmap(big);
         assert_eq!((shrunk.width(), shrunk.height()), (MAX_TRAY_ICON_PX, MAX_TRAY_ICON_PX));
+    }
+
+    #[test]
+    fn icon_calls_made_while_the_ui_is_busy_are_applied_when_it_is_free() {
+        use super::*;
+        use std::time::{Duration, Instant};
+        fn call(message: u32, uid: u32, hicon: HICON) -> ShellTrayData {
+            let mut d: ShellTrayData = unsafe { std::mem::zeroed() };
+            (d.signature, d.message) = (TRAY_SIGNATURE, message);
+            (d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.hicon) = (0x7fff_fff0, uid, NIF_ICON, hicon.0 as usize as u32);
+            d
+        }
+        let (tx, rx) = mpsc::channel::<isize>();
+        let (free_tx, free) = mpsc::channel::<()>();
+        let ui = std::thread::spawn(move || unsafe {
+            util::register_class(w!("WinDock.TrayCoreTest"), Some(core_proc));
+            let class = w!("WinDock.TrayCoreTest");
+            let core = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+            tx.send(core.0 as isize).unwrap();
+            free.recv().unwrap(); // busy until then
+            let (start, mut msg) = (Instant::now(), MSG::default());
+            while start.elapsed() < Duration::from_millis(400) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let icons: Vec<(u32, bool)> = ICONS.with(|c| c.borrow().iter().map(|t| (t.uid, t.icon.is_some())).collect());
+            let _ = DestroyWindow(core);
+            icons
+        });
+        let core = HWND(rx.recv().unwrap() as *mut _);
+        // the app may destroy its icon as soon as its call returns
+        let icon = unsafe { CopyIcon(LoadIconW(None, IDI_WARNING).unwrap()).unwrap() };
+        assert!(!give_to_core(core, call(NIM_ADD, 1, icon), 50));
+        unsafe { DestroyIcon(icon).unwrap() };
+        for (message, uid) in [(NIM_ADD, 2), (NIM_ADD, 3), (NIM_DELETE, 2)] {
+            assert!(!give_to_core(core, call(message, uid, HICON::default()), 50));
+        }
+        free_tx.send(()).unwrap();
+        // once it is free it answers as ever
+        assert!(give_to_core(core, call(NIM_MODIFY, 9, HICON::default()), 2000), "an icon never added");
+        assert!(!give_to_core(core, call(NIM_MODIFY, 3, HICON::default()), 2000));
+        assert_eq!(ui.join().unwrap(), [(1, true), (3, false)]);
     }
 }

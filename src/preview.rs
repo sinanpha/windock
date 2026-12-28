@@ -73,6 +73,17 @@ pub struct Target {
     pub scale: f32,
 }
 
+impl Target {
+    /// The app with this key has another icon now. True when it is the one previewed.
+    fn take_icon(&mut self, key: &str, icon: &Rc<IconSet>) -> bool {
+        if self.key != key || self.icon.as_ref().is_some_and(|i| Rc::ptr_eq(i, icon)) {
+            return false;
+        }
+        self.icon = Some(icon.clone());
+        true
+    }
+}
+
 struct Card {
     hwnd: HWND,
     title: String,
@@ -281,6 +292,18 @@ pub fn show_for_drag(t: Target) {
 
 pub fn is_visible() -> bool {
     with(|p| p.visible).unwrap_or(false)
+}
+
+/// An app changed its icon: an open preview of it shows the new one.
+pub fn icon_changed(key: &str, icon: &Rc<IconSet>) {
+    with(|p| {
+        if let Some(t) = &mut p.pending {
+            t.take_icon(key, icon);
+        }
+        if p.target.as_mut().is_some_and(|t| t.take_icon(key, icon)) && p.visible {
+            p.render();
+        }
+    });
 }
 
 pub fn is_showing_key(key: &str) -> bool {
@@ -780,6 +803,18 @@ mod tests {
         assert_eq!(clamp_preview_x(540, 1200, 0, 1080), 8);
         assert_eq!(clamp_preview_x(960, 400, 0, 1920), 760);
         assert_eq!(clamp_preview_x(1900, 400, 0, 1920), 1512);
+    }
+
+    #[test]
+    fn an_open_preview_takes_its_apps_new_icon() {
+        let icon = || IconSet::single(Pixmap::new(4, 4).unwrap());
+        let (old, new) = (icon(), icon());
+        let mut t = Target { key: "a".into(), windows: vec![], icon: Some(old.clone()), anchor_x: 0, bottom: 0, scale: 1.0 };
+        assert!(!t.take_icon("b", &new), "another app's");
+        assert!(Rc::ptr_eq(t.icon.as_ref().unwrap(), &old));
+        assert!(t.take_icon("a", &new));
+        assert!(Rc::ptr_eq(t.icon.as_ref().unwrap(), &new));
+        assert!(!t.take_icon("a", &new), "nothing to redraw");
     }
 
     #[test]
