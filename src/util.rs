@@ -1292,6 +1292,12 @@ pub fn fit_new_window(h: HWND) {
                 (f.bottom - f.top) + dt + db,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+            // minimized before the app got to it: its own size did not change, so check it
+            // again when it is restored
+            if IsIconic(h).as_bool() {
+                FIT_SEEN.with(|s| s.borrow_mut().remove(&key));
+                return;
+            }
             if GetWindowRect(h, &mut r).is_err() || !visible_frame(h, &mut frame) || frame == f {
                 break;
             }
@@ -1451,6 +1457,7 @@ mod tests {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let name = windows::core::w!("WinDockTestRestoring");
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() });
             let style = WS_OVERLAPPEDWINDOW;
@@ -1469,6 +1476,7 @@ mod tests {
 
     #[test]
     fn a_window_a_slow_app_is_still_restoring_keeps_its_size() {
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }; // as WinDock
         let (h, thread) = restoring_window(Duration::from_millis(140));
         let size = || {
             let mut r = RECT::default();
@@ -1493,6 +1501,47 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(after, (300, 250, 1000, 700));
         assert!(checked, "checked once it is at its place");
+    }
+
+    #[test]
+    fn a_window_minimized_while_it_is_fitted_is_checked_again() {
+        static MINIMIZE: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // the first time it is asked to move
+            if m == WM_WINDOWPOSCHANGING && MINIMIZE.swap(false, Ordering::SeqCst) {
+                let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let name = windows::core::w!("WinDockTestMinimizing");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() });
+            let h = CreateWindowExW(Default::default(), name, name, WS_OVERLAPPEDWINDOW, 300, 0, 800, 600, None, None, None, None).unwrap();
+            // taller than the screen (a new window is not allowed to be)
+            let tall = GetSystemMetrics(SM_CYSCREEN) - 4;
+            let _ = SetWindowPos(h, None, 300, 0, 800, tall, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            tx.send(h.0 as isize).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        });
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }; // as WinDock
+        let h = HWND(rx.recv().unwrap() as *mut _);
+        let seen = || FIT_SEEN.with(|s| s.borrow().contains(&(h.0 as isize)));
+        // (at once: a WinDock that is running looks at new windows too)
+        MINIMIZE.store(true, Ordering::SeqCst);
+        fit_new_window(h);
+        let (minimized, counted) = (unsafe { IsIconic(h).as_bool() }, seen());
+        unsafe {
+            let _ = PostThreadMessageW(GetWindowThreadProcessId(h, None), WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        thread.join().unwrap();
+        assert!(minimized, "minimized while it was being fitted");
+        assert!(!counted, "it was not fitted: check it when it is restored");
     }
 
     #[test]
