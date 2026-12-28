@@ -5,6 +5,7 @@
 //! even after a crash `windock --restore-taskbar` can put everything back.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -88,13 +89,45 @@ pub fn hide() {
     let _ = std::fs::create_dir_all(crate::config::dir());
     let _ = std::fs::write(state_file(), original.to_string());
     ORIGINAL.store(original, Ordering::Relaxed);
+    ACTIVE.store(true, Ordering::Relaxed);
+    // Before auto-hide is turned on: Explorer slides taskbars it still shows away, which keeps it
+    // busy for seconds, and a hide asked for by then waits its turn.
+    keep_hidden(Duration::from_millis(300), Duration::from_millis(40));
     if original & ABS_AUTOHIDE as isize == 0 {
         set_state(original | ABS_AUTOHIDE as isize);
     }
-    ACTIVE.store(true, Ordering::Relaxed);
-    enforce();
+    // Explorer now shows the other monitors' taskbars again, while this thread is busy making the
+    // bars and cannot hear of it: they stayed in full view until the first check by `enforce`.
+    std::thread::spawn(|| keep_hidden(START_WATCH, START_WATCH));
 }
 
+/// How long after the start the taskbars are watched closely.
+const START_WATCH: Duration = Duration::from_secs(6);
+
+/// Hide the taskbars whenever they show, for `max` or until they stayed hidden for `settled`.
+fn keep_hidden(max: Duration, settled: Duration) {
+    let start = Instant::now();
+    let mut hidden_since = start;
+    // when each taskbar was last asked to hide: a busy Explorer is not flooded with requests
+    let mut asked: Vec<(isize, Instant)> = vec![];
+    while ACTIVE.load(Ordering::Relaxed) && start.elapsed() < max && hidden_since.elapsed() < settled {
+        for h in taskbars() {
+            let key = h.0 as isize;
+            if !unsafe { IsWindowVisible(h) }.as_bool() {
+                asked.retain(|a| a.0 != key);
+                continue;
+            }
+            hidden_since = Instant::now();
+            if asked.iter().any(|a| a.0 == key && a.1.elapsed() < Duration::from_millis(50)) {
+                continue;
+            }
+            asked.retain(|a| a.0 != key);
+            asked.push((key, Instant::now()));
+            let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 /// Called periodically: Explorer sometimes re-shows the taskbar.
 pub fn enforce() {
     if !ACTIVE.load(Ordering::Relaxed) {
@@ -154,7 +187,6 @@ pub fn top_strip(rects: &[RECT], mon: RECT) -> i32 {
 /// WinDock bar gets the same notification.
 pub fn recheck() {
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
