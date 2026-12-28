@@ -708,7 +708,7 @@ impl Dock {
     /// Updates and returns `other_drag` (read by `update_preview` between polls).
     fn dragging_from_other_app(&mut self) -> bool {
         let down = util::any_mouse_button_down();
-        let drag = self.drag_watch.update(down, down && util::foreground_drag_capture());
+        let drag = self.drag_watch.update(down, down && util::drag_capture());
         self.other_drag = drag_from_other_app(drag, self.pressed.is_some(), self.drag.is_some());
         self.other_drag
     }

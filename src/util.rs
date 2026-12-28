@@ -350,9 +350,30 @@ fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// The foreground app holds the mouse with a hidden window: OLE's drag & drop tracker, so a
-/// drag (a file, an image, text…) is under way rather than a selection or a window move.
-pub fn foreground_drag_capture() -> bool {
+/// The window with which OLE follows a drag & drop, while one is under way in any app. (There are
+/// a few of these message-only windows, one per app that dragged something: looking at them all
+/// takes some 30 microseconds.)
+fn drag_tracker() -> Option<HWND> {
+    let mut after: Option<HWND> = None;
+    loop {
+        let h = unsafe { FindWindowExW(Some(HWND_MESSAGE), after, w!("CLIPBRDWNDCLASS"), None) }.ok().filter(|h| !h.is_invalid())?;
+        let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let tid = unsafe { GetWindowThreadProcessId(h, None) };
+        if tid != 0 && unsafe { GetGUIThreadInfo(tid, &mut gti) }.is_ok() && gti.hwndCapture == h {
+            return Some(h);
+        }
+        after = Some(h);
+    }
+}
+
+/// A drag (a file, an image, text…) is under way rather than a selection or a window move: OLE's
+/// tracker has the mouse, or the app in front holds it with some other hidden window. The app
+/// dragged from need not be in front: pressing on a file in a File Explorer window behind others
+/// leaves it there.
+pub fn drag_capture() -> bool {
+    if drag_tracker().is_some() {
+        return true;
+    }
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -1425,6 +1446,28 @@ mod tests {
         assert!(is_stand_in_monitor("WinDisc"));
         assert!(!is_stand_in_monitor(r"\\.\DISPLAY1"));
         assert!(!monitor_exists(HMONITOR::default()));
+    }
+
+    #[test]
+    fn a_drag_is_noticed_also_from_an_app_that_is_not_in_front() {
+        // A file dragged out of a File Explorer window behind others: pressing on the file does
+        // not bring that window up. OLE's drag tracker has the mouse, in a thread that is not
+        // the front window's.
+        let class = w!("CLIPBRDWNDCLASS");
+        register_class(class, Some(tracker_proc));
+        unsafe extern "system" fn tracker_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        unsafe {
+            let tracker = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinstance()), None).unwrap();
+            assert_ne!(drag_tracker(), Some(tracker), "nothing dragged yet");
+            SetCapture(tracker);
+            assert_eq!(drag_tracker(), Some(tracker));
+            assert!(drag_capture());
+            let _ = ReleaseCapture();
+            assert_ne!(drag_tracker(), Some(tracker), "dropped");
+            let _ = DestroyWindow(tracker);
+        }
     }
 
     #[test]

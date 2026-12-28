@@ -8,9 +8,9 @@
 //! visible to it.
 
 /// How long the drag must rest over one icon.
-pub const SPRING_MS: u64 = 900;
+pub const SPRING_MS: u64 = 450;
 /// How long it must rest over one window thumbnail of an app with several windows.
-pub const PICK_MS: u64 = 500;
+pub const PICK_MS: u64 = 300;
 
 /// Waits for a drag to rest on one target (`T`: an icon index, a window…).
 #[derive(Debug)]
@@ -62,7 +62,8 @@ impl<T: Copy + PartialEq> Spring<T> {
 
 /// Tells a real drag & drop from a merely held mouse button (selecting text, scrolling, drawing,
 /// a right-button hold). During an OLE drag the source captures the mouse with a hidden window
-/// (`CLIPBRDWNDCLASS`); any other held button is captured by a visible window or by nothing.
+/// (`CLIPBRDWNDCLASS`, see `util::drag_capture`); any other held button is captured by a visible
+/// window or by nothing.
 /// The drag stays a drag until every button is up: once a window is raised for it, the
 /// foreground thread no longer holds the capture.
 #[derive(Debug, Default)]
@@ -92,6 +93,15 @@ mod tests {
         assert_eq!(s.poll(SPRING_MS - 1, true, Some(3)), None);
         assert_eq!(s.poll(SPRING_MS, true, Some(3)), Some(3));
         assert_eq!(s.poll(SPRING_MS + 500, true, Some(3)), None, "only once");
+    }
+
+    #[test]
+    fn a_drag_does_not_wait_long() {
+        // (each wait is up to a poll of 100 + 50 ms longer)
+        assert!(SPRING_MS <= 450, "until the app's window, or its windows' previews, come up");
+        assert!(SPRING_MS + PICK_MS <= 750, "until the window picked among several comes up");
+        // but passing over the icons on the way to another raises nothing
+        assert!(SPRING_MS >= 400 && PICK_MS >= 250);
     }
 
     #[test]
