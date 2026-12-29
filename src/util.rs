@@ -515,6 +515,66 @@ pub fn execute_start_click(intent: StartClickIntent) {
     });
 }
 
+/// Whether a click on one of our bars has to wait until Start is closed.
+fn click_waits_for_start(start_in_front: bool, on_start_button: bool, put_off_before: bool) -> bool {
+    start_in_front && !on_start_button && !put_off_before
+}
+
+/// Close Start (Win) or Search (which Win turns into Start: Escape). `press` sends a key,
+/// `gone_within` waits that many ms for Start to give up the focus.
+fn close_start_by(mut press: impl FnMut(VIRTUAL_KEY), mut gone_within: impl FnMut(u64) -> bool) -> bool {
+    // (Start gives up the focus some 15 ms after Win, Search 200 ms after Escape)
+    [(VK_LWIN, 150), (VK_ESCAPE, 400)].into_iter().any(|(key, ms)| {
+        press(key);
+        gone_within(ms)
+    })
+}
+
+/// Whether Start or Search is open and has the focus (not so while it fades away).
+fn start_in_front() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.is_invalid() && is_class_utf16(fg, CORE_WINDOW_CLASS_W) && unsafe { is_visible_start_surface(fg) }
+}
+
+/// To be asked first when a mouse button is let go on one of our bars. The bars never take the
+/// focus, so a click on them leaves Start open, on top of the window, preview or menu the click
+/// brings up. None: Start is being closed and the message comes again right after. Otherwise the
+/// click goes on; true when Start was closed for it.
+pub fn click_after_start(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, on_start_button: bool) -> Option<bool> {
+    thread_local! {
+        static PUT_OFF: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    let bar = hwnd.0 as isize;
+    let again = PUT_OFF.with(|p| p.get() == bar && p.replace(0) == bar);
+    if !click_waits_for_start(!again && start_in_front(), on_start_button, again) {
+        return Some(again);
+    }
+    PUT_OFF.with(|p| p.set(bar));
+    let (wp, lp) = (wp.0, lp.0);
+    std::thread::spawn(move || {
+        close_start_by(
+            |key| {
+                send_keys(&[key]);
+            },
+            |ms| {
+                let until = Instant::now() + Duration::from_millis(ms);
+                // (nothing is in front for a moment before the app that was gets the focus back)
+                while start_in_front() || unsafe { GetForegroundWindow() }.is_invalid() {
+                    if Instant::now() >= until {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                true
+            },
+        );
+        unsafe {
+            let _ = PostMessageW(Some(HWND(bar as *mut _)), msg, WPARAM(wp), LPARAM(lp));
+        }
+    });
+    None
+}
+
 // Windows of apps running as administrator (e.g. PowerToys) refuse ShowWindow / SetWindowPos
 // from a normal process (UIPI), but accept WM_SYSCOMMAND like the taskbar sends.
 fn syscommand(h: HWND, cmd: u32) {
@@ -1672,6 +1732,27 @@ mod tests {
         // After launching an app from Start (>=250ms before user can move to Dock), opens normally
         assert_eq!(decide_start_click_action(false, Some(250)), StartClickIntent::Open);
         assert_eq!(decide_start_click_action(false, None), StartClickIntent::Open);
+    }
+
+    #[test]
+    fn a_click_on_a_bar_waits_until_start_is_closed() {
+        assert!(click_waits_for_start(true, false, false));
+        assert!(!click_waits_for_start(false, false, false), "Start is not open");
+        assert!(!click_waits_for_start(true, true, false), "the Start button closes Start by itself");
+        assert!(!click_waits_for_start(true, false, true), "put off once, never again: Start did not close");
+    }
+
+    #[test]
+    fn start_is_closed_with_the_win_key_and_search_with_escape() {
+        // `works`: the key that closes what is open
+        let pressed = |works: Option<VIRTUAL_KEY>| {
+            let keys = std::cell::RefCell::new(vec![]);
+            let closed = close_start_by(|k| keys.borrow_mut().push(k), |_| works.is_some() && keys.borrow().last().copied() == works);
+            (closed, keys.into_inner())
+        };
+        assert_eq!(pressed(Some(VK_LWIN)), (true, vec![VK_LWIN]), "no Escape for the app that is in front by then");
+        assert_eq!(pressed(Some(VK_ESCAPE)), (true, vec![VK_LWIN, VK_ESCAPE]), "Win turns Search into Start");
+        assert_eq!(pressed(None), (false, vec![VK_LWIN, VK_ESCAPE]));
     }
 
     #[test]

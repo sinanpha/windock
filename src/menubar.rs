@@ -1154,6 +1154,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MBUTTONUP => {
+            if util::click_after_start(hwnd, msg, wp, lp, false).is_none() {
+                return LRESULT(0);
+            }
             let (x, _) = lparam_xy(lp);
             let key = with(|b| {
                 let h = b.hit_at(x as f32);
@@ -1194,6 +1197,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
+            let on_start = with(|b| b.pressed == Some(Hit::Start) || b.start_down.is_some()) == Some(true);
+            if util::click_after_start(hwnd, msg, wp, lp, on_start).is_none() {
+                return LRESULT(0);
+            }
             let (x, y) = lparam_xy(lp);
             let right = msg == WM_RBUTTONUP;
             if !right {
