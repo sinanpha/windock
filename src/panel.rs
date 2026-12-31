@@ -30,6 +30,9 @@ use crate::{sysinfo, tooltip, util};
 
 const T_POLL: usize = 1;
 const T_FADE: usize = 2;
+const T_SLIDE: usize = 3;
+/// A dragged slider moves this often: a mouse may tell ten times as often where it is.
+const FRAME: Duration = Duration::from_millis(12);
 const WM_STATE: u32 = WM_APP + 40;
 const WM_NOTICES: u32 = WM_APP + 41;
 
@@ -97,6 +100,9 @@ struct Panel {
     mouse: Option<(i32, i32)>,
     pressed: Option<Act>,
     sliding: Option<(Slider, Area)>,
+    /// When the slider last moved, and where to since then.
+    slid: Instant,
+    late: Option<(Slider, f32)>,
     /// What was asked for and may not be so yet.
     asked: Vec<(Do, Instant)>,
     joining_since: Instant,
@@ -319,6 +325,8 @@ impl Panel {
             mouse: None,
             pressed: None,
             sliding: None,
+            slid: Instant::now(),
+            late: None,
             asked: vec![],
             joining_since: Instant::now(),
             linking_since: Instant::now(),
@@ -462,6 +470,7 @@ impl Panel {
         self.canvas.release();
         self.tracking = false;
         self.sliding = None;
+        self.late = None;
         self.hits.clear();
         self.model.icons.clear();
         self.model.notices = None;
@@ -687,6 +696,13 @@ impl Panel {
     }
 
     fn slide(&mut self, which: Slider, v: f32) {
+        if self.slid.elapsed() < FRAME {
+            self.late = Some((which, v));
+            unsafe { SetTimer(Some(self.hwnd), T_SLIDE, FRAME.as_millis() as u32, None) };
+            return;
+        }
+        self.late = None;
+        self.slid = Instant::now();
         match which {
             Slider::Volume => {
                 sysinfo::set_volume(v);
@@ -696,6 +712,17 @@ impl Panel {
             Slider::App(exe) => self.ask(Do::AppVolume(exe, v)),
         }
         self.render();
+    }
+
+    /// Go to where the slider was dragged meanwhile.
+    fn catch_up(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_SLIDE);
+        }
+        if let Some((which, v)) = self.late.take() {
+            self.slid = Instant::now().checked_sub(FRAME).unwrap_or(self.slid);
+            self.slide(which, v);
+        }
     }
 
     /// Have the worker do it, and show it done.
@@ -1152,6 +1179,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             let (x, y) = util::lparam_xy(lp);
             let then = with(|p| {
+                p.catch_up();
                 p.sliding = None;
                 let pressed = p.pressed.take()?;
                 if p.act_at(x, y).is_none_or(|h| h.1 != pressed) {
@@ -1166,7 +1194,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            with(|p| p.sliding = None);
+            with(|p| {
+                p.catch_up();
+                p.sliding = None;
+            });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -1190,7 +1221,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_TIMER => {
-            with(|p| if wp.0 == T_FADE { p.fade() } else { p.tick() });
+            with(|p| match wp.0 {
+                T_FADE => p.fade(),
+                T_SLIDE => p.catch_up(),
+                _ => p.tick(),
+            });
             LRESULT(0)
         }
         WM_STATE => {
@@ -1361,6 +1396,29 @@ mod tests {
     }
 
     #[test]
+    fn a_dragged_slider_takes_only_the_last_of_many_moves() {
+        let mut p = example(Page::Sound);
+        let exe = p.model.state.sounds[0].exe.clone();
+        let level = |p: &Panel| p.model.state.sounds[0].level;
+        let mut to = |p: &mut Panel, v| p.slide(Slider::App(exe.clone()), v);
+        p.slid = Instant::now() - FRAME;
+        to(&mut p, 0.1);
+        assert_eq!(level(&p), 0.1);
+        // more moves than pictures: they wait for the next one
+        p.slid = Instant::now() + Duration::from_secs(5);
+        to(&mut p, 0.2);
+        to(&mut p, 0.3);
+        assert_eq!(level(&p), 0.1);
+        p.catch_up();
+        assert_eq!(level(&p), 0.3);
+        // nothing is left that could undo a later one
+        p.slid = Instant::now() - FRAME;
+        to(&mut p, 0.4);
+        p.catch_up();
+        assert_eq!(level(&p), 0.4);
+    }
+
+    #[test]
     fn what_comes_under_a_resting_mouse_is_lit() {
         let mut p = example(Page::Controls);
         let (a, act) = p.hits.iter().find(|h| h.1 == Act::Bluetooth).unwrap().clone();
@@ -1476,6 +1534,9 @@ mod tests {
             println!("{what}: middle {:.1} ms, worst {:.1} ms", all[15], all[29]);
         };
         ms("hover", &mut |p, i| { p.hover = Some([Act::Wifi, Act::Bluetooth][i % 2].clone()); p.render(); });
+        let mut pm = Pixmap::new(752, 1059).unwrap();
+        ms("contents alone", &mut |p, _| assert!(Ui::draw(&mut pm.as_mut(), p.place.unit(), (14.0, 14.0), None, false).page(&p.model).0 > 0.0));
+        ms("to the screen", &mut |p, _| p.canvas.present(p.hwnd, p.at.left, p.at.top));
         ms("measure", &mut |p, _| assert!(Ui::measure(p.place.unit()).page(&p.model).0 > 0.0));
         ms("volume drag", &mut |p, i| { p.model.sys.volume = Some((i as f32 / 30.0, false)); p.render(); });
         ms("volume read", &mut |_, _| drop(sysinfo::poll()));
