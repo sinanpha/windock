@@ -258,6 +258,15 @@ struct MenuPanel {
     pm: Option<Pixmap>,
 }
 
+/// A menu with the mouse over the row numbered `hover`.
+#[cfg(test)]
+pub(crate) fn picture(items: Vec<Entry>, hover: usize, scale: f32) -> Pixmap {
+    let (w, h, gutter, rows) = MenuPanel::measure(&items, scale);
+    let mut m = MenuPanel { hwnd: HWND::default(), items, scale, acrylic: false, accent: [76, 194, 255, 255], x: 0, y: 0, w, h, gutter, rows, hover: Some(hover), tracking: false, pm: None };
+    m.render(None);
+    m.pm.take().unwrap()
+}
+
 impl MenuPanel {
     fn measure(items: &[Entry], scale: f32) -> (i32, i32, bool, Vec<(f32, f32)>) {
         let s = scale;

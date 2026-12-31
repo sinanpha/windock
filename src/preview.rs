@@ -160,29 +160,7 @@ fn ensure() {
         };
         let acrylic = gfx::style_popup_acrylic(hwnd, Some(theme::FLYOUT_BORDER_RGB));
         PV.with(|p| {
-            *p.borrow_mut() = Some(Preview {
-                hwnd,
-                acrylic,
-                target: None,
-                pending: None,
-                visible: false,
-                pinned: false,
-                pinned_at: None,
-                last_fg: HWND::default(),
-                was_btn_down: false,
-                cards: vec![],
-                hover: None,
-                hover_close: false,
-                pm: None,
-                w: 0,
-                h: 0,
-                k: 1.0,
-                away_since: None,
-                tracking: false,
-                menu_open: false,
-                poll_ticks: 0,
-                pick: None,
-            })
+            *p.borrow_mut() = Some(Preview::new(hwnd, acrylic))
         });
     }
 }
@@ -310,9 +288,47 @@ pub fn is_showing_key(key: &str) -> bool {
     with(|p| p.visible && p.target.as_ref().map(|t| t.key == key).unwrap_or(false)).unwrap_or(false)
 }
 
+/// The popup of an app with windows of these titles, the mouse over the one numbered `hover`.
+#[cfg(test)]
+pub(crate) fn picture(titles: &[&str], icon: Option<Rc<IconSet>>, hover: usize, scale: f32) -> Pixmap {
+    let mut p = Preview::new(HWND::default(), false);
+    let rects = p.lay_out(titles.len(), f32::MAX, scale);
+    p.cards = titles.iter().zip(rects).map(|(t, (rect, tbox))| Card { hwnd: HWND::default(), title: t.to_string(), thumb: None, rect, tbox }).collect();
+    p.target = Some(Target { key: String::new(), windows: vec![], icon, anchor_x: 0, bottom: 0, scale });
+    p.hover = Some(hover);
+    p.render();
+    p.pm.take().unwrap()
+}
+
 // ---------------------------------------------------------------- implementation
 
 impl Preview {
+    fn new(hwnd: HWND, acrylic: bool) -> Self {
+        Preview {
+            hwnd,
+            acrylic,
+            target: None,
+            pending: None,
+            visible: false,
+            pinned: false,
+            pinned_at: None,
+            last_fg: HWND::default(),
+            was_btn_down: false,
+            cards: vec![],
+            hover: None,
+            hover_close: false,
+            pm: None,
+            w: 0,
+            h: 0,
+            k: 1.0,
+            away_since: None,
+            tracking: false,
+            menu_open: false,
+            poll_ticks: 0,
+            pick: None,
+        }
+    }
+
     fn unregister(&mut self) {
         for c in &mut self.cards {
             if let Some(id) = c.thumb.take() {
@@ -357,33 +373,13 @@ impl Preview {
         }
         let s = t.scale;
         let (mon, _) = util::monitor_at(POINT { x: t.anchor_x, y: t.bottom - 1 });
-        let n = wins.len() as f32;
-        let (card_w, gap, pad) = (232.0 * s, 6.0 * s, 8.0 * s);
-        let total = n * card_w + (n - 1.0) * gap + 2.0 * pad;
-        let avail = ((mon.right - mon.left) as f32 - 16.0 * s).max(160.0);
-        let k = if total > avail { (avail / total).clamp(0.2, 1.0) } else { 1.0 };
-        self.k = k;
-        let (card_w, gap, pad) = (card_w * k, gap * k, pad * k);
-        let title_h = 30.0 * s * k.max(0.8);
-        let (tw, th) = (card_w - 16.0 * s * k, 132.0 * s * k);
-        let card_h = title_h + th + 8.0 * s * k;
-        self.w = (n * card_w + (n - 1.0) * gap + 2.0 * pad).ceil() as i32;
-        self.h = (card_h + 2.0 * pad).ceil() as i32;
+        let rects = self.lay_out(wins.len(), (mon.right - mon.left) as f32, s);
         let x = clamp_preview_x(t.anchor_x, self.w, mon.left, mon.right);
         let y = (t.bottom - self.h).max(mon.top);
         self.cards = wins
             .iter()
-            .enumerate()
-            .map(|(i, &h)| {
-                let cx = pad + i as f32 * (card_w + gap);
-                Card {
-                    hwnd: h,
-                    title: apps::title(h),
-                    thumb: None,
-                    rect: (cx, pad, card_w, card_h),
-                    tbox: (cx + (card_w - tw) / 2.0, pad + title_h, tw, th),
-                }
-            })
+            .zip(rects)
+            .map(|(&h, (rect, tbox))| Card { hwnd: h, title: apps::title(h), thumb: None, rect, tbox })
             .collect();
         self.visible = true;
         self.target = Some(t);
@@ -401,6 +397,27 @@ impl Preview {
             SetTimer(Some(self.hwnd), T_POLL, 50, None);
         }
         crate::dock::request_redraw();
+    }
+
+    /// Sizes the popup for `n` windows on a screen this wide: each one's card and thumbnail box.
+    fn lay_out(&mut self, n: usize, screen_w: f32, s: f32) -> Vec<((f32, f32, f32, f32), (f32, f32, f32, f32))> {
+        let (card_w, gap, pad) = (232.0 * s, 6.0 * s, 8.0 * s);
+        let total = n as f32 * card_w + (n as f32 - 1.0) * gap + 2.0 * pad;
+        let avail = (screen_w - 16.0 * s).max(160.0);
+        let k = if total > avail { (avail / total).clamp(0.2, 1.0) } else { 1.0 };
+        self.k = k;
+        let (card_w, gap, pad) = (card_w * k, gap * k, pad * k);
+        let title_h = 30.0 * s * k.max(0.8);
+        let (tw, th) = (card_w - 16.0 * s * k, 132.0 * s * k);
+        let card_h = title_h + th + 8.0 * s * k;
+        self.w = (n as f32 * card_w + (n as f32 - 1.0) * gap + 2.0 * pad).ceil() as i32;
+        self.h = (card_h + 2.0 * pad).ceil() as i32;
+        (0..n)
+            .map(|i| {
+                let cx = pad + i as f32 * (card_w + gap);
+                ((cx, pad, card_w, card_h), (cx + (card_w - tw) / 2.0, pad + title_h, tw, th))
+            })
+            .collect()
     }
 
     fn render(&mut self) {

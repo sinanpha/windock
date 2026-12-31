@@ -43,6 +43,12 @@ fn next_transition(current: bool, enable: bool) -> Option<bool> {
     (current != enable).then_some(enable)
 }
 
+/// For pictures of it running.
+#[cfg(test)]
+pub fn pretend_active() {
+    ACTIVE.store(true, Ordering::SeqCst);
+}
+
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }

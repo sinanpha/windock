@@ -40,6 +40,8 @@ mod spring;
 mod jumplist;
 mod log;
 mod shellview;
+#[cfg(test)]
+mod shots;
 mod status_icons;
 mod sysinfo;
 mod taskbar;

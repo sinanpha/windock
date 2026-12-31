@@ -354,6 +354,28 @@ thread_local! {
     static S: RefCell<Option<Settings>> = const { RefCell::new(None) };
 }
 
+/// The window at a size in points, on its first page.
+#[cfg(test)]
+pub(crate) fn picture(size: (f32, f32), scale: f32, language: &str) -> Pixmap {
+    host::pretend_active();
+    let mut s = tests::test_settings(Tab::Overview, scale);
+    (s.w, s.h) = ((size.0 * scale) as i32, (size.1 * scale) as i32);
+    s.mica = false;
+    s.accent = [10, 132, 255, 255];
+    s.autostart = Autostart::Normal;
+    s.start_menu_shortcut = true;
+    s.title_icon = app_icon::render_pixmap(settings_frame::frame_metrics(scale).icon_size as u32);
+    s.brand_icon = app_icon::render_pixmap((40.0 * scale).round() as u32);
+    s.monitors = util::monitors().into_iter().take(1).collect();
+    s.cfg.explorer_single_window = true;
+    s.cfg.icon_size = 44.0;
+    s.cfg.language = language.into();
+    s.pins = (0..10).map(|_| Default::default()).collect();
+    s.build();
+    s.render();
+    s.pm.take().unwrap()
+}
+
 fn with<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
     S.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
@@ -382,9 +404,12 @@ fn pane_geometry(win_w: f32, scale: f32, user_compact: bool) -> (f32, f32, f32) 
     (sidebar_w, content_x, content_w)
 }
 
+/// Between the cards of the `Tổng quan` tab.
+const TILE_GAP: f32 = 12.0;
+
 /// Responsive 2-column Bento geometry for the Windows 11 Home (`Tổng quan`) tab.
 fn home_columns(cx: f32, cw: f32, scale: f32) -> HomeColumns {
-    let gutter = (14.0 * scale).round();
+    let gutter = (TILE_GAP * scale).round(); // as between the tiles above
     if cw >= 580.0 * scale {
         let left_w = ((cw - gutter) / 2.0).floor();
         let right_w = cw - left_w - gutter;
@@ -1634,7 +1659,7 @@ impl Settings {
         let fs = (theme::FS_BODY * s).round();
         let fs_sub = (theme::FS_CAPTION * s).round();
         let card_r = 8.0 * s;
-        let gap = (12.0 * s).round();
+        let gap = (TILE_GAP * s).round();
         let pad = (16.0 * s).round();
         let accent_text = gfx::ACCENT_TEXT;
 
@@ -1643,9 +1668,9 @@ impl Settings {
         let hero_h = (92.0 * s).round();
         let hy = hero_y0 + off;
         draw_card_box(pm, cx, hy, cw, hero_h, card_r);
-        let thumb_w = (100.0 * s).round();
-        let thumb_h = (60.0 * s).round();
-        draw_desktop_preview(pm, cx + pad, hy + ((hero_h - thumb_h) / 2.0).round(), thumb_w, thumb_h, s, active, accent);
+        let thumb_w = (112.0 * s).round();
+        let thumb_h = (70.0 * s).round();
+        draw_desktop_preview(pm, cx + pad, hy + ((hero_h - thumb_h) / 2.0).round(), thumb_w, thumb_h, s, active);
 
         let mid = hy + hero_h / 2.0;
         let (sw_w, sw_h) = (44.0 * s, 22.0 * s);
@@ -1761,6 +1786,10 @@ impl Settings {
         section(pm, cols.left_x, left_y0, tr("Tích hợp Windows"));
         let card_y0 = left_y0 + sec_h;
         let row_h = (60.0 * s).round();
+        let auto_h = (92.0 * s).round();
+        let sec_gap = 6.0 * s;
+        // The columns end level: the rows on the left share out what the right one is higher by.
+        let left_h = if cols.two_col { auto_h + sec_gap + sec_h + 2.0 * row_h } else { 4.0 * row_h };
         let rows: [(char, &str, &str, bool, Act); 4] = [
             (
                 Field::ExplorerSingleWindow.glyph(),
@@ -1787,18 +1816,19 @@ impl Settings {
         ];
         let n = rows.len();
         let (lx, lw) = (cols.left_x, cols.left_w);
-        draw_card_box(pm, lx, card_y0 + off, lw, n as f32 * row_h, card_r);
+        draw_card_box(pm, lx, card_y0 + off, lw, left_h, card_r);
+        let lrow_h = left_h / n as f32;
         for (i, (glyph, title, sub, on, act)) in rows.into_iter().enumerate() {
-            let r0 = card_y0 + i as f32 * row_h;
+            let r0 = card_y0 + i as f32 * lrow_h;
             let ry = r0 + off;
             let idx = hots.len();
             if i > 0 {
                 gfx::fill_rect(pm, lx + 52.0 * s, ry, lw - 52.0 * s - 1.0, 1.0, DIVIDER);
             }
             if hovered_content == Some(idx) {
-                row_hover(pm, lx, ry, lw, row_h, i == 0, i + 1 == n);
+                row_hover(pm, lx, ry, lw, lrow_h, i == 0, i + 1 == n);
             }
-            let mid = ry + row_h / 2.0;
+            let mid = ry + lrow_h / 2.0;
             if let Some(icons) = &fonts.icons {
                 gfx::draw_glyph_centered(pm, icons, (16.0 * s).round(), glyph, lx + 26.0 * s, mid, TEXT_SEC);
             }
@@ -1808,16 +1838,15 @@ impl Settings {
             gfx::draw_text(pm, &fonts.regular, fs, lx + 52.0 * s, mid - 2.5 * s, &t1, TEXT);
             gfx::draw_text(pm, &fonts.regular, fs_sub, lx + 52.0 * s, mid + fs_sub + 2.0 * s, &t2, TEXT_MUTED);
             draw_win11_switch(pm, lx + lw - pad - 40.0 * s, mid, 40.0 * s, 20.0 * s, s, on, accent);
-            hots.push(Hot { rect: (lx, r0, lw, row_h), act });
+            hots.push(Hot { rect: (lx, r0, lw, lrow_h), act });
         }
-        let left_end = card_y0 + n as f32 * row_h;
+        let left_end = card_y0 + left_h;
 
-        // Right (below when narrow): startup mode, then quick actions.
+        // Right (below when narrow): startup mode, then the language and a quick action.
         let (rx, rw) = (cols.right_x, cols.right_w);
         let mut ry0 = if cols.two_col { left_y0 } else { left_end + 6.0 * s };
         section(pm, rx, ry0, tr("Khởi động cùng Windows"));
         let cy0 = ry0 + sec_h;
-        let auto_h = (92.0 * s).round();
         draw_card_box(pm, rx, cy0 + off, rw, auto_h, card_r);
         let desc = gfx::fit_text(&fonts.regular, fs_sub, autostart_desc(self.autostart), rw - 2.0 * pad);
         gfx::draw_text(pm, &fonts.regular, fs_sub, rx + pad, cy0 + off + 27.0 * s, &desc, TEXT_MUTED);
@@ -1848,12 +1877,42 @@ impl Settings {
             gfx::draw_text(pm, font, fs_sub, bx + (seg_w - tw) / 2.0, by + seg_h / 2.0 + fs_sub * 0.35, txt, col);
             hots.push(Hot { rect: (bx, sy0 + inset, seg_w, seg_h), act: Act::SetAutostart(mode) });
         }
-        ry0 = cy0 + auto_h + 6.0 * s;
+        ry0 = cy0 + auto_h + sec_gap;
 
-        section(pm, rx, ry0, tr("Tác vụ nhanh"));
-        let qy0 = ry0 + sec_h;
+        // Language: a choice button, like the detail pages' (`Kind::Choice`).
+        section(pm, rx, ry0, tr("Khác"));
+        let lr0 = ry0 + sec_h;
+        let lry = lr0 + off;
+        draw_card_box(pm, rx, lry, rw, 2.0 * row_h, card_r);
+        let mid = lry + row_h / 2.0;
+        if let Some(icons) = &fonts.icons {
+            gfx::draw_glyph_centered(pm, icons, (16.0 * s).round(), Field::Language.glyph(), rx + 26.0 * s, mid, TEXT_SEC);
+        }
+        let txt = self.choice_text(Field::Language);
+        let bw = (gfx::text_width(&fonts.regular, fs_sub, &txt) + 48.0 * s).max(110.0 * s).min(rw * 0.5);
+        let (bx, bh) = (rx + rw - pad - bw, (32.0 * s).round());
+        let tmax = (bx - rx - 52.0 * s - 12.0 * s).max(60.0 * s);
+        let t1 = gfx::fit_text(&fonts.regular, fs, tr("Ngôn ngữ"), tmax);
+        let t2 = gfx::fit_text(&fonts.regular, fs_sub, tr("Giao diện app"), tmax);
+        gfx::draw_text(pm, &fonts.regular, fs, rx + 52.0 * s, mid - 2.5 * s, &t1, TEXT);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, rx + 52.0 * s, mid + fs_sub + 2.0 * s, &t2, TEXT_MUTED);
+        let idx = hots.len();
+        let by = mid - bh / 2.0;
+        let bg = if hovered_content == Some(idx) { CONTROL_HOVER } else { CONTROL_BG };
+        if let Some(p) = gfx::rounded_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 4.0 * s) {
+            gfx::fill_path(pm, &p, bg);
+            gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
+        }
+        let t = gfx::fit_text(&fonts.regular, fs_sub, &txt, bw - 34.0 * s);
+        gfx::draw_text(pm, &fonts.regular, fs_sub, bx + 12.0 * s, mid + fs_sub * 0.35, &t, TEXT);
+        if let Some(icons) = &fonts.icons {
+            gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), '\u{E70D}', bx + bw - 14.0 * s, mid, TEXT_SEC);
+        }
+        hots.push(Hot { rect: (bx, lr0 + (row_h - bh) / 2.0, bw, bh), act: Act::Choice(Field::Language) });
+
+        let qy0 = lr0 + row_h;
         let qy = qy0 + off;
-        draw_card_box(pm, rx, qy, rw, row_h, card_r);
+        gfx::fill_rect(pm, rx + 52.0 * s, qy, rw - 52.0 * s - 1.0, 1.0, DIVIDER);
         let mid = qy + row_h / 2.0;
         let btn = tr("Gộp ngay");
         let btn_w = (gfx::text_width(&fonts.regular, (12.0 * s).round(), btn) + 32.0 * s).round();
@@ -1870,39 +1929,7 @@ impl Settings {
         let idx = hots.len();
         draw_win11_button(pm, btn_x, mid - btn_h / 2.0, btn_w, btn_h, s, btn, hovered_content == Some(idx));
         hots.push(Hot { rect: (btn_x, qy0 + (row_h - btn_h) / 2.0, btn_w, btn_h), act: Act::MergeExplorerNow });
-
-        // Language: a choice button, like the detail pages' (`Kind::Choice`).
-        let ly0 = qy0 + row_h + 6.0 * s;
-        section(pm, rx, ly0, tr("Ngôn ngữ"));
-        let lr0 = ly0 + sec_h;
-        let lry = lr0 + off;
-        draw_card_box(pm, rx, lry, rw, row_h, card_r);
-        let mid = lry + row_h / 2.0;
-        if let Some(icons) = &fonts.icons {
-            gfx::draw_glyph_centered(pm, icons, (16.0 * s).round(), Field::Language.glyph(), rx + 26.0 * s, mid, TEXT_SEC);
-        }
-        let txt = self.choice_text(Field::Language);
-        let bw = (gfx::text_width(&fonts.regular, fs_sub, &txt) + 48.0 * s).max(150.0 * s).min(rw * 0.5);
-        let (bx, bh) = (rx + rw - pad - bw, (32.0 * s).round());
-        let tmax = (bx - rx - 52.0 * s - 12.0 * s).max(60.0 * s);
-        let t1 = gfx::fit_text(&fonts.regular, fs, tr("Ngôn ngữ"), tmax);
-        let t2 = gfx::fit_text(&fonts.regular, fs_sub, tr("Ngôn ngữ giao diện của WinDock"), tmax);
-        gfx::draw_text(pm, &fonts.regular, fs, rx + 52.0 * s, mid - 2.5 * s, &t1, TEXT);
-        gfx::draw_text(pm, &fonts.regular, fs_sub, rx + 52.0 * s, mid + fs_sub + 2.0 * s, &t2, TEXT_MUTED);
-        let idx = hots.len();
-        let by = mid - bh / 2.0;
-        let bg = if hovered_content == Some(idx) { CONTROL_HOVER } else { CONTROL_BG };
-        if let Some(p) = gfx::rounded_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 4.0 * s) {
-            gfx::fill_path(pm, &p, bg);
-            gfx::stroke_path(pm, &p, CONTROL_BORDER, 1.0);
-        }
-        let t = gfx::fit_text(&fonts.regular, fs_sub, &txt, bw - 34.0 * s);
-        gfx::draw_text(pm, &fonts.regular, fs_sub, bx + 12.0 * s, mid + fs_sub * 0.35, &t, TEXT);
-        if let Some(icons) = &fonts.icons {
-            gfx::draw_glyph_centered(pm, icons, (10.0 * s).round(), '\u{E70D}', bx + bw - 14.0 * s, mid, TEXT_SEC);
-        }
-        hots.push(Hot { rect: (bx, lr0 + (row_h - bh) / 2.0, bw, bh), act: Act::Choice(Field::Language) });
-        let right_end = lr0 + row_h;
+        let right_end = qy0 + row_h;
 
         left_end.max(right_end) + 24.0 * s
     }
@@ -2329,63 +2356,110 @@ fn draw_win11_switch(pm: &mut Pixmap, tx: f32, mid: f32, tw: f32, th: f32, s: f3
     }
 }
 
-/// Stylized mini desktop preview thumbnail for the Windows 11 Home header strip.
-fn draw_desktop_preview(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, active: bool, accent: Rgba) {
-    let r = 6.0 * s;
-    let wall = if active { [26, 40, 58, 255] } else { [38, 38, 40, 255] };
-    gfx::fill_rrect(pm, x, y, w, h, r, wall);
-    // Subtle Fluent bloom inside thumbnail
-    let bloom = if active { [accent[0], accent[1], accent[2], 58] } else { [255, 255, 255, 16] };
-    gfx::fill_circle(pm, x + w * 0.68, y + h * 0.42, h * 0.42, bloom);
-    let bloom2 = if active { [110, 92, 230, 48] } else { [255, 255, 255, 10] };
-    gfx::fill_circle(pm, x + w * 0.32, y + h * 0.58, h * 0.34, bloom2);
-
-    if active {
-        // Slim top Menu Bar
-        gfx::fill_rrect(pm, x + 2.0 * s, y + 2.0 * s, w - 4.0 * s, 6.0 * s, 3.0 * s, [18, 20, 26, 225]);
-        gfx::fill_rrect(pm, x + 6.0 * s, y + 4.0 * s, 14.0 * s, 2.0 * s, 1.0 * s, [255, 255, 255, 190]);
-        gfx::fill_rrect(pm, x + w - 18.0 * s, y + 4.0 * s, 12.0 * s, 2.0 * s, 1.0 * s, [255, 255, 255, 170]);
-
-        // Floating bottom Dock pill with colorful mini app tiles
-        let dw = w * 0.72;
-        let dh = 13.0 * s;
-        let dx = x + (w - dw) / 2.0;
-        let dy = y + h - dh - 4.0 * s;
-        gfx::fill_rrect(pm, dx, dy, dw, dh, dh / 2.0, [22, 24, 30, 230]);
-        if let Some(p) = gfx::rounded_rect(dx, dy, dw, dh, dh / 2.0) {
-            gfx::stroke_path(pm, &p, [255, 255, 255, 34], 0.8);
+/// A little desktop: folds of light under the Dock, the Menu Bar and its panel, or in grey under a
+/// taskbar while WinDock is off.
+fn draw_desktop_preview(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, active: bool) {
+    use tiny_skia::*;
+    let Some(mut small) = Pixmap::new(w as u32, h as u32) else { return };
+    let shade = |c: [u8; 3]| {
+        let grey = (0.3 * c[0] as f32 + 0.59 * c[1] as f32 + 0.11 * c[2] as f32) * 0.55;
+        if active { Color::from_rgba8(c[0], c[1], c[2], 255) } else { Color::from_rgba8(grey as u8, grey as u8, grey as u8 + 3, 255) }
+    };
+    let down = |y0: f32, y1: f32, from: Color, to: Color| {
+        let stops = vec![GradientStop::new(0.0, from), GradientStop::new(1.0, to)];
+        let shader = LinearGradient::new(Point::from_xy(0.0, y0), Point::from_xy(0.0, y1), stops, SpreadMode::Pad, Transform::identity());
+        Paint { shader: shader.unwrap_or(Shader::SolidColor(from)), anti_alias: true, ..Default::default() }
+    };
+    let id = Transform::identity();
+    if let Some(all) = Rect::from_xywh(0.0, 0.0, w, h) {
+        small.fill_rect(all, &down(0.0, h, shade([14, 24, 66]), shade([38, 74, 190])), id, None);
+    }
+    // (where a fold begins on the left and on the right, how much it swings, its light and its shade)
+    let folds: [(f32, f32, f32, [u8; 3], [u8; 3]); 4] = [
+        (0.38, 0.30, 0.07, [58, 120, 255], [40, 40, 150]),
+        (0.58, 0.40, -0.06, [146, 92, 246], [84, 40, 130]),
+        (0.80, 0.52, 0.05, [250, 122, 150], [150, 60, 110]),
+        (0.98, 0.74, -0.05, [255, 184, 112], [220, 110, 100]),
+    ];
+    for (left, right, swing, light, dark) in folds {
+        let edge = |u: f32| (left + (right - left) * u + swing * (u * 5.2).sin()) * h;
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, edge(0.0));
+        for i in 1..=24 {
+            let u = i as f32 / 24.0;
+            pb.line_to(u * w, edge(u));
         }
-        let palette: [Rgba; 6] = [
-            accent,
-            [244, 196, 48, 255],
-            [72, 166, 255, 255],
-            [74, 206, 134, 255],
-            [242, 114, 92, 255],
-            [168, 134, 255, 255],
-        ];
-        let tile = 7.0 * s;
-        let gap = 3.5 * s;
-        let total = palette.len() as f32 * tile + (palette.len() - 1) as f32 * gap;
-        let mut ix = dx + (dw - total) / 2.0;
-        let iy = dy + (dh - tile) / 2.0;
-        for c in palette {
-            gfx::fill_rrect(pm, ix, iy, tile, tile, 2.0 * s, c);
-            ix += tile + gap;
+        let rim = pb.clone().finish();
+        pb.line_to(w, h);
+        pb.line_to(0.0, h);
+        pb.close();
+        if let Some(p) = pb.finish() {
+            let top = left.min(right) * h;
+            small.fill_path(&p, &down(top, top + 0.55 * h, shade(light), shade(dark)), FillRule::Winding, id, None);
         }
-    } else {
-        // Standby: classic flat Windows taskbar along the bottom edge
-        let th = 10.0 * s;
-        gfx::fill_rect(pm, x + 1.0, y + h - th - 1.0, w - 2.0, th, [24, 24, 26, 235]);
-        let tile = 5.0 * s;
-        let mut ix = x + w / 2.0 - 15.0 * s;
-        for _ in 0..4 {
-            gfx::fill_rrect(pm, ix, y + h - th / 2.0 - tile / 2.0, tile, tile, 1.2 * s, [150, 150, 155, 220]);
-            ix += 8.0 * s;
+        if let Some(p) = rim {
+            gfx::stroke_path(&mut small, &p, [255, 255, 255, 46], 0.6 * s);
         }
     }
 
+    if active {
+        let glass = |pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32| {
+            gfx::fill_rrect(pm, x, y, w, h, r, [24, 26, 38, 150]);
+            if let Some(p) = gfx::rounded_rect(x, y, w, h, r) {
+                gfx::stroke_path(pm, &p, [255, 255, 255, 70], 0.5 * s);
+            }
+        };
+        // the bar, with a name on the left and what is told on the right
+        gfx::fill_rect(&mut small, 0.0, 0.0, w, 6.0 * s, [12, 14, 26, 130]);
+        gfx::fill_rrect(&mut small, 4.0 * s, 2.2 * s, 11.0 * s, 1.6 * s, 0.8 * s, [255, 255, 255, 220]);
+        for (from_right, wide) in [(13.0, 9.0), (17.5, 2.6), (21.8, 2.6)] {
+            gfx::fill_rrect(&mut small, w - from_right * s, 2.2 * s, wide * s, 1.6 * s, 0.8 * s, [255, 255, 255, 200]);
+        }
+        // the panel under it
+        let (px, py) = (w - 31.0 * s, 9.0 * s);
+        glass(&mut small, px, py, 27.0 * s, 25.0 * s, 5.0 * s);
+        gfx::fill_rrect(&mut small, px + 3.0 * s, py + 3.0 * s, 9.5 * s, 5.5 * s, 2.7 * s, [10, 132, 255, 255]);
+        gfx::fill_rrect(&mut small, px + 14.5 * s, py + 3.0 * s, 9.5 * s, 5.5 * s, 2.7 * s, [255, 255, 255, 70]);
+        for (down, full) in [(12.0, 0.7), (18.0, 0.45)] {
+            gfx::fill_rrect(&mut small, px + 3.0 * s, py + down * s, 21.0 * s, 2.6 * s, 1.3 * s, [255, 255, 255, 60]);
+            gfx::fill_rrect(&mut small, px + 3.0 * s, py + down * s, 21.0 * full * s, 2.6 * s, 1.3 * s, [255, 255, 255, 235]);
+        }
+        // the Dock, as if the mouse were over it
+        let icons: [([u8; 3], [u8; 3], f32); 6] = [
+            ([92, 200, 255], [20, 110, 240], 6.0),
+            ([255, 214, 92], [250, 150, 30], 7.0),
+            ([120, 236, 150], [30, 178, 90], 9.0),
+            ([255, 140, 150], [236, 56, 90], 9.0),
+            ([200, 160, 255], [120, 80, 236], 7.0),
+            ([250, 250, 252], [196, 200, 212], 6.0),
+        ];
+        let (gap, pad) = (2.2 * s, 3.4 * s);
+        let dw = icons.iter().map(|i| i.2 * s).sum::<f32>() + gap * 5.0 + pad * 2.0;
+        let (dx, dy, dh) = ((w - dw) / 2.0, h - 14.0 * s, 11.0 * s);
+        glass(&mut small, dx, dy, dw, dh, 3.8 * s);
+        let mut ix = dx + pad;
+        for (light, dark, size) in icons {
+            let size = size * s;
+            let iy = dy + dh - 2.6 * s - size;
+            if let Some(p) = gfx::rounded_rect(ix, iy, size, size, size * 0.27) {
+                small.fill_path(&p, &down(iy, iy + size, shade(light), shade(dark)), FillRule::Winding, id, None);
+            }
+            ix += size + gap;
+        }
+    } else {
+        gfx::fill_rect(&mut small, 0.0, h - 8.0 * s, w, 8.0 * s, [24, 24, 28, 235]);
+        for i in 0..5 {
+            gfx::fill_rrect(&mut small, w / 2.0 + (i as f32 * 7.0 - 16.0) * s, h - 6.0 * s, 4.0 * s, 4.0 * s, 1.0 * s, [165, 165, 172, 230]);
+        }
+    }
+
+    let (x, y, r) = (x.round(), y.round(), 8.0 * s);
+    let picture = Paint { shader: Pattern::new(small.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, 1.0, Transform::from_translate(x, y)), anti_alias: true, ..Default::default() };
+    if let Some(p) = gfx::rounded_rect(x, y, w, h, r) {
+        pm.fill_path(&p, &picture, FillRule::Winding, id, None);
+    }
     if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r) {
-        gfx::stroke_path(pm, &p, [255, 255, 255, 36], 1.0);
+        gfx::stroke_path(pm, &p, [255, 255, 255, 56], 1.0);
     }
 }
 
@@ -3475,6 +3549,24 @@ mod tests {
         assert_eq!(slider, None);
         assert!(!pending);
         assert!(!finish_slider_drag(&mut slider, &mut pending));
+    }
+
+    #[test]
+    fn both_columns_of_the_overview_end_level_and_line_up_with_the_tiles() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut s = test_settings(Tab::Overview, scale);
+            s.render();
+            let of = |f: &dyn Fn(&Act) -> bool| s.content_hots.iter().filter(|h| f(&h.act)).map(|h| h.rect).collect::<Vec<_>>();
+            let toggles = of(&|a| matches!(a, Act::Toggle(_) | Act::ToggleStartMenu));
+            let tiles = of(&|a| matches!(a, Act::SelectTab(_)));
+            assert_eq!((toggles.len(), tiles.len()), (4, 4));
+            let left = toggles[3];
+            // (the last row on the right holds a button in its middle)
+            let last = of(&|a| matches!(a, Act::MergeExplorerNow))[0];
+            let right_end = last.1 + last.3 / 2.0 + (60.0 * scale).round() / 2.0;
+            assert!((left.1 + left.3 - right_end).abs() < 1.0, "{scale}: {} {right_end}", left.1 + left.3);
+            assert!((left.0 + left.2 - tiles[1].0 - tiles[1].2).abs() <= 1.0, "{scale}: {left:?} {:?}", tiles[1]);
+        }
     }
 
     #[test]

@@ -413,7 +413,56 @@ fn clock_text(cfg: &Config) -> String {
     }
 }
 
+/// The bar with this app in front and these tray icons, `open` as if a panel hung from that button.
+#[cfg(test)]
+pub(crate) fn picture(cfg: &Config, m: &util::Monitor, width: i32, app: (&str, &str), tray: &[Rc<Pixmap>], clock: &str, open: Option<crate::panel_ui::Page>) -> Pixmap {
+    let mut b = MenuBar::new(HWND::default(), m, cfg);
+    b.update_metrics();
+    b.w = (width as f32 * b.scale) as i32;
+    (b.app_name, b.title, b.clock) = (app.0.into(), app.1.into(), clock.into());
+    b.tray = tray.iter().enumerate().map(|(i, p)| (TrayKey { hwnd: i as u32 + 1, uid: 0, guid: None }, Some(p.clone()), String::new())).collect();
+    b.overflow_count = 3;
+    b.sys = Status { battery: Some((82, false)), battery_secs: None, volume: Some((0.5, false)), net: Net::Wifi };
+    b.hover = [Hit::Clock, Hit::Controls, Hit::Network, Hit::Battery].into_iter().find(|h| open.is_some() && panel_page(*h) == open);
+    b.render();
+    b.canvas.picture()
+}
+
 impl MenuBar {
+    fn new(hwnd: HWND, m: &util::Monitor, cfg: &Config) -> Self {
+        Self {
+            hwnd,
+            hmon: m.handle,
+            device: m.device.clone(),
+            canvas: Canvas::default(),
+            cfg: cfg.clone(),
+            mon: m.rect,
+            scale: m.scale,
+            w: 10,
+            h: 10,
+            hits: vec![],
+            hover: None,
+            pressed: None,
+            captured: false,
+            inside_taskbar: false,
+            start_down: None,
+            tray: tray::visible(),
+            overflow_count: tray::overflow().len(),
+            spill: vec![],
+            tray_drag: None,
+            drawer_drag: None,
+            raw_fg_hwnd: HWND::default(),
+            fg_hwnd: HWND::default(),
+            app_name: "Desktop".into(),
+            title: String::new(),
+            sys: Status::default(),
+            clock: String::new(),
+            tracking: false,
+            hidden: false,
+            clock_ticks: 0,
+        }
+    }
+
     fn update_metrics(&mut self) {
         let (mon, scale) = util::monitor_rect(self.hmon);
         self.mon = mon;
@@ -1584,37 +1633,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
             MENUBAR_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         }
         crate::elevation::allow_messages(hwnd, &[crate::taskbar_created_msg(), WM_APP_APPBAR]);
-        let bar = MenuBar {
-            hwnd,
-            hmon: m.handle,
-            device: m.device.clone(),
-            canvas: Canvas::default(),
-            cfg: cfg.clone(),
-            mon: m.rect,
-            scale: m.scale,
-            w: 10,
-            h: 10,
-            hits: vec![],
-            hover: None,
-            pressed: None,
-            captured: false,
-            inside_taskbar: false,
-            start_down: None,
-            tray: tray::visible(),
-            overflow_count: tray::overflow().len(),
-            spill: vec![],
-            tray_drag: None,
-            drawer_drag: None,
-            raw_fg_hwnd: HWND::default(),
-            fg_hwnd: HWND::default(),
-            app_name: "Desktop".into(),
-            title: String::new(),
-            sys: Status::default(),
-            clock: String::new(),
-            tracking: false,
-            hidden: false,
-            clock_ticks: 0,
-        };
+        let bar = MenuBar::new(hwnd, m, cfg);
         BARS.with(|b| b.borrow_mut().push(bar));
         let _g = CurrentGuard::enter(hwnd);
         with(|b| {

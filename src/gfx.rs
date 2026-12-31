@@ -435,6 +435,16 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// What was presented last.
+    #[cfg(test)]
+    pub fn picture(&mut self) -> Pixmap {
+        let s = self.surface.as_mut().unwrap();
+        let (w, h) = (s.w as u32, s.h as u32);
+        let mut bytes = s.bytes_mut().to_vec();
+        swap_rgba_bgra_inplace(&mut bytes);
+        Pixmap::from_vec(bytes, tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap()
+    }
+
     pub fn begin(&mut self, w: i32, h: i32) -> Option<PixmapMut<'_>> {
         let (w, h) = (w.max(1), h.max(1));
         let ok = self.surface.as_ref().map(|s| s.w == w && s.h == h).unwrap_or(false);

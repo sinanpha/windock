@@ -251,7 +251,115 @@ impl Drop for CurrentGuard {
     }
 }
 
+/// The Dock with these apps (name, icon, how it runs: 0 not, 1 running, 2 in front; badge), with
+/// the mouse `mouse` icons from its first app and magnified by `hover` (0 to 1). Also where the
+/// preview and the menu of the app there end: the middle of their lower edge.
+#[cfg(test)]
+pub(crate) fn picture(cfg: &Config, m: &util::Monitor, apps: &[(&str, Option<Rc<IconSet>>, u8, Option<tiny_skia::Pixmap>)], mouse: f32, hover: f32, label: bool) -> (tiny_skia::Pixmap, (f32, f32), (f32, f32)) {
+    let mut d = Dock::new(HWND::default(), m, cfg, false);
+    for (i, (name, icon, runs, badge)) in apps.iter().enumerate() {
+        let h = HWND((0x7000_0000 + i) as *mut _);
+        attention::set_overlay(h, badge.clone());
+        if *runs == 2 {
+            d.fg = h;
+        }
+        d.entries.push(Entry {
+            key: name.to_string(),
+            name: name.to_string(),
+            pin: Some(name.to_string()),
+            launch: None,
+            exe: String::new(),
+            aumid: None,
+            relaunch: None,
+            rev: 0,
+            windows: if *runs > 0 { vec![h] } else { vec![] },
+            icon: icon.clone(),
+            icon_tried: true,
+            ghost_pin: false,
+        });
+    }
+    d.trash_icon = crate::trash::icon(96, 256);
+    d.desktop_icon = crate::apps::icon_for("shell:Desktop", 96, 256);
+    d.update_metrics();
+    d.compute_layout();
+    let first = d.layout[0].0 + d.base / 2.0;
+    d.mouse_x = first + mouse * (d.base + d.gap);
+    d.hover = hover;
+    d.hovering = label;
+    d.compute_layout();
+    d.hovered = (hover > 0.0).then(|| d.hit_x(d.mouse_x)).flatten();
+    d.render();
+    let x = d.hit_x(d.mouse_x).map_or(0.0, |i| d.layout[i].0 + d.layout[i].2 / 2.0);
+    (d.canvas.picture(), (x, d.panel.1 - d.mag_room - 6.0 * d.scale), (x, d.panel.1 - 8.0 * d.scale))
+}
+
 impl Dock {
+    fn new(hwnd: HWND, m: &util::Monitor, cfg: &Config, own_windows_only: bool) -> Self {
+        let pins: Vec<Pin> = cfg.pinned.iter().map(|p| apps::resolve_pin(p)).collect();
+        Self {
+            hwnd,
+            hmon: m.handle,
+            device: m.device.clone(),
+            own_windows_only,
+            canvas: Canvas::default(),
+            cfg: cfg.clone(),
+            pins,
+            entries: vec![],
+            mon: m.rect,
+            scale: m.scale,
+            base: 48.0,
+            maxs: 1.0,
+            gap: 6.0,
+            hpad: 8.0,
+            bot_pad: 8.0,
+            panel_h: 60.0,
+            bottom_margin: 6.0,
+            mag_room: 0.0,
+            sep_w: 12.0,
+            win_x: 0,
+            win_y: 0,
+            win_w: 10,
+            win_h: 10,
+            hover: 0.0,
+            hovering: false,
+            mouse_x: -10000.0,
+            hovered: None,
+            pressed: None,
+            bounce: vec![],
+            anim_ms: 0,
+            last_tick: None,
+            last_render: None,
+            tracking: false,
+            fg: HWND::default(),
+            hidden: false,
+            drag: None,
+            attn_bounce: vec![],
+            notified: Default::default(),
+            file_drag: None,
+            spring: Default::default(),
+            drag_watch: Default::default(),
+            other_drag: false,
+            progress_anim: false,
+            layout: vec![],
+            panel: (0.0, 0.0, 0.0, 0.0),
+            sep_x: None,
+            start_rect: None,
+            start_hover: false,
+            start_down: None,
+            trash_rect: None,
+            trash_sep: None,
+            trash_hover: false,
+            trash_down: None,
+            trash_full: None,
+            trash_icon: None,
+            desktop_rect: None,
+            desktop_hover: false,
+            desktop_down: None,
+            desktop_icon: None,
+            icons_need_reload: false,
+        }
+    }
+
     fn sep_index(&self) -> Option<usize> {
         let first_unpinned = self.entries.iter().position(|e| !e.in_pinned_zone())?;
         (first_unpinned > 0).then_some(first_unpinned)
@@ -2846,69 +2954,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
         }
         crate::elevation::allow_messages(hwnd, &[crate::taskbar_created_msg(), WM_APP_APPBAR, WM_CLOSE, WM_APP_SETTINGS]);
 
-        let pins: Vec<Pin> = cfg.pinned.iter().map(|p| apps::resolve_pin(p)).collect();
-        let dock = Dock {
-            hwnd,
-            hmon: m.handle,
-            device: m.device.clone(),
-            own_windows_only,
-            canvas: Canvas::default(),
-            cfg: cfg.clone(),
-            pins,
-            entries: vec![],
-            mon: m.rect,
-            scale: m.scale,
-            base: 48.0,
-            maxs: 1.0,
-            gap: 6.0,
-            hpad: 8.0,
-            bot_pad: 8.0,
-            panel_h: 60.0,
-            bottom_margin: 6.0,
-            mag_room: 0.0,
-            sep_w: 12.0,
-            win_x: 0,
-            win_y: 0,
-            win_w: 10,
-            win_h: 10,
-            hover: 0.0,
-            hovering: false,
-            mouse_x: -10000.0,
-            hovered: None,
-            pressed: None,
-            bounce: vec![],
-            anim_ms: 0,
-            last_tick: None,
-            last_render: None,
-            tracking: false,
-            fg: HWND::default(),
-            hidden: false,
-            drag: None,
-            attn_bounce: vec![],
-            notified: Default::default(),
-            file_drag: None,
-            spring: Default::default(),
-            drag_watch: Default::default(),
-            other_drag: false,
-            progress_anim: false,
-            layout: vec![],
-            panel: (0.0, 0.0, 0.0, 0.0),
-            sep_x: None,
-            start_rect: None,
-            start_hover: false,
-            start_down: None,
-            trash_rect: None,
-            trash_sep: None,
-            trash_hover: false,
-            trash_down: None,
-            trash_full: None,
-            trash_icon: None,
-            desktop_rect: None,
-            desktop_hover: false,
-            desktop_down: None,
-            desktop_icon: None,
-            icons_need_reload: false,
-        };
+        let dock = Dock::new(hwnd, m, cfg, own_windows_only);
         DOCKS.with(|d| d.borrow_mut().push(dock));
         with_hwnd(hwnd, |d| {
             d.update_metrics();
