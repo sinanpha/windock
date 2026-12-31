@@ -269,6 +269,30 @@ fn swap_rgba_bgra_inplace(bytes: &mut [u8]) {
     }
 }
 
+/// The middle of an encoded picture (JPEG, PNG…) as a square of `px` pixels.
+pub fn decode_square(bytes: &[u8], px: u32) -> Option<Pixmap> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let k = px as f32 / w.min(h).max(1) as f32;
+        let (sw, sh) = (((w as f32 * k).round() as u32).max(px), ((h as f32 * k).round() as u32).max(px));
+        let small = wic.CreateBitmapScaler().ok()?;
+        small.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant).ok()?;
+        let rgba = wic.CreateFormatConverter().ok()?;
+        rgba.Initialize(&small, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut out = Pixmap::new(px, px)?;
+        let part = WICRect { X: ((sw - px) / 2) as i32, Y: ((sh - px) / 2) as i32, Width: px as i32, Height: px as i32 };
+        rgba.CopyPixels(&part, px * 4, out.data_mut()).ok()?;
+        Some(out)
+    }
+}
+
 pub struct Surface {
     memdc: HDC,
     hbm: HBITMAP,
@@ -434,6 +458,17 @@ impl Canvas {
         match self.surface.as_mut() {
             Some(s) if (s.w, s.h) == size => s.patch_columns(hwnd, x, y, cols.0, cols.1, draw),
             _ => false,
+        }
+    }
+
+    /// Show the last presented frame again, this opaque (0..=255).
+    pub fn fade(&self, hwnd: HWND, alpha: u8) {
+        if let Some(s) = &self.surface {
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 1 };
+            let (sz, src) = (SIZE { cx: s.w, cy: s.h }, POINT::default());
+            unsafe {
+                let _ = UpdateLayeredWindow(hwnd, None, None, Some(&sz), Some(s.memdc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            }
         }
     }
 

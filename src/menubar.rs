@@ -25,6 +25,8 @@ use crate::tray::{self, Click, TrayKey};
 use crate::util::{self, *};
 
 const T_CLOCK: usize = 1;
+/// In the bar's menu, next to the ids of `run_app_menu`.
+const MENU_MAC_PANELS: usize = 40;
 const T_TIP: usize = 2;
 const T_VOL_TIP: usize = 3;
 const T_TITLE_DEBOUNCE: usize = 4;
@@ -505,6 +507,15 @@ impl MenuBar {
         self.hits.iter().find(|(_, a, b)| x >= *a && x < *b).map(|(h, _, _)| *h)
     }
 
+    /// The macOS-style panel this opens and where, if those are switched on.
+    fn panel_of(&self, hit: Hit) -> Option<(crate::panel_ui::Page, crate::panel::Place)> {
+        let page = panel_page(hit).filter(|_| self.cfg.mac_panels)?;
+        let r = self.hit_range(hit)?;
+        let left = self.mon.left;
+        let button = RECT { left: left + r.0.floor() as i32, top: self.mon.top, right: left + r.1.ceil() as i32, bottom: self.mon.top + self.h };
+        Some((page, crate::panel::Place { mon: self.mon, scale: self.scale, button }))
+    }
+
     fn hit_range(&self, hit: Hit) -> Option<(f32, f32)> {
         self.hits.iter().find(|(h, _, _)| *h == hit).map(|(_, a, b)| (*a, *b))
     }
@@ -555,8 +566,9 @@ impl MenuBar {
         // Extend hit box to x = 0 so the top-left screen corner (Fitts's Law) also clicks Start.
         hits.push((Hit::Start, 0.0, x + start_w));
 
+        let open = crate::panel::open_on(&self.mon);
         let mut region = |pm: &mut PixmapMut<'_>, hit: Hit, a: f32, b: f32| {
-            if hover == Some(hit) {
+            if hover == Some(hit) || (open.is_some() && open == panel_page(hit)) {
                 gfx::fill_rrect(pm, a, 3.0 * s, b - a, hf - 6.0 * s, 5.0 * s, [255, 255, 255, 42]);
             }
             hits.push((hit, a, b));
@@ -931,6 +943,13 @@ fn do_click(hit: Hit, kind: Click) {
             tooltip::hide();
             app_window_menu();
         }
+        Hit::Controls | Hit::Network | Hit::Battery | Hit::Clock if with(|b| b.cfg.mac_panels) == Some(true) => {
+            tooltip::hide();
+            let tiles = with(|b| b.cfg.panel_tiles.clone()).unwrap_or_default();
+            if let Some((page, place)) = with(|b| b.panel_of(hit)).flatten() {
+                crate::panel::toggle(page, place, tiles);
+            }
+        }
         Hit::Controls | Hit::Network | Hit::Battery => {
             tooltip::hide();
             crate::shellview::toggle(crate::shellview::CONTROL_CENTER, VIRTUAL_KEY(0x41)); // Win+A
@@ -942,13 +961,26 @@ fn do_click(hit: Hit, kind: Click) {
     }
 }
 
+/// The macOS-style panel of a button.
+fn panel_page(hit: Hit) -> Option<crate::panel_ui::Page> {
+    use crate::panel_ui::Page;
+    match hit {
+        Hit::Controls => Some(Page::Controls),
+        Hit::Network => Some(Page::Wifi),
+        Hit::Battery => Some(Page::Battery),
+        Hit::Clock => Some(Page::Notices),
+        _ => None,
+    }
+}
+
 /// What a click is on, for `util::click_after_flyout`: a right click on the clock or a status icon
-/// brings up the bar's menu instead of its panel.
-fn click_on(pressed: Option<Hit>, start_pressed: bool, right: bool) -> ClickOn {
+/// brings up the bar's menu instead of its panel, and WinDock's own panels (`own_panels`) do not
+/// close those of Windows.
+fn click_on(pressed: Option<Hit>, start_pressed: bool, right: bool, own_panels: bool) -> ClickOn {
     match pressed {
         _ if start_pressed => ClickOn::StartButton,
         Some(Hit::Start) => ClickOn::StartButton,
-        Some(Hit::Clock | Hit::Controls | Hit::Network | Hit::Battery) if !right => ClickOn::PanelButton,
+        Some(Hit::Clock | Hit::Controls | Hit::Network | Hit::Battery) if !right && !own_panels => ClickOn::PanelButton,
         _ => ClickOn::Other,
     }
 }
@@ -980,8 +1012,17 @@ fn bar_menu() {
         (b.hwnd, crate::menu::Anchor::BelowLeft { x: p.x, top })
     })
     .unwrap_or_else(|| (hwnd_of(&MENUBAR_HWND), crate::menu::Anchor::BelowLeft { x: p.x, top: p.y }));
-    let items = crate::app_menu_items();
+    let mut items = crate::app_menu_items();
+    let mac_panels = with(|b| b.cfg.mac_panels).unwrap_or(false);
+    items.insert(2, crate::menu::Entry::checked_item(MENU_MAC_PANELS, tr("Bảng kiểu macOS"), mac_panels));
     let cmd = crate::menu::show(hwnd, anchor, &items);
+    if cmd == MENU_MAC_PANELS {
+        crate::panel::hide();
+        crate::config::update(|c| c.mac_panels = !mac_panels);
+        util::post(&MENUBAR_HWND, util::WM_APP_RELOAD);
+        crate::settings::refresh_lists();
+        return;
+    }
     crate::run_app_menu(cmd);
 }
 
@@ -1022,6 +1063,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if hit != b.hover {
                     b.hover = hit;
                     b.render();
+                    if hit.is_some_and(|h| h != Hit::Clock && b.panel_of(h).is_some()) {
+                        crate::controls::warm();
+                    }
                     tooltip::hide();
                     let _ = KillTimer(Some(hwnd), T_TIP);
                     if matches!(
@@ -1091,6 +1135,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 with(|b| b.captured = true);
                 SetCapture(hwnd);
+                if let Some((page, place)) = hit.and_then(|h| with(|b| b.panel_of(h)).flatten()) {
+                    crate::panel::prepare(page, place);
+                }
             }
             LRESULT(0)
         }
@@ -1138,7 +1185,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            let on = with(|b| click_on(b.pressed, b.start_down.is_some(), msg == WM_RBUTTONUP)).unwrap_or(ClickOn::Other);
+            let on = with(|b| click_on(b.pressed, b.start_down.is_some(), msg == WM_RBUTTONUP, b.cfg.mac_panels)).unwrap_or(ClickOn::Other);
             if util::click_after_flyout(hwnd, msg, wp, lp, on).is_none() {
                 return LRESULT(0);
             }
@@ -1678,13 +1725,14 @@ mod tests {
     #[test]
     fn only_a_left_click_on_a_panels_own_button_opens_or_closes_it() {
         for hit in [Hit::Clock, Hit::Controls, Hit::Network, Hit::Battery] {
-            assert_eq!(click_on(Some(hit), false, false), ClickOn::PanelButton, "{hit:?}");
-            assert_eq!(click_on(Some(hit), false, true), ClickOn::Other, "{hit:?}: the bar's menu");
+            assert_eq!(click_on(Some(hit), false, false, false), ClickOn::PanelButton, "{hit:?}");
+            assert_eq!(click_on(Some(hit), false, true, false), ClickOn::Other, "{hit:?}: the bar's menu");
+            assert_eq!(click_on(Some(hit), false, false, true), ClickOn::Other, "{hit:?}: closes what Windows has open");
         }
-        assert_eq!(click_on(Some(Hit::Start), false, true), ClickOn::StartButton);
-        assert_eq!(click_on(None, true, false), ClickOn::StartButton);
+        assert_eq!(click_on(Some(Hit::Start), false, true, false), ClickOn::StartButton);
+        assert_eq!(click_on(None, true, false, false), ClickOn::StartButton);
         for hit in [Some(Hit::Tray(0)), Some(Hit::App), Some(Hit::TrayOverflow), None] {
-            assert_eq!(click_on(hit, false, false), ClickOn::Other, "{hit:?}");
+            assert_eq!(click_on(hit, false, false, false), ClickOn::Other, "{hit:?}");
         }
     }
 

@@ -139,18 +139,27 @@ fn bolt(cx: f32, cy: f32, s: f32) -> Option<Path> {
 
 /// A dot and two waves, with softened corners; dim without a connection.
 pub fn draw_wifi<T: DrawTarget + ?Sized>(pm: &mut T, cx: f32, cy: f32, s: f32, connected: bool) {
+    draw_wifi_in(pm, cx, cy, s, if connected { WHITE } else { [255, 255, 255, 89] }, 3);
+}
+
+/// The same in a color; of its three parts `lit` are full, the outer ones faint.
+pub fn draw_wifi_in<T: DrawTarget + ?Sized>(pm: &mut T, cx: f32, cy: f32, s: f32, color: Rgba, lit: usize) {
+    let full = [color[0], color[1], color[2], 255];
     let half = WIFI_W * s / 2.0;
     let r = half / WIFI_ANGLE.sin();
     let bottom = (cy + r / 2.0).round();
     let soft = r * 0.025;
     let Some(mut icon) = Layer::new((cx - half).floor() - 1.0, (bottom - r).floor() - 1.0, half * 2.0 + 4.0, r + 4.0) else { return };
-    for (outer, inner) in [(1.0, 0.813), (0.647, 0.464), (0.306, 0.0)] {
+    for (i, (outer, inner)) in [(1.0, 0.813), (0.647, 0.464), (0.306, 0.0)].into_iter().enumerate() {
+        let c = if i + lit >= 3 { full } else { [color[0], color[1], color[2], 90] };
         // (drawn smaller by the radius of the corners, which the line adds again)
         let part = ring_part(cx, bottom, outer * r, inner * r, soft);
-        icon.fill(part.clone(), WHITE);
-        icon.stroke(part, WHITE, soft * 2.0);
+        icon.fill(part.clone(), c);
+        if c[3] == 255 {
+            icon.stroke(part, c, soft * 2.0);
+        }
     }
-    icon.show(pm, if connected { 1.0 } else { 0.35 });
+    icon.show(pm, color[3] as f32 / 255.0);
 }
 
 /// The part of the ring between two radii around (`cx`, `cy`) that is up to `WIFI_ANGLE` from

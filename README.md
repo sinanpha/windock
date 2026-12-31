@@ -55,6 +55,7 @@ And it stays light:
 - The active app's name and window title, with its window menu.
 - **Every system tray icon** (Zalo, Teams, OneDrive, Google Drive, PowerToys…), with an overflow (⌄) drawer. Show, overflow or hide each icon, and drag to reorder.
 - Battery with time remaining, Wi-Fi, a controls button (opens Quick Settings; scroll on it to adjust the volume), and a clock with your own date and time formats.
+- **macOS-style panels** (on by default; to get the Windows ones back, right-click the bar or Settings > Menu bar): the controls button, Wi-Fi, battery and clock open glass panels right under the bar: Wi-Fi, Bluetooth, now playing, Do Not Disturb, dark mode, night light, airplane mode, brightness, sound per output and app, your Windows notifications and a calendar.
 
 ### Windows integration
 - **Tabbed File Explorer**: new Explorer windows open as tabs in one window. Hold Shift to open one separately.

@@ -57,6 +57,7 @@ Các tham số:
 - Logo ⊞: mở Start. Tên app: mở menu hệ thống của cửa sổ (Alt+Space).
 - Icon khay: click trái/phải giống như trên taskbar. Rê chuột lên icon để xem tooltip.
 - Pin / Wi-Fi / nút trạng thái (hai công tắc): mở Quick Settings (Win+A). Lăn chuột trên nút trạng thái để chỉnh âm lượng.
+- **Bảng kiểu macOS** (mặc định bật; muốn dùng lại bảng của Windows thì tắt bằng chuột phải lên thanh hoặc Cài đặt > Menu bar): nút trạng thái, Wi-Fi, pin và đồng hồ mở bảng kính ngay dưới thanh, gồm Wi-Fi, Bluetooth, nhạc đang phát, Không làm phiền, nền tối, ánh sáng đêm, máy bay, độ sáng, âm thanh theo đầu ra và từng ứng dụng, thông báo Windows và lịch.
 - Đồng hồ: mở Notification Center / lịch (Win+N).
 - Click phải vào chỗ trống: cùng menu như nền dock.
 - Dock và menu bar tự ẩn khi có app toàn màn hình (video, game, trình chiếu) và khi máy bị khoá.

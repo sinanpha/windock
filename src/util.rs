@@ -49,7 +49,7 @@ pub fn post(a: &AtomicIsize, msg: u32) {
 pub fn is_own_window(h: HWND) -> bool {
     h == hwnd_of(&DOCK_HWND) || h == hwnd_of(&MENUBAR_HWND) || {
         let c = class_name(h);
-        c == "WinDock.Dock" || c == "WinDock.MenuBar"
+        c == "WinDock.Dock" || c == "WinDock.MenuBar" || c == "WinDock.Panel"
     }
 }
 

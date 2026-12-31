@@ -471,6 +471,35 @@ pub fn poll() -> Status {
     Status { battery, battery_secs, volume, net: network() }
 }
 
+/// The level and whether it is muted, as last heard.
+pub fn volume() -> Option<(f32, bool)> {
+    pushed_volume()
+}
+
+pub fn set_volume(level: f32) {
+    if let Some(ep) = endpoint(false).0 {
+        unsafe {
+            let _ = ep.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+            let _ = ep.SetMute(level <= 0.0, std::ptr::null());
+        }
+        if let Some((level, muted)) = read_volume(&ep) {
+            store_volume(level, muted);
+        }
+    }
+}
+
+pub fn toggle_mute() {
+    if let Some(ep) = endpoint(false).0 {
+        unsafe {
+            let muted = ep.GetMute().is_ok_and(|m| m.as_bool());
+            let _ = ep.SetMute(!muted, std::ptr::null());
+        }
+        if let Some((level, muted)) = read_volume(&ep) {
+            store_volume(level, muted);
+        }
+    }
+}
+
 pub fn change_volume(delta: f32) {
     let apply = |ep: &IAudioEndpointVolume| -> bool {
         unsafe {

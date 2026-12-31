@@ -326,6 +326,7 @@ dependencies = [
  "tiny-skia",
  "toml",
  "windows",
+ "windows-collections",
  "windows-core",
  "windows-numerics",
 ]

@@ -135,6 +135,7 @@ fn stop_bars() {
     explorer_tabs::stop();
     preview::hide();
     crate::tray_overflow::hide();
+    crate::panel::hide();
     tooltip::hide();
     tray::stop();
     menubar::destroy();
@@ -171,6 +172,7 @@ fn sync_monitors(hwnd: HWND) {
     }
     preview::hide();
     crate::tray_overflow::hide();
+    crate::panel::hide();
     tooltip::hide();
     menubar::sync_monitors(&cfg, &mons);
     dock::sync_monitors(&cfg, &mons);

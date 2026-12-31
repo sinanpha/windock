@@ -44,6 +44,10 @@ pub struct Config {
     pub menubar_height: f32,
     /// Độ đậm nền menu bar (0-255).
     pub menubar_opacity: u8,
+    /// Bấm nút trạng thái, Wi-Fi, pin, đồng hồ thì mở bảng kiểu macOS thay cho bảng của Windows.
+    pub mac_panels: bool,
+    /// Các nút tròn trong bảng điều khiển kiểu macOS, theo thứ tự.
+    pub panel_tiles: Vec<String>,
     /// Ngôn ngữ giao diện: "en" (mặc định), "vi", "zh", "ko", hoặc "auto" (theo Windows).
     pub language: String,
     /// Định dạng ngày (GetDateFormatEx), ví dụ "ddd d MMM".
@@ -83,6 +87,8 @@ impl Default for Config {
             dock_opacity: 175,
             menubar_height: 28.0,
             menubar_opacity: 185,
+            mac_panels: true,
+            panel_tiles: ["dark", "night", "airplane", "captions", "access", "studio"].map(String::from).to_vec(),
             language: "en".into(),
             date_format: "ddd d MMM".into(),
             time_format: String::new(),
@@ -217,4 +223,15 @@ fn default_pins() -> Vec<String> {
         (!l.ends_with("file explorer.lnk"), l)
     });
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_macos_panels_are_on_unless_they_were_switched_off() {
+        assert!(toml::from_str::<Config>("").unwrap().mac_panels);
+        assert!(!toml::from_str::<Config>("mac_panels = false").unwrap().mac_panels);
+    }
 }

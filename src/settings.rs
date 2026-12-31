@@ -200,6 +200,7 @@ enum Field {
     StartButton,
     TrashButton,
     DesktopButton,
+    MacPanels,
     Language,
 }
 
@@ -226,6 +227,7 @@ impl Field {
             Field::StartButton => '\u{E80F}',
             Field::TrashButton => '\u{E74D}',
             Field::DesktopButton => '\u{E7F4}',
+            Field::MacPanels => '\u{E9E9}',
             Field::Language => '\u{E774}',
         }
     }
@@ -848,6 +850,7 @@ impl Settings {
             Field::StartButton => c.start_button,
             Field::TrashButton => c.trash_button,
             Field::DesktopButton => c.desktop_button,
+            Field::MacPanels => c.mac_panels,
             Field::AllMonitors => c.all_monitors,
             Field::DockAllWindows => c.dock_all_windows,
             _ => false,
@@ -1139,6 +1142,14 @@ impl Settings {
                     tr("Định dạng giờ"),
                     tr("Cách hiển thị đồng hồ trên Menu bar"),
                     62.0,
+                );
+
+                lay.card(
+                    Kind::Toggle(Field::MacPanels),
+                    Some(Field::MacPanels.glyph()),
+                    tr("Bảng kiểu macOS"),
+                    tr("Bấm nút trạng thái, Wi-Fi, pin hay ngày giờ thì mở bảng kiểu macOS thay cho bảng của Windows"),
+                    64.0,
                 );
 
                 lay.section(tr("Khay hệ thống"));
@@ -2438,6 +2449,7 @@ fn run(act: Act, hwnd: HWND, x: f32) {
                     Field::StartButton => c.start_button = !c.start_button,
                     Field::TrashButton => c.trash_button = !c.trash_button,
                     Field::DesktopButton => c.desktop_button = !c.desktop_button,
+                    Field::MacPanels => c.mac_panels = !c.mac_panels,
                     Field::AllMonitors => c.all_monitors = !c.all_monitors,
                     Field::DockAllWindows => c.dock_all_windows = !c.dock_all_windows,
                     _ => {}
