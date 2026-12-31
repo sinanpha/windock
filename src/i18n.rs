@@ -174,7 +174,7 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Mạng: Không có kết nối", "Network: Not connected", "网络：未连接", "네트워크: 연결 안 됨"],
     ["Pin: {}% — Đang cắm sạc", "Battery: {}% — Plugged in", "电池：{}% — 已接通电源", "배터리: {}% — 전원 연결됨"],
     ["Pin: {}% — Còn khoảng {}", "Battery: {}% — About {} left", "电池：{}% — 约剩 {}", "배터리: {}% — 약 {} 남음"],
-    ["Pin: {}%", "Battery: {}%", "电池：{}%", "배터리: {}%"],
+    ["Pin: {}% — Đang tính thời gian còn lại", "Battery: {}% — Working out the time left", "电池：{}% — 正在计算剩余时间", "배터리: {}% — 남은 시간 계산 중"],
     ["Âm lượng: Tắt tiếng", "Volume: Muted", "音量：静音", "볼륨: 음소거"],
     ["Thu nhỏ", "Minimize", "最小化", "최소화"],
     ["Thu gọn kích thước", "Restore down", "向下还原", "이전 크기로"],

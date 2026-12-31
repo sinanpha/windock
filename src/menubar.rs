@@ -40,10 +40,10 @@ const ICON_SLOT: f32 = 24.0;
 const TRAY_SLOT: f32 = 24.0;
 const OVERFLOW_SLOT: f32 = 22.0;
 const BATTERY_BODY_W: f32 = 22.0;
+const BATTERY_BODY_H: f32 = 11.0;
 const BATTERY_NUB_GAP: f32 = 1.0;
 const BATTERY_NUB_W: f32 = 1.8;
 const BATTERY_TOTAL_W: f32 = BATTERY_BODY_W + BATTERY_NUB_GAP + BATTERY_NUB_W;
-const BATTERY_TEXT_GAP: f32 = 4.5;
 
 #[derive(Debug, PartialEq)]
 struct RightLayout {
@@ -61,7 +61,7 @@ fn layout_right_items(
     s: f32,
     left_end: f32,
     clock_tw: f32,
-    battery_ptw: Option<f32>,
+    has_battery: bool,
     has_icons: bool,
     tray_slot: f32,
     tray_count: usize,
@@ -75,9 +75,8 @@ fn layout_right_items(
     let clock = (rx - clock_w, rx);
     rx = clock.0 - pill_gap;
 
-    let battery = battery_ptw.map(|ptw| {
-        let total = ptw + BATTERY_TEXT_GAP * s + BATTERY_TOTAL_W * s;
-        let pill_w = total + text_pad * 2.0;
+    let battery = has_battery.then(|| {
+        let pill_w = BATTERY_TOTAL_W * s + text_pad * 2.0;
         let range = (rx - pill_w, rx);
         rx = range.0 - pill_gap;
         range
@@ -506,7 +505,7 @@ impl MenuBar {
     fn poll(&mut self) -> bool {
         let sys = sysinfo::poll();
         let clock = clock_text(&self.cfg);
-        let changed = sys != self.sys || clock != self.clock;
+        let changed = !sys.looks_like(&self.sys) || clock != self.clock;
         self.sys = sys;
         self.clock = clock;
         changed
@@ -593,18 +592,12 @@ impl MenuBar {
 
         // ---- right: clock, battery, network, volume, tray
         let clock_tw = gfx::text_width(&fonts.regular, fs, &self.clock);
-        let pfs = (14.0 * s).round();
-        let bat_info = self.sys.battery.map(|(pct, ac)| {
-            let txt = format!("{pct}%");
-            let ptw = gfx::text_width(&fonts.regular, pfs, &txt);
-            (pct, ac, txt, ptw)
-        });
         let layout = layout_right_items(
             w as f32,
             s,
             left_end,
             clock_tw,
-            bat_info.as_ref().map(|b| b.3),
+            self.sys.battery.is_some(),
             fonts.icons.is_some(),
             tray_slot_for(tray_px),
             self.tray.len(),
@@ -615,10 +608,8 @@ impl MenuBar {
         region(pm, Hit::Clock, c0, c1);
         gfx::draw_text(pm, &fonts.regular, fs, c0 + text_pad, base, &self.clock, white);
 
-        if let (Some((b0, b1)), Some((pct, ac, txt, _))) = (layout.battery, bat_info) {
-            let pbase = (hf / 2.0 + pfs * 0.35).round();
+        if let (Some((b0, b1)), Some((pct, ac))) = (layout.battery, self.sys.battery) {
             region(pm, Hit::Battery, b0, b1);
-            gfx::draw_text(pm, &fonts.regular, pfs, b0 + text_pad, pbase, &txt, white);
             draw_battery(pm, b1 - text_pad - BATTERY_TOTAL_W * s, hf / 2.0, s, pct, ac);
         }
 
@@ -793,24 +784,26 @@ impl MenuBar {
 }
 
 fn draw_battery<T: gfx::DrawTarget + ?Sized>(pm: &mut T, x: f32, cy: f32, s: f32, pct: u8, ac: bool) {
-    let bw = BATTERY_BODY_W * s;
-    let bh = 11.0 * s;
-    let y = cy - bh / 2.0;
-    if let Some(p) = gfx::rounded_rect(x, y, bw, bh, 3.0 * s) {
-        gfx::stroke_path(pm, &p, [255, 255, 255, 190], 1.1 * s);
+    // Whole pixels everywhere, so the thin outline stays sharp at every scale.
+    let line = s.round().max(1.0);
+    let (bw, bh) = ((BATTERY_BODY_W * s).round(), (BATTERY_BODY_H * s).round());
+    let (x, y) = (x.round(), (cy - bh / 2.0).round());
+    let outline = [255, 255, 255, 140];
+    if let Some(p) = gfx::rounded_rect(x + line / 2.0, y + line / 2.0, bw - line, bh - line, 3.0 * s) {
+        gfx::stroke_path(pm, &p, outline, line);
     }
-    gfx::fill_rrect(
-        pm,
-        x + bw + BATTERY_NUB_GAP * s,
-        cy - 2.2 * s,
-        BATTERY_NUB_W * s,
-        4.4 * s,
-        0.9 * s,
-        [255, 255, 255, 190],
-    );
-    let inner = (bw - 4.0 * s) * pct as f32 / 100.0;
-    let color = if pct <= 20 && !ac { [255, 69, 58, 255] } else { [255, 255, 255, 235] };
-    gfx::fill_rrect(pm, x + 2.0 * s, y + 2.0 * s, inner.max(1.5 * s), bh - 4.0 * s, 1.5 * s, color);
+    let nub_h = (4.0 * s).round();
+    let nub_x = x + bw + (BATTERY_NUB_GAP * s).round();
+    gfx::fill_rrect(pm, nub_x, (cy - nub_h / 2.0).round(), (BATTERY_NUB_W * s).round(), nub_h, 0.9 * s, outline);
+    let inset = line * 2.0;
+    let inner = ((bw - inset * 2.0) * pct as f32 / 100.0).round();
+    // Green under the white bolt: on a white level the bolt could hardly be made out.
+    let color = match (ac, pct) {
+        (true, _) => [48, 190, 86, 255],
+        (false, 0..=20) => [255, 69, 58, 255],
+        _ => [255, 255, 255, 235],
+    };
+    gfx::fill_rrect(pm, x + inset, y + inset, inner.max(line * 2.0), bh - inset * 2.0, 1.5 * s, color);
     if ac {
         let (cx, k) = (x + bw / 2.0, 0.95 * s);
         let pts = [(1.2, -5.5), (-3.2, 0.8), (-0.2, 0.8), (-1.2, 5.5), (3.2, -0.8), (0.2, -0.8)];
@@ -825,7 +818,7 @@ fn draw_battery<T: gfx::DrawTarget + ?Sized>(pm: &mut T, x: f32, cy: f32, s: f32
         }
         pb.close();
         if let Some(path) = pb.finish() {
-            gfx::stroke_path(pm, &path, [20, 20, 24, 220], 1.6 * s);
+            gfx::stroke_path(pm, &path, [20, 20, 24, 130], 1.2 * s);
             gfx::fill_path(pm, &path, [255, 255, 255, 255]);
         }
     }
@@ -862,7 +855,7 @@ fn status_tooltip(hit: Hit, sys: &Status, overflow_count: usize) -> Option<Strin
             } else if let Some(secs) = sys.battery_secs {
                 Some(trf("Pin: {}% — Còn khoảng {}", &[&pct, &sysinfo::format_duration(secs)]))
             } else {
-                Some(trf("Pin: {}%", &[&pct]))
+                Some(trf("Pin: {}% — Đang tính thời gian còn lại", &[&pct]))
             }
         }
         _ => None,
@@ -1780,6 +1773,10 @@ mod tests {
             Some("Pin: 80% — Còn khoảng 3g 20p")
         );
         assert_eq!(
+            status_tooltip(Hit::Battery, &Status { battery_secs: None, ..sys.clone() }, 0).as_deref(),
+            Some("Pin: 80% — Đang tính thời gian còn lại")
+        );
+        assert_eq!(
             status_tooltip(Hit::TrayOverflow, &sys, 4).as_deref(),
             Some("Ngăn thu gọn (4 biểu tượng)")
         );
@@ -1832,18 +1829,18 @@ mod tests {
     #[test]
     fn tray_icons_that_do_not_fit_bring_the_overflow_chevron() {
         // Narrow bar, nothing configured for the drawer: the chevron still appears for the spill.
-        let layout = layout_right_items(800.0, 1.0, 300.0, 110.0, Some(26.0), true, TRAY_SLOT, 20, 0);
+        let layout = layout_right_items(800.0, 1.0, 300.0, 110.0, true, true, TRAY_SLOT, 20, 0);
         assert!(layout.trays.len() < 20);
         assert!(layout.overflow.is_some());
         // Everything fits: no chevron.
-        let roomy = layout_right_items(1920.0, 1.0, 200.0, 110.0, Some(26.0), true, TRAY_SLOT, 2, 0);
+        let roomy = layout_right_items(1920.0, 1.0, 200.0, 110.0, true, true, TRAY_SLOT, 2, 0);
         assert_eq!(roomy.trays.len(), 2);
         assert!(roomy.overflow.is_none());
     }
 
     #[test]
     fn right_layout_uses_uniform_pill_gaps_and_compact_rhythm() {
-        let layout = layout_right_items(1920.0, 1.0, 200.0, 110.0, Some(26.0), true, TRAY_SLOT, 2, 3);
+        let layout = layout_right_items(1920.0, 1.0, 200.0, 110.0, true, true, TRAY_SLOT, 2, 3);
 
         // Rightmost pill aligns cleanly to edge margin
         assert_eq!(layout.clock.1, 1920.0 - BAR_EDGE_PAD);
@@ -1872,9 +1869,37 @@ mod tests {
         assert_eq!(vol_cx - tray0_cx, ICON_SLOT + PILL_GAP);
         assert_eq!(tray0_cx - tray1_cx, TRAY_SLOT + PILL_GAP);
 
+        // The battery is an icon alone, without its percentage
+        assert!((bat.1 - bat.0 - BATTERY_TOTAL_W - TEXT_PILL_PAD * 2.0).abs() < 0.01);
+
         // Visual gap between battery nub and clock text is compact (13px at 1x, down from 26.7px)
         let bat_to_clock_visual = (layout.clock.0 + TEXT_PILL_PAD) - (bat.1 - TEXT_PILL_PAD);
         assert_eq!(bat_to_clock_visual, TEXT_PILL_PAD * 2.0 + PILL_GAP);
+    }
+
+    #[test]
+    fn the_battery_outline_is_sharp_at_every_scale() {
+        for (s, x) in [(1.0f32, 10.3f32), (1.25, 10.6), (1.5, 11.5), (2.0, 10.7), (3.0, 12.2)] {
+            let h = (28.0 * s).round();
+            let mut pm = Pixmap::new(140, h as u32).unwrap();
+            draw_battery(&mut pm, x, h / 2.0, s, 50, false);
+            // down the middle of the right half, which is empty: only the top and bottom line, and
+            // no half-lit pixels next to them
+            let col = (x + BATTERY_BODY_W * s * 0.8) as u32;
+            let lit: Vec<u8> = (0..h as u32).map(|y| pm.pixel(col, y).unwrap().alpha()).filter(|a| *a > 0).collect();
+            assert_eq!(lit.len(), 2 * s.round() as usize, "scale {s}: {lit:?}");
+            assert!(lit.iter().all(|a| *a == lit[0]), "scale {s}: {lit:?}");
+        }
+    }
+
+    #[test]
+    fn the_bolt_stands_out_from_the_level_when_plugged_in() {
+        let mut pm = Pixmap::new(60, 56).unwrap();
+        draw_battery(&mut pm, 4.0, 28.0, 2.0, 100, true);
+        let px = |x: u32| { let p = pm.pixel(x, 28).unwrap(); (p.red(), p.green(), p.blue()) };
+        assert_eq!(px(4 + 22), (255, 255, 255), "bolt");
+        let (r, g, b) = px(4 + 8);
+        assert!(g > 150 && r < 100 && b < 120, "level {r} {g} {b}");
     }
 
     #[test]

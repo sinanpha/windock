@@ -49,11 +49,83 @@ impl Net {
 pub struct Status {
     /// (percent, on AC power)
     pub battery: Option<(u8, bool)>,
-    /// Estimated remaining battery seconds when running on battery power (`None` if AC or unknown).
+    /// Estimated remaining battery seconds when running on battery power (`None` on AC or not known yet).
     pub battery_secs: Option<u32>,
     /// (level 0..1, muted)
     pub volume: Option<(f32, bool)>,
     pub net: Net,
+}
+
+impl Status {
+    /// The Menu bar looks the same with `other`: the battery time only shows in the tooltip.
+    pub fn looks_like(&self, other: &Status) -> bool {
+        self.battery == other.battery && self.volume == other.volume && self.net == other.net
+    }
+}
+
+/// How long the battery lasts, from the energy really used over the last minutes. Windows' own
+/// figure divides the charge by the draw of the moment, so it jumps between 2 and 5 hours within
+/// minutes.
+#[derive(Default)]
+struct BatteryTime {
+    /// Average use while awake, in charge units per second.
+    avg: Option<f64>,
+    /// Seconds of use `avg` stands for.
+    weight: f64,
+    /// When the driver last reported a new charge (about once a minute), and that charge.
+    since: Option<(Instant, u32)>,
+    last: Option<(Instant, u32)>,
+}
+
+impl BatteryTime {
+    /// Use older than this fades out of the average.
+    const MEMORY_SECS: f64 = 900.0;
+    /// Use to measure before the first estimate, and what the average is still worth once the
+    /// charger has been plugged in.
+    const MIN_USE_SECS: f64 = 180.0;
+    /// Shorter stretches say little: the driver sometimes reports twice in a row.
+    const MIN_STRETCH_SECS: f64 = 20.0;
+    /// Not asked for longer than this: the PC slept (or a full-screen app hid the bar).
+    const MAX_GAP_SECS: f64 = 30.0;
+
+    /// Seconds left, in steps of 5 minutes. `None` on AC and until some use was measured.
+    fn sample(&mut self, now: Instant, discharging: bool, charge: u32) -> Option<u32> {
+        if !discharging {
+            self.since = None;
+            self.last = None;
+            self.weight = self.weight.min(Self::MIN_USE_SECS);
+            return None;
+        }
+        match self.last {
+            Some((t, before)) if (now - t).as_secs_f64() <= Self::MAX_GAP_SECS => {
+                if charge != before {
+                    self.new_charge(now, charge);
+                }
+            }
+            _ => self.since = None,
+        }
+        self.last = Some((now, charge));
+        let secs = charge as f64 / self.avg.filter(|_| self.weight >= Self::MIN_USE_SECS)?;
+        Some(((secs / 300.0).round() as u32).max(1) * 300)
+    }
+
+    fn new_charge(&mut self, now: Instant, charge: u32) {
+        if let Some((t, before)) = self.since.filter(|s| s.1 > charge) {
+            let dt = (now - t).as_secs_f64();
+            if dt < Self::MIN_STRETCH_SECS {
+                return;
+            }
+            let used = (before - charge) as f64 / dt;
+            self.weight = (self.weight + dt).min(Self::MEMORY_SECS);
+            let avg = self.avg.unwrap_or(used);
+            self.avg = Some(avg + (used - avg) * (dt / self.weight).min(1.0));
+        }
+        self.since = Some((now, charge));
+    }
+}
+
+thread_local! {
+    static BATTERY_TIME: RefCell<BatteryTime> = RefCell::new(BatteryTime::default());
 }
 
 pub fn format_duration(secs: u32) -> String {
@@ -224,6 +296,14 @@ fn read_volume(ep: &IAudioEndpointVolume) -> Option<(f32, bool)> {
     }
 }
 
+/// The charge left, in mWh (or the battery's own units).
+fn battery_charge() -> Option<u32> {
+    let mut b = SYSTEM_BATTERY_STATE::default();
+    let size = std::mem::size_of_val(&b) as u32;
+    let r = unsafe { CallNtPowerInformation(SystemBatteryState, None, 0, Some(&mut b as *mut _ as *mut c_void), size) };
+    (r.is_ok() && b.RemainingCapacity > 0 && b.RemainingCapacity != u32::MAX).then_some(b.RemainingCapacity)
+}
+
 fn battery() -> (Option<(u8, bool)>, Option<u32>) {
     let mut s = SYSTEM_POWER_STATUS::default();
     if unsafe { GetSystemPowerStatus(&mut s).is_err() } {
@@ -233,7 +313,7 @@ fn battery() -> (Option<(u8, bool)>, Option<u32>) {
         return (None, None);
     }
     let ac = s.ACLineStatus == 1;
-    let secs = (!ac && s.BatteryLifeTime != u32::MAX && s.BatteryLifeTime > 0).then_some(s.BatteryLifeTime);
+    let secs = BATTERY_TIME.with(|b| b.borrow_mut().sample(Instant::now(), !ac, battery_charge()?));
     (Some((s.BatteryLifePercent.min(100), ac)), secs)
 }
 
@@ -416,5 +496,80 @@ pub fn change_volume(delta: f32) {
         if let (Some(ep), _) = endpoint(true) {
             let _ = apply(&ep);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A battery drained at `mw` for `secs`, asked every 2 s; its driver only reports a new level
+    /// every 50 s. Returns the last estimate.
+    fn drain(b: &mut BatteryTime, now: &mut Instant, mwh: &mut f64, secs: u32, mw: impl Fn(u32) -> f64) -> Option<u32> {
+        let mut told = *mwh;
+        let mut est = None;
+        for i in 0..secs / 2 {
+            *now += Duration::from_secs(2);
+            *mwh -= mw(i * 2) * 2.0 / 3600.0;
+            if i % 25 == 24 {
+                told = *mwh;
+            }
+            est = b.sample(*now, true, told as u32);
+        }
+        est
+    }
+
+    #[test]
+    fn the_battery_time_follows_the_energy_used_not_the_draw_of_the_moment() {
+        let (mut b, mut now, mut mwh) = (BatteryTime::default(), Instant::now(), 45_000.0);
+        // nothing to go by at first
+        assert_eq!(b.sample(now, true, 45_000), None);
+        assert_eq!(drain(&mut b, &mut now, &mut mwh, 40, |_| 15_000.0), None);
+        // nor from a minute or two, which may be far off
+        assert_eq!(drain(&mut b, &mut now, &mut mwh, 120, |_| 15_000.0), None);
+        // draws of 10 W and 20 W taking turns are 15 W: just under 3 hours, whatever the moment
+        let swing = |t: u32| if t / 50 % 2 == 0 { 10_000.0 } else { 20_000.0 };
+        drain(&mut b, &mut now, &mut mwh, 600, swing);
+        for _ in 0..4 {
+            let est = drain(&mut b, &mut now, &mut mwh, 50, |_| 15_000.0).unwrap() as f64;
+            let real = mwh / 15_000.0 * 3600.0;
+            assert!((est - real).abs() < 0.08 * real, "{est} s, really {real} s");
+        }
+        // a steady change of the draw shows within half an hour
+        let est = drain(&mut b, &mut now, &mut mwh, 1800, |_| 7_500.0).unwrap() as f64;
+        let real = mwh / 7_500.0 * 3600.0;
+        assert!((est - real).abs() < 0.2 * real, "{est} s, really {real} s");
+    }
+
+    #[test]
+    fn sleep_and_the_charger_do_not_count_as_use() {
+        let (mut b, mut now, mut mwh) = (BatteryTime::default(), Instant::now(), 50_000.0);
+        let before = drain(&mut b, &mut now, &mut mwh, 900, |_| 12_000.0).unwrap();
+        // 7 hours asleep that took only 1 Wh: the estimate stays that of a machine in use
+        now += Duration::from_secs(7 * 3600);
+        mwh -= 1_000.0;
+        let after = drain(&mut b, &mut now, &mut mwh, 200, |_| 12_000.0).unwrap();
+        assert!(before - after < 1500 && after < before, "{before} s before, {after} s after");
+        // plugged in: no estimate; unplugged again, the known use gives one at once
+        now += Duration::from_secs(2);
+        assert_eq!(b.sample(now, false, mwh as u32), None);
+        now += Duration::from_secs(2);
+        assert!(b.sample(now, true, mwh as u32).is_some());
+    }
+
+    #[test]
+    fn the_battery_time_is_given_in_steps_of_five_minutes() {
+        let (mut b, mut now, mut mwh) = (BatteryTime::default(), Instant::now(), 45_000.0);
+        assert_eq!(drain(&mut b, &mut now, &mut mwh, 600, |_| 15_000.0).unwrap() % 300, 0);
+    }
+
+    #[test]
+    fn a_new_battery_time_alone_does_not_redraw_the_bar() {
+        let a = Status { battery: Some((70, false)), battery_secs: Some(3600), volume: Some((0.5, false)), net: Net::Wifi };
+        assert!(a.looks_like(&Status { battery_secs: None, ..a.clone() }));
+        assert!(!a.looks_like(&Status { battery: Some((69, false)), ..a.clone() }));
+        assert!(!a.looks_like(&Status { battery: Some((70, true)), ..a.clone() }));
+        assert!(!a.looks_like(&Status { volume: Some((0.5, true)), ..a.clone() }));
+        assert!(!a.looks_like(&Status { net: Net::None, ..a.clone() }));
     }
 }
