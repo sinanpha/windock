@@ -1,0 +1,81 @@
+<!doctype html><meta charset="utf-8">
+<!-- One picture: card.html?dir=<folder with the parts>&pic=controls&lang=en (see make.py) -->
+<style>
+* { margin: 0; box-sizing: border-box }
+body { width: 1120px; height: 740px; overflow: hidden; position: relative; color: #fff; font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased }
+.layer { position: absolute; inset: 0; width: 100%; height: 100% }
+h1 { font-weight: 700; font-size: 60px; line-height: 1.06; letter-spacing: -.025em; text-wrap: balance; text-shadow: 0 2px 24px #0006 }
+p { font-size: 22px; line-height: 1.42; font-weight: 400; opacity: .9; margin-top: 18px; text-wrap: pretty; text-shadow: 0 1px 14px #0008 }
+.words { position: absolute; z-index: 2 }
+.side { left: 72px; top: 0; bottom: 0; width: 440px; display: flex; flex-direction: column; justify-content: center }
+.top { left: 0; right: 0; top: 54px; text-align: center }
+.top h1 { font-size: 54px } .top p { margin-top: 12px; font-size: 21px }
+.work-words { bottom: 230px }
+.shade { position: absolute; inset: 0 }
+.side ~ .shade, .shade.left { background: linear-gradient(90deg, #0009, #0005 42%, #0000 64%) }
+.work { position: absolute; bottom: 0; left: 50%; transform: translateX(-50%) scale(1.22); transform-origin: 50% 100% }
+.work > img { display: block }
+.page { position: absolute; width: 864px; height: 528px; transform: scale(.25); transform-origin: 0 0; border-radius: 24px; overflow: hidden; background: #f7f8fb; color: #1c2233; font-family: "Segoe UI" }
+.page .tabs { height: 46px; background: #dfe5ee; padding: 9px 14px; display: flex; gap: 10px } .page .tabs i { width: 190px; background: #fff; border-radius: 10px 10px 0 0; height: 37px } .page .tabs i + i { background: #ffffff70 }
+.page .url { height: 44px; background: #fff; padding: 8px 60px; border-bottom: 1px solid #dde } .page .url i { display: block; height: 27px; border-radius: 14px; background: #eef1f6 }
+.page b { display: block }
+.trip { height: 438px; position: relative; background: linear-gradient(#ffb27a, #ff8f8a 45%, #b26ab8) } .trip svg { position: absolute; inset: 0 }
+.trip b { position: absolute; left: 60px; top: 60px; color: #fff; font-size: 66px; text-shadow: 0 3px 18px #0004 }
+.dash { padding: 26px 40px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px } .dash div { background: #fff; border-radius: 16px; padding: 18px 22px; box-shadow: 0 2px 10px #0001; font-size: 40px; font-weight: 700; color: #2f6fe8; height: 94px } .dash .wide { grid-column: span 3; height: 256px }
+.food { padding: 28px 40px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px } .food div { height: 178px; border-radius: 18px; position: relative; overflow: hidden } .food div::after { content: ''; position: absolute; width: 118px; height: 118px; left: 66px; top: 30px; border-radius: 50%; background: radial-gradient(circle, var(--c) 0 46%, #fff 48% 66%, #eee 68%); box-shadow: 0 6px 16px #0003 }
+.desk { width: 1440px; height: 900px }
+#social { width: 1280px; height: 640px }
+.logo { font-size: 104px; letter-spacing: -.035em }
+</style>
+<body></body>
+<script>document.write(`<script src="${new URLSearchParams(location.search).get('dir')}/places-${new URLSearchParams(location.search).get('lang')}.js"><\/script>`)</script>
+<script>
+const q = new URLSearchParams(location.search), dir = q.get('dir'), pic = q.get('pic'), lang = q.get('lang');
+const T = {
+  controls: { side: 1, en: ['Everything, one click away.', 'Wi-Fi, Bluetooth, music, brightness and sound in one glass panel, right under the Menu Bar.'],
+    vi: ['Mọi thứ, chỉ một cú bấm.', 'Wi-Fi, Bluetooth, nhạc, độ sáng và âm thanh trong một bảng kính, ngay dưới Menu Bar.'] },
+  notices: { side: 1, en: ['What’s new. What’s next.', 'Your Windows notifications, grouped by app, above a calendar you can scroll through.'],
+    vi: ['Tin mới. Lịch sắp tới.', 'Thông báo của Windows gom theo từng app, bên dưới là lịch cuộn xem nhanh được.'] },
+  preview: { en: ['Every window at a glance.', 'Hover for a live preview, just like the taskbar. Click to switch, middle-click to close.'],
+    vi: ['Nhìn là thấy mọi cửa sổ.', 'Rê chuột để xem trước, y như taskbar Windows. Bấm để chuyển, chuột giữa để đóng.'] },
+  menu: { work: 1, en: ['It works like your taskbar.', 'Right-click for recent files. Unread badges and download progress show right on the icons.'],
+    vi: ['Quen tay như taskbar.', 'Chuột phải là ra tệp vừa mở. Số tin chưa đọc và tiến trình tải hiện ngay trên icon.'] },
+  wireless: { en: ['Join. Connect. Done.', 'Type the Wi-Fi password right there. Link your headphones with one click.'],
+    vi: ['Bấm là kết nối.', 'Nhập mật khẩu Wi-Fi ngay tại chỗ. Nối tai nghe chỉ với một cú bấm.'] },
+  sound: { en: ['Every app at its own volume.', 'Switch the output, tune each app, and see how long the battery will last.'],
+    vi: ['Mỗi app một mức âm lượng.', 'Đổi thiết bị phát, chỉnh riêng từng app, xem pin còn dùng được bao lâu.'] },
+  languages: { en: ['Speaks your language.', 'English, Tiếng Việt, 中文 and 한국어.'], vi: ['Nói ngôn ngữ của bạn.', 'English, Tiếng Việt, 中文 và 한국어.'] },
+};
+const img = (n, style = '', cls = 'layer') => `<img class="${cls}" style="${style}" src="${dir}/${n}.png">`;
+// The Dock in use, with pages for the windows of the preview.
+function work(t) {
+  // (a card of the preview is 238 points from the next; its picture starts at 16, 38)
+  const [x, y] = PREVIEW, page = (i, s) => `<div class="page" style="left:${x + 16 + i * 238}px;top:${y + 38}px"><div class="tabs"><i></i><i></i></div><div class="url"><i></i></div>${s}</div>`;
+  const bars = [70, 105, 88, 140, 118, 165, 150, 190, 172, 205].map((v, i) => `<rect x="${i * 72}" y="${215 - v}" width="44" height="${v}" rx="8" fill="${i % 2 ? '#2f6fe8' : '#8fb4f7'}"/>`).join('');
+  return img('wall-' + pic) + (t.work ? '<div class="shade left"></div>' : '') + `<div class="work"><img src="${dir}/${pic}-${lang}.png" style="width:1126px">` + (t.work ? '' :
+    page(0, `<div class="trip"><svg viewBox="0 0 864 438"><circle cx="650" cy="190" r="62" fill="#fff3c9"/><path d="M0 300L170 170 330 290 500 150 700 300 864 210V438H0Z" fill="#7a4a9c"/><path d="M0 370L220 270 430 370 640 280 864 370V438H0Z" fill="#43286c"/></svg><b>${lang === 'vi' ? 'Đà Lạt' : 'Da Lat'}</b></div>`) +
+    page(1, `<div class="dash"><div>1,284</div><div style="color:#12a37a">+18%</div><div style="color:#e8762f">96</div><div class="wide"><svg viewBox="0 0 692 215" width="100%">${bars}</svg></div></div>`) +
+    page(2, `<div class="food">${[['#ffd9a8', '#e8762f'], ['#cfe9c2', '#5aa845'], ['#ffc9c4', '#d8433a'], ['#f8e6a0', '#d9a514'], ['#d8d2f5', '#7a5fc8'], ['#c5e6ee', '#2f94a8']].map(([a, b]) => `<div style="background:${a};--c:${b}"></div>`).join('')}</div>`)) + '</div>';
+}
+let h = '';
+if (pic === 'hero' || pic === 'social') {
+  const desk = img('desk-' + lang) + img('hero-' + lang) + img('bar-' + lang, 'height:auto;bottom:auto') +
+    `<img src="${dir}/dock-${lang}.png" style="position:absolute;bottom:0;left:50%;transform:translateX(-50%);height:136px">`;
+  if (pic === 'hero') { document.body.className = 'desk'; h = desk; }
+  else {
+    document.body.id = 'social';
+    h = `<img class="layer" style="object-fit:cover" src="${dir}/wall-hero.png"><div class="shade left"></div>
+      <img src="${dir}/bar-en.png" style="position:absolute;top:0;left:0;width:1280px">
+      <div style="position:absolute;right:0;top:0;width:480px;height:690px;transform:scale(.72);transform-origin:100% 0;overflow:hidden"><img src="${dir}/hero-en.png" style="position:absolute;right:0;top:0;width:1440px"></div>
+      <img src="${dir}/dock-en.png" style="position:absolute;bottom:6px;left:50%;transform:translateX(-50%);height:118px">
+      <div class="words side" style="width:760px;bottom:110px"><h1 class="logo">WinDock</h1><p style="font-size:34px;margin-top:10px">A Dock and a Menu Bar<br>for Windows 11</p><p style="font-size:21px;margin-top:18px;opacity:.8">Free · Open source · 3 MB</p></div>`;
+  }
+} else {
+  const t = T[pic], w = t[lang];
+  if (pic === 'preview' || pic === 'menu') h = work(t);
+  else if (pic === 'languages') { document.body.style.height = '600px'; h = img('wall-languages') + [0, 1, 2, 3].map(i => img('language-' + i)).join(''); }
+  else h = img('wall-' + pic) + (t.side ? '<div class="shade left"></div>' : '') + img(pic + '-' + lang);
+  h += `<div class="words ${t.work ? 'side work-words' : t.side ? 'side' : 'top'}"><h1>${w[0]}</h1><p>${w[1]}</p></div>`;
+}
+document.body.innerHTML = h;
+</script>

@@ -1,11 +1,11 @@
 <div align="center">
 
-<img src="docs/images/social-preview.png" alt="WinDock – the Windows 11 taskbar, split into a Dock and a Menu Bar" width="820">
+<img src="docs/images/social-preview.png" alt="WinDock – a Dock and a Menu Bar for Windows 11" width="100%">
 
 # WinDock: the Windows 11 taskbar, split into a Dock and a Menu Bar
 
-**Not another macOS clone.** WinDock keeps everything that makes Windows 11 Windows (Start, notifications, Quick Settings, jump lists, live previews) and changes one thing: the taskbar becomes a Dock at the bottom and a Menu Bar at the top.
-Free, open source, native Rust, about 15 MB of RAM.
+**The look of macOS, the workings of Windows.** The taskbar becomes a Dock at the bottom and a Menu Bar at the top, with glass panels for Wi-Fi, Bluetooth, sound and notifications. Start, jump lists, live previews and your tray icons stay as they are.
+Free, open source, native Rust, about 20 MB of RAM.
 
 [![Latest release](https://img.shields.io/github/v/release/sinanpha/windock?label=download&color=2f81f7)](https://github.com/sinanpha/windock/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/sinanpha/windock/total?color=2f81f7)](https://github.com/sinanpha/windock/releases)
@@ -20,22 +20,39 @@ Free, open source, native Rust, about 15 MB of RAM.
 
 ---
 
-![WinDock on Windows 11: the Dock, the Menu Bar and the settings window](docs/images/hero.png)
+![The WinDock Dock on Windows 11, magnifying the icons under the mouse](docs/images/dock.webp)
+
+**Looks like a Dock, works like the taskbar you know.** Hover over an app for live previews of its windows, right-click for its recent files, and see unread badges and download progress on the icons.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/preview.jpg" alt="Live previews of an app's windows over the Dock, as on the Windows 11 taskbar"></td>
+<td width="50%"><img src="docs/images/menu.jpg" alt="Recent files in an app's right-click menu, with unread badges and download progress on the Dock"></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/controls.jpg" alt="WinDock's control panel on Windows 11: Wi-Fi, Bluetooth, music, brightness and sound"></td>
+<td width="50%"><img src="docs/images/notices.jpg" alt="Windows notifications grouped by app, above a calendar"></td>
+</tr>
+<tr>
+<td><img src="docs/images/wireless.jpg" alt="Joining a Wi-Fi network with its password and connecting Bluetooth headphones"></td>
+<td><img src="docs/images/sound.jpg" alt="Volume of each app, sound output and battery time"></td>
+</tr>
+</table>
 
 ## Why WinDock?
 
-Most "Mac dock for Windows" projects copy macOS: a fake Launchpad, a fake Control Center, a fake notification panel, and a learning curve. WinDock goes the other way.
+Most "Mac dock for Windows" projects put a picture of macOS over Windows, and leave you to find out what stopped working. WinDock takes the layout and keeps the rest.
 
 **It is still Windows 11.**
 - The **Start button opens the real Windows 11 Start menu** (right-click for Win+X).
-- The **clock opens Windows notifications and the calendar**; the controls button, Wi-Fi and battery open **Windows Quick Settings** (Wi-Fi, Bluetooth, brightness, volume).
+- The **panels show the real thing**: your Windows notifications, networks, Bluetooth devices and app volumes. Prefer the Windows ones? One switch, and the same buttons open **Quick Settings** and the **Notification Center** again.
 - The **Dock behaves like the Windows 11 taskbar**: click to switch or minimize, live window previews, jump lists, unread badges, progress bars, flashing alerts, one icon per Chrome/Edge profile, drag files onto apps.
 - **Every tray icon** keeps working as it does on the taskbar.
 
 **Only the layout changes.** The taskbar is split in two: apps in a Dock at the bottom, and the active window's title, tray icons and clock in a slim Menu Bar at the top. Turn magnification off and the Dock looks like a floating Windows 11 taskbar.
 
 And it stays light:
-- **Native and tiny.** Pure Rust on the Win32 API, drawn with tiny-skia and DirectWrite. No WebView, no Electron, no .NET. About a 3 MB download and around 15 MB of RAM while running.
+- **Native and tiny.** Pure Rust on the Win32 API, drawn with tiny-skia and DirectWrite. No WebView, no Electron, no .NET. About a 3 MB download and around 20 MB of RAM while running.
 - **Easy to undo.** Pause or quit WinDock and the original Windows taskbar comes straight back.
 - **Four languages.** English, Tiếng Việt, 中文 (简体) and 한국어. English by default; pick another, or *Windows default*, in Settings › Overview › Language.
 
@@ -54,7 +71,7 @@ And it stays light:
 ### Menu Bar
 - The active app's name and window title, with its window menu.
 - **Every system tray icon** (Zalo, Teams, OneDrive, Google Drive, PowerToys…), with an overflow (⌄) drawer. Show, overflow or hide each icon, and drag to reorder.
-- Battery with time remaining, Wi-Fi, a controls button (opens Quick Settings; scroll on it to adjust the volume), and a clock with your own date and time formats.
+- Battery with time remaining, Wi-Fi, a controls button (scroll on it to adjust the volume), and a clock with your own date and time formats.
 - **macOS-style panels** (on by default; to get the Windows ones back, right-click the bar or Settings > Menu bar): the controls button, Wi-Fi, battery and clock open glass panels right under the bar: Wi-Fi, Bluetooth, now playing, Do Not Disturb, dark mode, night light, airplane mode, brightness, sound per output and app, your Windows notifications and a calendar.
 
 ### Windows integration
@@ -67,17 +84,11 @@ And it stays light:
 
 ## Screenshots
 
-**The Dock**, with magnification and a label:
+![WinDock on Windows 11: the Dock, the Menu Bar, the control panel and the settings window](docs/images/hero.jpg)
 
-![WinDock's macOS-style Dock with magnification on Windows 11](docs/images/dock.png)
+![WinDock's control panel in English, Vietnamese, Chinese and Korean](docs/images/languages.jpg)
 
-**The Menu Bar**, with the system tray, battery, Wi-Fi, controls and clock:
-
-![WinDock's top Menu Bar with system tray icons on Windows 11](docs/images/menubar.png)
-
-**In your language**: English, Tiếng Việt, 中文 and 한국어:
-
-![WinDock settings in English, Vietnamese, Chinese and Korean](docs/images/languages.png)
+<sub>Drawn by WinDock's own code with sample data (`docs/images/make`).</sub>
 
 ## Download and install
 
@@ -116,7 +127,7 @@ Settings live in `%APPDATA%\WinDock\config.toml`. Every change made in the setti
 ## FAQ
 
 **Is WinDock a macOS theme for Windows?**
-No. It borrows the Dock-and-Menu-Bar layout, but everything else is Windows 11: the Start menu, notifications, Quick Settings, jump lists and taskbar behavior. If you want a Mac-like layout without giving up how Windows works, that is what WinDock is for.
+No. It borrows the layout of the Dock, the Menu Bar and its panels, but what is in them is Windows 11: the Start menu, your notifications, networks and devices, jump lists and taskbar behavior. If you want a Mac-like layout without giving up how Windows works, that is what WinDock is for.
 
 **How do I get a Mac-like dock on Windows 11?**
 Install WinDock. It turns the taskbar into a Dock at the bottom and a Menu Bar at the top, and you can switch it off at any time from its tray icon or with `windock.exe --quit`.

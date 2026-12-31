@@ -2,11 +2,32 @@
 
 [English](README.md) · **Tiếng Việt** · [⬇ Tải về](https://github.com/sinanpha/windock/releases/latest)
 
-![WinDock trên Windows 11](docs/images/hero.png)
+![WinDock trên Windows 11: Dock, Menu Bar, bảng điều khiển và cửa sổ cài đặt](docs/images/hero-vi.jpg)
 
-**Không phải bản sao macOS.** Start, Thông báo, Quick Settings (Wi-Fi, âm lượng, độ sáng) vẫn là của Windows 11; Dock hoạt động như taskbar Windows 11 (xem trước cửa sổ, jump list, badge, tiến trình). WinDock chỉ đổi bố cục: tách taskbar thành Dock ở dưới và Menu Bar ở trên.
+![Dock phóng to icon dưới con trỏ chuột](docs/images/dock.webp)
 
-Dock + Menu Bar kiểu macOS cho Windows 11, miễn phí, mã nguồn mở, viết hoàn toàn bằng Rust (Win32 API qua crate `windows`, vẽ hình bằng `tiny-skia`, vẽ chữ bằng DirectWrite với Segoe UI Variable và Segoe Fluent Icons). Không dùng WebView hay Electron, file exe khoảng 3 MB, chạy tốn khoảng 15 MB RAM. Giao diện có 4 ngôn ngữ: English, Tiếng Việt, 中文 (简体), 한국어 (mặc định tiếng Anh; đổi ở Cài đặt › Tổng quan › Ngôn ngữ, chọn *Theo Windows* để theo ngôn ngữ của Windows).
+**Nhìn như Dock, dùng như taskbar Windows.** Rê chuột lên app để xem trước từng cửa sổ, chuột phải để mở lại tệp vừa dùng, số tin chưa đọc và tiến trình tải hiện ngay trên icon.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/preview-vi.jpg" alt="Xem trước các cửa sổ của app ngay trên Dock, như taskbar Windows 11"></td>
+<td width="50%"><img src="docs/images/menu-vi.jpg" alt="Menu chuột phải có tệp gần đây; badge và tiến trình tải trên icon"></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/controls-vi.jpg" alt="Bảng điều khiển: Wi-Fi, Bluetooth, nhạc, độ sáng, âm thanh"></td>
+<td width="50%"><img src="docs/images/notices-vi.jpg" alt="Thông báo gom theo app và lịch"></td>
+</tr>
+<tr>
+<td><img src="docs/images/wireless-vi.jpg" alt="Nhập mật khẩu Wi-Fi và nối tai nghe Bluetooth"></td>
+<td><img src="docs/images/sound-vi.jpg" alt="Âm lượng từng app, thiết bị phát và thời gian pin"></td>
+</tr>
+</table>
+
+![Bảng điều khiển bằng bốn ngôn ngữ](docs/images/languages-vi.jpg)
+
+**Giao diện kiểu macOS, cách dùng của Windows.** Taskbar tách thành Dock ở dưới và Menu Bar ở trên, có bảng kính cho Wi-Fi, Bluetooth, âm thanh và thông báo. Menu Start vẫn là của Windows 11; muốn dùng lại Quick Settings và Notification Center của Windows thì chỉ cần tắt một nút.
+
+Dock + Menu Bar kiểu macOS cho Windows 11, miễn phí, mã nguồn mở, viết hoàn toàn bằng Rust (Win32 API qua crate `windows`, vẽ hình bằng `tiny-skia`, vẽ chữ bằng DirectWrite với Segoe UI Variable và Segoe Fluent Icons). Không dùng WebView hay Electron, file exe khoảng 3 MB, chạy tốn khoảng 20 MB RAM. Giao diện có 4 ngôn ngữ: English, Tiếng Việt, 中文 (简体), 한국어 (mặc định tiếng Anh; đổi ở Cài đặt › Tổng quan › Ngôn ngữ, chọn *Theo Windows* để theo ngôn ngữ của Windows).
 
 ## Cài đặt
 
@@ -56,9 +77,9 @@ Các tham số:
 **Menu bar**
 - Logo ⊞: mở Start. Tên app: mở menu hệ thống của cửa sổ (Alt+Space).
 - Icon khay: click trái/phải giống như trên taskbar. Rê chuột lên icon để xem tooltip.
-- Pin / Wi-Fi / nút trạng thái (hai công tắc): mở Quick Settings (Win+A). Lăn chuột trên nút trạng thái để chỉnh âm lượng.
+- Pin / Wi-Fi / nút trạng thái (hai công tắc): mở bảng tương ứng. Lăn chuột trên nút trạng thái để chỉnh âm lượng.
 - **Bảng kiểu macOS** (mặc định bật; muốn dùng lại bảng của Windows thì tắt bằng chuột phải lên thanh hoặc Cài đặt > Menu bar): nút trạng thái, Wi-Fi, pin và đồng hồ mở bảng kính ngay dưới thanh, gồm Wi-Fi, Bluetooth, nhạc đang phát, Không làm phiền, nền tối, ánh sáng đêm, máy bay, độ sáng, âm thanh theo đầu ra và từng ứng dụng, thông báo Windows và lịch.
-- Đồng hồ: mở Notification Center / lịch (Win+N).
+- Đồng hồ: mở thông báo và lịch.
 - Click phải vào chỗ trống: cùng menu như nền dock.
 - Dock và menu bar tự ẩn khi có app toàn màn hình (video, game, trình chiếu) và khi máy bị khoá.
 
