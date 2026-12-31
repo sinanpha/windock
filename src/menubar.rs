@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use tiny_skia::{PathBuilder, Pixmap, PixmapMut};
+use tiny_skia::{Pixmap, PixmapMut};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::apps;
 use crate::config::Config;
 use crate::gfx::{self, Canvas};
+use crate::status_icons::{self, BATTERY_W};
 use crate::sysinfo::{self, Net, Status};
 use crate::tooltip;
 use crate::tray::{self, Click, TrayKey};
@@ -36,21 +37,18 @@ const BAR_EDGE_PAD: f32 = 6.0;
 const PILL_GAP: f32 = 1.0;
 const TEXT_PILL_PAD: f32 = 6.0;
 const LEFT_PILL_PAD: f32 = 7.0;
-const ICON_SLOT: f32 = 24.0;
+/// Wi-Fi and the controls: as roomy as on macOS (the tray icons stay closer together).
+const STATUS_SLOT: f32 = 28.0;
+const BATTERY_PAD: f32 = 7.0;
 const TRAY_SLOT: f32 = 24.0;
 const OVERFLOW_SLOT: f32 = 22.0;
-const BATTERY_BODY_W: f32 = 22.0;
-const BATTERY_BODY_H: f32 = 11.0;
-const BATTERY_NUB_GAP: f32 = 1.0;
-const BATTERY_NUB_W: f32 = 1.8;
-const BATTERY_TOTAL_W: f32 = BATTERY_BODY_W + BATTERY_NUB_GAP + BATTERY_NUB_W;
 
 #[derive(Debug, PartialEq)]
 struct RightLayout {
     clock: (f32, f32),
+    controls: (f32, f32),
+    network: (f32, f32),
     battery: Option<(f32, f32)>,
-    network: Option<(f32, f32)>,
-    volume: Option<(f32, f32)>,
     trays: Vec<(usize, f32, f32)>,
     overflow: Option<(f32, f32)>,
     right_start: f32,
@@ -62,7 +60,6 @@ fn layout_right_items(
     left_end: f32,
     clock_tw: f32,
     has_battery: bool,
-    has_icons: bool,
     tray_slot: f32,
     tray_count: usize,
     overflow_count: usize,
@@ -75,23 +72,16 @@ fn layout_right_items(
     let clock = (rx - clock_w, rx);
     rx = clock.0 - pill_gap;
 
-    let battery = has_battery.then(|| {
-        let pill_w = BATTERY_TOTAL_W * s + text_pad * 2.0;
-        let range = (rx - pill_w, rx);
+    // from the right as on macOS: clock, controls, Wi-Fi, battery
+    let mut take = |width: f32| {
+        let range = (rx - width, rx);
         rx = range.0 - pill_gap;
         range
-    });
-
-    let (network, volume) = if has_icons {
-        let slot = (ICON_SLOT * s).round();
-        let net = (rx - slot, rx);
-        rx = net.0 - pill_gap;
-        let vol = (rx - slot, rx);
-        rx = vol.0 - pill_gap;
-        (Some(net), Some(vol))
-    } else {
-        (None, None)
     };
+    let slot = (STATUS_SLOT * s).round();
+    let controls = take(slot);
+    let network = take(slot);
+    let battery = has_battery.then(|| take(((BATTERY_W + BATTERY_PAD * 2.0) * s).round()));
 
     let tray_slot = (tray_slot * s).round();
     let ov_w = (OVERFLOW_SLOT * s).round();
@@ -127,7 +117,7 @@ fn layout_right_items(
         None
     };
 
-    RightLayout { clock, battery, network, volume, trays, overflow, right_start: rx + pill_gap }
+    RightLayout { clock, controls, network, battery, trays, overflow, right_start: rx + pill_gap }
 }
 
 /// Width of a tray icon's slot (logical px) for icons of `icon` px: the default slot, wider for
@@ -182,7 +172,7 @@ enum Hit {
     App,
     TrayOverflow,
     Tray(usize),
-    Volume,
+    Controls,
     Network,
     Battery,
     Clock,
@@ -590,7 +580,7 @@ impl MenuBar {
         x += app_w + 8.0 * s;
         let left_end = x;
 
-        // ---- right: clock, battery, network, volume, tray
+        // ---- right: clock, controls, network, battery, tray
         let clock_tw = gfx::text_width(&fonts.regular, fs, &self.clock);
         let layout = layout_right_items(
             w as f32,
@@ -598,7 +588,6 @@ impl MenuBar {
             left_end,
             clock_tw,
             self.sys.battery.is_some(),
-            fonts.icons.is_some(),
             tray_slot_for(tray_px),
             self.tray.len(),
             self.overflow_count,
@@ -608,33 +597,22 @@ impl MenuBar {
         region(pm, Hit::Clock, c0, c1);
         gfx::draw_text(pm, &fonts.regular, fs, c0 + text_pad, base, &self.clock, white);
 
-        if let (Some((b0, b1)), Some((pct, ac))) = (layout.battery, self.sys.battery) {
-            region(pm, Hit::Battery, b0, b1);
-            draw_battery(pm, b1 - text_pad - BATTERY_TOTAL_W * s, hf / 2.0, s, pct, ac);
+        let (k0, k1) = layout.controls;
+        region(pm, Hit::Controls, k0, k1);
+        status_icons::draw_controls(pm, (k0 + k1) / 2.0, hf / 2.0, s);
+
+        let (n0, n1) = layout.network;
+        region(pm, Hit::Network, n0, n1);
+        match (self.sys.net, &fonts.icons) {
+            (Net::Ethernet, Some(icons)) => {
+                gfx::draw_glyph_centered(pm, icons, (15.0 * s).round(), '\u{E839}', (n0 + n1) / 2.0, hf / 2.0, white)
+            }
+            (net, _) => status_icons::draw_wifi(pm, (n0 + n1) / 2.0, hf / 2.0, s, net != Net::None),
         }
 
-        if let Some(icons) = &fonts.icons {
-            let gs = (15.0 * s).round();
-            if let Some((n0, n1)) = layout.network {
-                let (glyph, col) = match self.sys.net {
-                    Net::Wifi => ('\u{E701}', white),
-                    Net::Ethernet => ('\u{E839}', white),
-                    Net::None => ('\u{E701}', [255, 255, 255, 90]),
-                };
-                region(pm, Hit::Network, n0, n1);
-                gfx::draw_glyph_centered(pm, icons, gs, glyph, (n0 + n1) / 2.0, hf / 2.0, col);
-            }
-            if let Some((v0, v1)) = layout.volume {
-                let glyph = match self.sys.volume {
-                    Some((_, true)) | Some((0.0, _)) => '\u{E74F}',
-                    Some((v, _)) if v < 0.34 => '\u{E993}',
-                    Some((v, _)) if v < 0.67 => '\u{E994}',
-                    Some(_) => '\u{E995}',
-                    None => '\u{E74F}',
-                };
-                region(pm, Hit::Volume, v0, v1);
-                gfx::draw_glyph_centered(pm, icons, gs, glyph, (v0 + v1) / 2.0, hf / 2.0, white);
-            }
+        if let (Some((b0, b1)), Some((pct, ac))) = (layout.battery, self.sys.battery) {
+            region(pm, Hit::Battery, b0, b1);
+            status_icons::draw_battery(pm, (b0 + b1) / 2.0, hf / 2.0, s, pct, ac);
         }
 
         let shown = layout.trays.len().min(self.tray.len());
@@ -783,47 +761,6 @@ impl MenuBar {
     }
 }
 
-fn draw_battery<T: gfx::DrawTarget + ?Sized>(pm: &mut T, x: f32, cy: f32, s: f32, pct: u8, ac: bool) {
-    // Whole pixels everywhere, so the thin outline stays sharp at every scale.
-    let line = s.round().max(1.0);
-    let (bw, bh) = ((BATTERY_BODY_W * s).round(), (BATTERY_BODY_H * s).round());
-    let (x, y) = (x.round(), (cy - bh / 2.0).round());
-    let outline = [255, 255, 255, 140];
-    if let Some(p) = gfx::rounded_rect(x + line / 2.0, y + line / 2.0, bw - line, bh - line, 3.0 * s) {
-        gfx::stroke_path(pm, &p, outline, line);
-    }
-    let nub_h = (4.0 * s).round();
-    let nub_x = x + bw + (BATTERY_NUB_GAP * s).round();
-    gfx::fill_rrect(pm, nub_x, (cy - nub_h / 2.0).round(), (BATTERY_NUB_W * s).round(), nub_h, 0.9 * s, outline);
-    let inset = line * 2.0;
-    let inner = ((bw - inset * 2.0) * pct as f32 / 100.0).round();
-    // Green under the white bolt: on a white level the bolt could hardly be made out.
-    let color = match (ac, pct) {
-        (true, _) => [48, 190, 86, 255],
-        (false, 0..=20) => [255, 69, 58, 255],
-        _ => [255, 255, 255, 235],
-    };
-    gfx::fill_rrect(pm, x + inset, y + inset, inner.max(line * 2.0), bh - inset * 2.0, 1.5 * s, color);
-    if ac {
-        let (cx, k) = (x + bw / 2.0, 0.95 * s);
-        let pts = [(1.2, -5.5), (-3.2, 0.8), (-0.2, 0.8), (-1.2, 5.5), (3.2, -0.8), (0.2, -0.8)];
-        let mut pb = PathBuilder::new();
-        for (i, (px, py)) in pts.iter().enumerate() {
-            let (px, py) = (cx + px * k, cy + py * k);
-            if i == 0 {
-                pb.move_to(px, py);
-            } else {
-                pb.line_to(px, py);
-            }
-        }
-        pb.close();
-        if let Some(path) = pb.finish() {
-            gfx::stroke_path(pm, &path, [20, 20, 24, 130], 1.2 * s);
-            gfx::fill_path(pm, &path, [255, 255, 255, 255]);
-        }
-    }
-}
-
 // ---------------------------------------------------------------- actions
 
 fn tray_anchor(range: (f32, f32), bar: &MenuBar) -> POINT {
@@ -833,7 +770,7 @@ fn tray_anchor(range: (f32, f32), bar: &MenuBar) -> POINT {
 fn status_tooltip(hit: Hit, sys: &Status, overflow_count: usize) -> Option<String> {
     match hit {
         Hit::TrayOverflow => Some(trf("Ngăn thu gọn ({} biểu tượng)", &[&overflow_count])),
-        Hit::Volume => {
+        Hit::Controls => {
             let (lvl, muted) = sys.volume?;
             let pct = (lvl * 100.0).round() as u32;
             let line1 = if muted || pct == 0 {
@@ -994,7 +931,7 @@ fn do_click(hit: Hit, kind: Click) {
             tooltip::hide();
             app_window_menu();
         }
-        Hit::Volume | Hit::Network | Hit::Battery => {
+        Hit::Controls | Hit::Network | Hit::Battery => {
             tooltip::hide();
             crate::shellview::toggle(crate::shellview::CONTROL_CENTER, VIRTUAL_KEY(0x41)); // Win+A
         }
@@ -1002,6 +939,17 @@ fn do_click(hit: Hit, kind: Click) {
             tooltip::hide();
             crate::shellview::toggle(crate::shellview::ACTION_CENTER, VIRTUAL_KEY(0x4E)); // Win+N
         }
+    }
+}
+
+/// What a click is on, for `util::click_after_flyout`: a right click on the clock or a status icon
+/// brings up the bar's menu instead of its panel.
+fn click_on(pressed: Option<Hit>, start_pressed: bool, right: bool) -> ClickOn {
+    match pressed {
+        _ if start_pressed => ClickOn::StartButton,
+        Some(Hit::Start) => ClickOn::StartButton,
+        Some(Hit::Clock | Hit::Controls | Hit::Network | Hit::Battery) if !right => ClickOn::PanelButton,
+        _ => ClickOn::Other,
     }
 }
 
@@ -1078,7 +1026,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(Some(hwnd), T_TIP);
                     if matches!(
                         hit,
-                        Some(Hit::Tray(_) | Hit::TrayOverflow | Hit::Volume | Hit::Network | Hit::Battery)
+                        Some(Hit::Tray(_) | Hit::TrayOverflow | Hit::Controls | Hit::Network | Hit::Battery)
                     ) {
                         SetTimer(Some(hwnd), T_TIP, 420, None);
                     }
@@ -1147,7 +1095,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            if util::click_after_start(hwnd, msg, wp, lp, false).is_none() {
+            if util::click_after_flyout(hwnd, msg, wp, lp, ClickOn::Other).is_none() {
                 return LRESULT(0);
             }
             let (x, _) = lparam_xy(lp);
@@ -1190,8 +1138,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            let on_start = with(|b| b.pressed == Some(Hit::Start) || b.start_down.is_some()) == Some(true);
-            if util::click_after_start(hwnd, msg, wp, lp, on_start).is_none() {
+            let on = with(|b| click_on(b.pressed, b.start_down.is_some(), msg == WM_RBUTTONUP)).unwrap_or(ClickOn::Other);
+            if util::click_after_flyout(hwnd, msg, wp, lp, on).is_none() {
                 return LRESULT(0);
             }
             let (x, y) = lparam_xy(lp);
@@ -1264,14 +1212,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
             let p = util::cursor_pos();
-            let over_volume = with(|b| b.hit_at((p.x - b.mon.left) as f32) == Some(Hit::Volume)).unwrap_or(false);
+            let over_controls = with(|b| b.hit_at((p.x - b.mon.left) as f32) == Some(Hit::Controls)).unwrap_or(false);
             // Touchpads send many small deltas: step 4% per notch (WHEEL_DELTA) of travel,
             // not per message, so a light swipe no longer jumps the volume to 0 or 100.
             static WHEEL_ACC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-            if !over_volume {
+            if !over_controls {
                 WHEEL_ACC.store(0, std::sync::atomic::Ordering::Relaxed);
             }
-            let steps = if over_volume {
+            let steps = if over_controls {
                 let acc = WHEEL_ACC.load(std::sync::atomic::Ordering::Relaxed) + delta as i32;
                 let steps = acc / 120;
                 WHEEL_ACC.store(acc - steps * 120, std::sync::atomic::Ordering::Relaxed);
@@ -1282,9 +1230,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if steps != 0 {
                 sysinfo::change_volume(0.04 * steps as f32);
                 let osd = with(|b| {
-                    b.poll();
-                    b.render();
-                    let r = b.hit_range(Hit::Volume)?;
+                    if b.poll() {
+                        b.render();
+                    }
+                    let r = b.hit_range(Hit::Controls)?;
                     let txt = volume_osd_text(&b.sys)?;
                     Some((txt, tray_anchor(r, b), b.scale))
                 })
@@ -1708,6 +1657,7 @@ pub fn destroy() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status_icons::{CONTROLS_W, WIFI_W};
 
     #[test]
     fn dblclk_on_tray_dispatches_and_clears_pressed() {
@@ -1720,9 +1670,22 @@ mod tests {
     #[test]
     fn dblclk_on_non_tray_preserves_pressed_for_up() {
         let mut pressed = None;
-        let dbl = handle_lbutton_dblclk(&mut pressed, Some(Hit::Volume));
+        let dbl = handle_lbutton_dblclk(&mut pressed, Some(Hit::Controls));
         assert_eq!(dbl, None);
-        assert_eq!(pressed, Some(Hit::Volume));
+        assert_eq!(pressed, Some(Hit::Controls));
+    }
+
+    #[test]
+    fn only_a_left_click_on_a_panels_own_button_opens_or_closes_it() {
+        for hit in [Hit::Clock, Hit::Controls, Hit::Network, Hit::Battery] {
+            assert_eq!(click_on(Some(hit), false, false), ClickOn::PanelButton, "{hit:?}");
+            assert_eq!(click_on(Some(hit), false, true), ClickOn::Other, "{hit:?}: the bar's menu");
+        }
+        assert_eq!(click_on(Some(Hit::Start), false, true), ClickOn::StartButton);
+        assert_eq!(click_on(None, true, false), ClickOn::StartButton);
+        for hit in [Some(Hit::Tray(0)), Some(Hit::App), Some(Hit::TrayOverflow), None] {
+            assert_eq!(click_on(hit, false, false), ClickOn::Other, "{hit:?}");
+        }
     }
 
     #[test]
@@ -1763,7 +1726,7 @@ mod tests {
             net: Net::Wifi,
         };
         assert_eq!(
-            status_tooltip(Hit::Volume, &sys, 0).as_deref(),
+            status_tooltip(Hit::Controls, &sys, 0).as_deref(),
             Some("Âm lượng: 46%\nCuộn chuột để chỉnh")
         );
         assert_eq!(volume_osd_text(&sys).as_deref(), Some("Âm lượng: 46%"));
@@ -1829,77 +1792,51 @@ mod tests {
     #[test]
     fn tray_icons_that_do_not_fit_bring_the_overflow_chevron() {
         // Narrow bar, nothing configured for the drawer: the chevron still appears for the spill.
-        let layout = layout_right_items(800.0, 1.0, 300.0, 110.0, true, true, TRAY_SLOT, 20, 0);
+        let layout = layout_right_items(800.0, 1.0, 300.0, 110.0, true, TRAY_SLOT, 20, 0);
         assert!(layout.trays.len() < 20);
         assert!(layout.overflow.is_some());
         // Everything fits: no chevron.
-        let roomy = layout_right_items(1920.0, 1.0, 200.0, 110.0, true, true, TRAY_SLOT, 2, 0);
+        let roomy = layout_right_items(1920.0, 1.0, 200.0, 110.0, true, TRAY_SLOT, 2, 0);
         assert_eq!(roomy.trays.len(), 2);
         assert!(roomy.overflow.is_none());
     }
 
     #[test]
     fn right_layout_uses_uniform_pill_gaps_and_compact_rhythm() {
-        let layout = layout_right_items(1920.0, 1.0, 200.0, 110.0, true, true, TRAY_SLOT, 2, 3);
+        let layout = layout_right_items(1920.0, 1.0, 200.0, 110.0, true, TRAY_SLOT, 2, 3);
 
         // Rightmost pill aligns cleanly to edge margin
         assert_eq!(layout.clock.1, 1920.0 - BAR_EDGE_PAD);
 
+        // from the right as on macOS: clock, controls, Wi-Fi, battery, and then the tray
         let bat = layout.battery.expect("battery pill");
-        let net = layout.network.expect("network pill");
-        let vol = layout.volume.expect("volume pill");
+        let (ctl, net) = (layout.controls, layout.network);
         let ov = layout.overflow.expect("overflow pill");
         assert_eq!(layout.trays.len(), 2);
 
         // Every adjacent pill is separated by exactly PILL_GAP (no dead zones, no overlaps)
-        assert_eq!(layout.clock.0 - bat.1, PILL_GAP);
-        assert_eq!(bat.0 - net.1, PILL_GAP);
-        assert_eq!(net.0 - vol.1, PILL_GAP);
-        assert_eq!(vol.0 - layout.trays[0].2, PILL_GAP);
+        assert_eq!(layout.clock.0 - ctl.1, PILL_GAP);
+        assert_eq!(ctl.0 - net.1, PILL_GAP);
+        assert_eq!(net.0 - bat.1, PILL_GAP);
+        assert_eq!(bat.0 - layout.trays[0].2, PILL_GAP);
         assert_eq!(layout.trays[0].1 - layout.trays[1].2, PILL_GAP);
         assert_eq!(layout.trays[1].1 - ov.1, PILL_GAP);
         assert_eq!(layout.right_start, ov.0);
 
-        // All icon pills share a uniform 25px center-to-center cadence at 1x
-        let net_cx = (net.0 + net.1) / 2.0;
-        let vol_cx = (vol.0 + vol.1) / 2.0;
-        let tray0_cx = (layout.trays[0].1 + layout.trays[0].2) / 2.0;
-        let tray1_cx = (layout.trays[1].1 + layout.trays[1].2) / 2.0;
-        assert_eq!(net_cx - vol_cx, ICON_SLOT + PILL_GAP);
-        assert_eq!(vol_cx - tray0_cx, ICON_SLOT + PILL_GAP);
-        assert_eq!(tray0_cx - tray1_cx, TRAY_SLOT + PILL_GAP);
+        let mid = |r: (f32, f32)| (r.0 + r.1) / 2.0;
+        assert_eq!(mid((layout.trays[0].1, layout.trays[0].2)) - mid((layout.trays[1].1, layout.trays[1].2)), TRAY_SLOT + PILL_GAP);
 
-        // The battery is an icon alone, without its percentage
-        assert!((bat.1 - bat.0 - BATTERY_TOTAL_W - TEXT_PILL_PAD * 2.0).abs() < 0.01);
+        // The gaps one sees between battery, Wi-Fi, controls and clock are about the same
+        let gaps = [
+            (mid(net) - WIFI_W / 2.0) - (mid(bat) + BATTERY_W / 2.0),
+            (mid(ctl) - CONTROLS_W / 2.0) - (mid(net) + WIFI_W / 2.0),
+            (layout.clock.0 + TEXT_PILL_PAD) - (mid(ctl) + CONTROLS_W / 2.0),
+        ];
+        assert!(gaps.iter().all(|g| (13.5..=15.5).contains(g)), "{gaps:?}");
 
-        // Visual gap between battery nub and clock text is compact (13px at 1x, down from 26.7px)
-        let bat_to_clock_visual = (layout.clock.0 + TEXT_PILL_PAD) - (bat.1 - TEXT_PILL_PAD);
-        assert_eq!(bat_to_clock_visual, TEXT_PILL_PAD * 2.0 + PILL_GAP);
-    }
-
-    #[test]
-    fn the_battery_outline_is_sharp_at_every_scale() {
-        for (s, x) in [(1.0f32, 10.3f32), (1.25, 10.6), (1.5, 11.5), (2.0, 10.7), (3.0, 12.2)] {
-            let h = (28.0 * s).round();
-            let mut pm = Pixmap::new(140, h as u32).unwrap();
-            draw_battery(&mut pm, x, h / 2.0, s, 50, false);
-            // down the middle of the right half, which is empty: only the top and bottom line, and
-            // no half-lit pixels next to them
-            let col = (x + BATTERY_BODY_W * s * 0.8) as u32;
-            let lit: Vec<u8> = (0..h as u32).map(|y| pm.pixel(col, y).unwrap().alpha()).filter(|a| *a > 0).collect();
-            assert_eq!(lit.len(), 2 * s.round() as usize, "scale {s}: {lit:?}");
-            assert!(lit.iter().all(|a| *a == lit[0]), "scale {s}: {lit:?}");
-        }
-    }
-
-    #[test]
-    fn the_bolt_stands_out_from_the_level_when_plugged_in() {
-        let mut pm = Pixmap::new(60, 56).unwrap();
-        draw_battery(&mut pm, 4.0, 28.0, 2.0, 100, true);
-        let px = |x: u32| { let p = pm.pixel(x, 28).unwrap(); (p.red(), p.green(), p.blue()) };
-        assert_eq!(px(4 + 22), (255, 255, 255), "bolt");
-        let (r, g, b) = px(4 + 8);
-        assert!(g > 150 && r < 100 && b < 120, "level {r} {g} {b}");
+        // Without a battery the tray follows Wi-Fi
+        let desktop = layout_right_items(1920.0, 1.0, 200.0, 110.0, false, TRAY_SLOT, 2, 3);
+        assert_eq!(desktop.network.0 - desktop.trays[0].2, PILL_GAP);
     }
 
     #[test]

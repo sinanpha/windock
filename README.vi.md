@@ -19,7 +19,7 @@ Yêu cầu Windows 11 64-bit. File cài chưa được ký số nên SmartScreen
 | Vị trí | Nội dung |
 |---|---|
 | **Dưới (Dock)** | Các app ghim trên taskbar cũ, app đang chạy (ngăn cách bằng vạch dọc), phóng to khi rê chuột, nhãn tên app, chấm báo app đang chạy, icon nảy khi mở app, **badge tin nhắn mới**, **xem trước cửa sổ**, **kéo thả để sắp xếp**, **mỗi tài khoản Chrome / Edge một icon** |
-| **Trên (Menu Bar)** | Logo Windows (mở Start), tên app đang dùng + tiêu đề cửa sổ, **toàn bộ icon khay hệ thống** (Zalo, Teams, Unikey, Drive…), âm lượng, mạng, pin, ngày giờ |
+| **Trên (Menu Bar)** | Logo Windows (mở Start), tên app đang dùng + tiêu đề cửa sổ, **toàn bộ icon khay hệ thống** (Zalo, Teams, Unikey, Drive…), pin, Wi-Fi, nút trạng thái, ngày giờ |
 
 Khi WinDock chạy, taskbar gốc bị ẩn. Thoát WinDock thì taskbar trở lại như cũ.
 
@@ -56,7 +56,7 @@ Các tham số:
 **Menu bar**
 - Logo ⊞: mở Start. Tên app: mở menu hệ thống của cửa sổ (Alt+Space).
 - Icon khay: click trái/phải giống như trên taskbar. Rê chuột lên icon để xem tooltip.
-- Âm lượng / mạng / pin: mở Quick Settings (Win+A). Lăn chuột trên icon loa để chỉnh âm lượng.
+- Pin / Wi-Fi / nút trạng thái (hai công tắc): mở Quick Settings (Win+A). Lăn chuột trên nút trạng thái để chỉnh âm lượng.
 - Đồng hồ: mở Notification Center / lịch (Win+N).
 - Click phải vào chỗ trống: cùng menu như nền dock.
 - Dock và menu bar tự ẩn khi có app toàn màn hình (video, game, trình chiếu) và khi máy bị khoá.
@@ -70,7 +70,7 @@ Các tham số:
 
 ## Nhiều màn hình
 
-- Mỗi màn hình có dock và menu bar riêng. Dock của màn hình nào hiện các app đã ghim và các app có cửa sổ trên màn hình đó (kéo cửa sổ sang màn hình khác thì icon chuyển theo). Menu bar nào cũng có đủ icon khay, âm lượng, mạng, pin, đồng hồ.
+- Mỗi màn hình có dock và menu bar riêng. Dock của màn hình nào hiện các app đã ghim và các app có cửa sổ trên màn hình đó (kéo cửa sổ sang màn hình khác thì icon chuyển theo). Menu bar nào cũng có đủ icon khay, pin, Wi-Fi, nút trạng thái, đồng hồ.
 - Cài đặt › *Nhiều màn hình*: tắt *Dock và menu bar trên mọi màn hình* để chỉ dùng màn hình chính; bật *Mỗi dock hiện app của mọi màn hình* để dock nào cũng đủ app (như mặc định của taskbar Windows). Đổi hai mục này thì WinDock tự khởi động lại.
 - Cắm / rút màn hình: WinDock tự dựng lại các thanh. Khung xem trước và tooltip hiện đúng màn hình của icon.
 

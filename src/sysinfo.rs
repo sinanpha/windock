@@ -57,9 +57,10 @@ pub struct Status {
 }
 
 impl Status {
-    /// The Menu bar looks the same with `other`: the battery time only shows in the tooltip.
+    /// The Menu bar looks the same with `other`: the battery time and the volume only show in
+    /// tooltips.
     pub fn looks_like(&self, other: &Status) -> bool {
-        self.battery == other.battery && self.volume == other.volume && self.net == other.net
+        self.battery == other.battery && self.net == other.net
     }
 }
 
@@ -564,12 +565,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_battery_time_alone_does_not_redraw_the_bar() {
+    fn what_only_shows_in_tooltips_does_not_redraw_the_bar() {
         let a = Status { battery: Some((70, false)), battery_secs: Some(3600), volume: Some((0.5, false)), net: Net::Wifi };
         assert!(a.looks_like(&Status { battery_secs: None, ..a.clone() }));
         assert!(!a.looks_like(&Status { battery: Some((69, false)), ..a.clone() }));
         assert!(!a.looks_like(&Status { battery: Some((70, true)), ..a.clone() }));
-        assert!(!a.looks_like(&Status { volume: Some((0.5, true)), ..a.clone() }));
+        assert!(a.looks_like(&Status { volume: Some((0.5, true)), ..a.clone() }));
         assert!(!a.looks_like(&Status { net: Net::None, ..a.clone() }));
     }
 }

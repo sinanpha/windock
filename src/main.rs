@@ -3,7 +3,7 @@
 //! * Dock: pinned apps (imported from the taskbar) + running apps, magnification on hover,
 //!   running indicators, bounce on launch, right-click menus, pin/unpin.
 //! * Menu bar: Windows logo, active app name + window title, the notification-area (tray)
-//!   icons, volume / network / battery, date & time.
+//!   icons, battery / Wi-Fi / controls, date & time.
 //! * The native taskbar is hidden while WinDock is active and restored on standby or exit.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -35,6 +35,7 @@ mod spring;
 mod jumplist;
 mod log;
 mod shellview;
+mod status_icons;
 mod sysinfo;
 mod taskbar;
 mod text;

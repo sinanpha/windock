@@ -1626,12 +1626,12 @@ fn decide_click_action(win_count: usize, fg_index: Option<usize>, single_minimiz
 }
 
 /// Which of an app's windows is in front, for a click on its icon.
-/// None when the click closed Start: Start was in front then, though the app has the focus back.
-fn front_index(wins: &[HWND], fg: HWND, fg_root: HWND, after_start: bool) -> Option<usize> {
-    wins.iter().position(|&h| !after_start && (h == fg || h == fg_root))
+/// None when the click closed Start or a panel: that was in front, though the app has the focus back.
+fn front_index(wins: &[HWND], fg: HWND, fg_root: HWND, after_flyout: bool) -> Option<usize> {
+    wins.iter().position(|&h| !after_flyout && (h == fg || h == fg_root))
 }
 
-fn activate(i: usize, after_start: bool) {
+fn activate(i: usize, after_flyout: bool) {
     let Some((wins, target)) = with(|d| {
         let wins = d.entries.get(i)?.windows.clone();
         let target = d.preview_target(i);
@@ -1644,7 +1644,7 @@ fn activate(i: usize, after_start: bool) {
     let (fg_index, single_minimized) = unsafe {
         let fg = GetForegroundWindow();
         let fg_root = GetAncestor(fg, GA_ROOTOWNER);
-        let fg_idx = front_index(&wins, fg, fg_root, after_start);
+        let fg_idx = front_index(&wins, fg, fg_root, after_flyout);
         let min = wins.len() == 1 && IsIconic(wins[0]).as_bool();
         (fg_idx, min)
     };
@@ -2174,7 +2174,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             let on_start = with(|d| d.start_down.is_some()) == Some(true);
-            let Some(after_start) = util::click_after_start(hwnd, msg, wp, lp, on_start) else { return LRESULT(0) };
+            let on = if on_start { ClickOn::StartButton } else { ClickOn::Other };
+            let Some(after_flyout) = util::click_after_flyout(hwnd, msg, wp, lp, on) else { return LRESULT(0) };
             let (x, y) = lparam_xy(lp);
             let start = with(|d| {
                 let (dx, dy, intent) = d.start_down.take()?;
@@ -2255,12 +2256,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .flatten();
             if let Some(i) = act {
-                activate(i, after_start);
+                activate(i, after_flyout);
             }
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            if util::click_after_start(hwnd, msg, wp, lp, false).is_none() {
+            if util::click_after_flyout(hwnd, msg, wp, lp, ClickOn::Other).is_none() {
                 return LRESULT(0);
             }
             let (x, _) = lparam_xy(lp);
@@ -2272,7 +2273,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RBUTTONUP => {
             let (x, _) = lparam_xy(lp);
             let on_start = with(|d| d.hit_start(x as f32)) == Some(true);
-            if util::click_after_start(hwnd, msg, wp, lp, on_start).is_none() {
+            let on = if on_start { ClickOn::StartButton } else { ClickOn::Other };
+            if util::click_after_flyout(hwnd, msg, wp, lp, on).is_none() {
                 return LRESULT(0);
             }
             preview::hide();
@@ -3028,7 +3030,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_that_closed_start_does_not_minimize_the_app_that_got_the_focus_back() {
+    fn a_click_that_closed_start_or_a_panel_does_not_minimize_the_app_that_got_the_focus_back() {
         let h = |n: isize| HWND(n as *mut _);
         assert_eq!(front_index(&[h(1), h(2)], h(2), h(2), false), Some(1));
         assert_eq!(front_index(&[h(1)], h(9), h(1), false), Some(0), "a dialog of its window");

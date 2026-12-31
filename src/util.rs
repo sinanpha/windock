@@ -515,51 +515,92 @@ pub fn execute_start_click(intent: StartClickIntent) {
     });
 }
 
-/// Whether a click on one of our bars has to wait until Start is closed.
-fn click_waits_for_start(start_in_front: bool, on_start_button: bool, put_off_before: bool) -> bool {
-    start_in_front && !on_start_button && !put_off_before
+/// What of Windows' own is open and has the focus: it closes by itself only when that goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Flyout {
+    /// Start or Search.
+    Start,
+    QuickSettings,
+    Notifications,
 }
 
-/// Close Start (Win) or Search (which Win turns into Start: Escape). `press` sends a key,
-/// `gone_within` waits that many ms for Start to give up the focus.
-fn close_start_by(mut press: impl FnMut(VIRTUAL_KEY), mut gone_within: impl FnMut(u64) -> bool) -> bool {
-    // (Start gives up the focus some 15 ms after Win, Search 200 ms after Escape)
-    [(VK_LWIN, 150), (VK_ESCAPE, 400)].into_iter().any(|(key, ms)| {
-        press(key);
-        gone_within(ms)
+/// What a click on one of our bars is on, as far as that opens or closes a flyout itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClickOn {
+    StartButton,
+    /// The clock or a status icon: they open and close Notifications and Quick Settings.
+    PanelButton,
+    Other,
+}
+
+/// Whether a click on one of our bars has to wait until what is open is closed.
+fn click_waits_for(open: Option<Flyout>, on: ClickOn, put_off_before: bool) -> bool {
+    !put_off_before
+        && match open {
+            None => false,
+            Some(Flyout::Start) => on != ClickOn::StartButton,
+            Some(Flyout::QuickSettings | Flyout::Notifications) => on == ClickOn::Other,
+        }
+}
+
+/// The keys that close a flyout, each with how many ms it may take, tried one after the other.
+fn closing_keys(open: Flyout) -> &'static [(&'static [VIRTUAL_KEY], u64)] {
+    match open {
+        // (Start gives up the focus some 15 ms after Win, Search, which Win turns into Start,
+        // 200 ms after Escape)
+        Flyout::Start => &[(&[VK_LWIN], 150), (&[VK_ESCAPE], 400)],
+        // Both take some 190 ms. Escape only goes back from a list in Quick Settings (Wi-Fi…);
+        // Win+N would open Notifications if it is a single notification that has the focus.
+        Flyout::QuickSettings => &[(&[VK_LWIN, VIRTUAL_KEY(0x41)], 400), (&[VK_ESCAPE], 400)],
+        Flyout::Notifications => &[(&[VK_ESCAPE], 400)],
+    }
+}
+
+/// Close what is open. `press` sends keys, `gone_within` waits that many ms for it to give up the
+/// focus.
+fn close_flyout_by(open: Flyout, mut press: impl FnMut(&[VIRTUAL_KEY]), mut gone_within: impl FnMut(u64) -> bool) -> bool {
+    closing_keys(open).iter().any(|(keys, ms)| {
+        press(keys);
+        gone_within(*ms)
     })
 }
 
-/// Whether Start or Search is open and has the focus (not so while it fades away).
-fn start_in_front() -> bool {
+/// The flyout that is open and has the focus (not so while it fades away).
+fn flyout_in_front() -> Option<Flyout> {
     let fg = unsafe { GetForegroundWindow() };
-    !fg.is_invalid() && is_class_utf16(fg, CORE_WINDOW_CLASS_W) && unsafe { is_visible_start_surface(fg) }
+    if !fg.is_invalid() && is_class_utf16(fg, CORE_WINDOW_CLASS_W) && unsafe { is_visible_start_surface(fg) } {
+        return Some(Flyout::Start);
+    }
+    match crate::shellview::front_view()? {
+        crate::shellview::CONTROL_CENTER => Some(Flyout::QuickSettings),
+        _ => Some(Flyout::Notifications),
+    }
 }
 
 /// To be asked first when a mouse button is let go on one of our bars. The bars never take the
-/// focus, so a click on them leaves Start open, on top of the window, preview or menu the click
-/// brings up. None: Start is being closed and the message comes again right after. Otherwise the
-/// click goes on; true when Start was closed for it.
-pub fn click_after_start(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, on_start_button: bool) -> Option<bool> {
+/// focus, so a click on them leaves Start, Quick Settings or Notifications open, on top of the
+/// window, preview or menu the click brings up. None: it is being closed and the message comes
+/// again right after. Otherwise the click goes on; true when something was closed for it.
+pub fn click_after_flyout(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, on: ClickOn) -> Option<bool> {
     thread_local! {
         static PUT_OFF: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     }
     let bar = hwnd.0 as isize;
     let again = PUT_OFF.with(|p| p.get() == bar && p.replace(0) == bar);
-    if !click_waits_for_start(!again && start_in_front(), on_start_button, again) {
-        return Some(again);
-    }
+    let open = if again { None } else { flyout_in_front() };
+    let Some(open) = open.filter(|_| click_waits_for(open, on, again)) else { return Some(again) };
     PUT_OFF.with(|p| p.set(bar));
     let (wp, lp) = (wp.0, lp.0);
     std::thread::spawn(move || {
-        close_start_by(
-            |key| {
-                send_keys(&[key]);
+        close_flyout_by(
+            open,
+            |keys| {
+                send_keys(keys);
             },
             |ms| {
                 let until = Instant::now() + Duration::from_millis(ms);
                 // (nothing is in front for a moment before the app that was gets the focus back)
-                while start_in_front() || unsafe { GetForegroundWindow() }.is_invalid() {
+                while flyout_in_front().is_some() || unsafe { GetForegroundWindow() }.is_invalid() {
                     if Instant::now() >= until {
                         return false;
                     }
@@ -1735,24 +1776,38 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_a_bar_waits_until_start_is_closed() {
-        assert!(click_waits_for_start(true, false, false));
-        assert!(!click_waits_for_start(false, false, false), "Start is not open");
-        assert!(!click_waits_for_start(true, true, false), "the Start button closes Start by itself");
-        assert!(!click_waits_for_start(true, false, true), "put off once, never again: Start did not close");
+    fn a_click_on_a_bar_waits_until_what_is_open_is_closed() {
+        use {ClickOn::*, Flyout::*};
+        for open in [Start, QuickSettings, Notifications] {
+            assert!(click_waits_for(Some(open), Other, false), "{open:?}");
+            assert!(!click_waits_for(Some(open), StartButton, false), "{open:?}: the Start button closes or replaces it by itself");
+            assert!(!click_waits_for(Some(open), Other, true), "{open:?}: put off once, never again: it did not close");
+        }
+        assert!(!click_waits_for(None, Other, false), "nothing is open");
+        // closed first, the clock would open the notifications again instead of closing them
+        assert!(!click_waits_for(Some(Notifications), PanelButton, false));
+        assert!(!click_waits_for(Some(QuickSettings), PanelButton, false));
+        assert!(click_waits_for(Some(Start), PanelButton, false));
     }
 
     #[test]
-    fn start_is_closed_with_the_win_key_and_search_with_escape() {
-        // `works`: the key that closes what is open
-        let pressed = |works: Option<VIRTUAL_KEY>| {
-            let keys = std::cell::RefCell::new(vec![]);
-            let closed = close_start_by(|k| keys.borrow_mut().push(k), |_| works.is_some() && keys.borrow().last().copied() == works);
-            (closed, keys.into_inner())
+    fn what_is_open_is_closed_with_its_own_keys_and_then_no_more() {
+        // `works`: the keys that close what is open
+        let pressed = |open: Flyout, works: Option<&[VIRTUAL_KEY]>| {
+            let sent = std::cell::RefCell::new(Vec::<Vec<VIRTUAL_KEY>>::new());
+            let closed = close_flyout_by(open, |k| sent.borrow_mut().push(k.to_vec()), |_| works.is_some() && sent.borrow().last().map(|k| &k[..]) == works);
+            (closed, sent.into_inner())
         };
-        assert_eq!(pressed(Some(VK_LWIN)), (true, vec![VK_LWIN]), "no Escape for the app that is in front by then");
-        assert_eq!(pressed(Some(VK_ESCAPE)), (true, vec![VK_LWIN, VK_ESCAPE]), "Win turns Search into Start");
-        assert_eq!(pressed(None), (false, vec![VK_LWIN, VK_ESCAPE]));
+        let (win, esc) = (vec![VK_LWIN], vec![VK_ESCAPE]);
+        assert_eq!(pressed(Flyout::Start, Some(&win)), (true, vec![win.clone()]), "no Escape for the app that is in front by then");
+        assert_eq!(pressed(Flyout::Start, Some(&esc)), (true, vec![win.clone(), esc.clone()]), "Win turns Search into Start");
+        assert_eq!(pressed(Flyout::Start, None), (false, vec![win, esc.clone()]));
+        // Win+A closes Quick Settings from its Wi-Fi list too, where Escape only goes back
+        let win_a = vec![VK_LWIN, VIRTUAL_KEY(0x41)];
+        assert_eq!(pressed(Flyout::QuickSettings, Some(&win_a)), (true, vec![win_a.clone()]));
+        assert_eq!(pressed(Flyout::QuickSettings, None), (false, vec![win_a, esc.clone()]));
+        // (never Win+N, which would open them when only a single notification has the focus)
+        assert_eq!(pressed(Flyout::Notifications, None), (false, vec![esc]));
     }
 
     #[test]

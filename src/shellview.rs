@@ -62,7 +62,7 @@ thread_local! {
 
 /// Which flyout holds the foreground (they take it while open): Quick Settings lives in
 /// ShellHost.exe, Notification Center in ShellExperienceHost.exe.
-fn front_view() -> Option<i32> {
+pub fn front_view() -> Option<i32> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {

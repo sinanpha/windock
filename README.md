@@ -28,7 +28,7 @@ Most "Mac dock for Windows" projects copy macOS: a fake Launchpad, a fake Contro
 
 **It is still Windows 11.**
 - The **Start button opens the real Windows 11 Start menu** (right-click for Win+X).
-- The **clock opens Windows notifications and the calendar**; volume, network and battery open **Windows Quick Settings** (Wi-Fi, Bluetooth, brightness, volume).
+- The **clock opens Windows notifications and the calendar**; the controls button, Wi-Fi and battery open **Windows Quick Settings** (Wi-Fi, Bluetooth, brightness, volume).
 - The **Dock behaves like the Windows 11 taskbar**: click to switch or minimize, live window previews, jump lists, unread badges, progress bars, flashing alerts, one icon per Chrome/Edge profile, drag files onto apps.
 - **Every tray icon** keeps working as it does on the taskbar.
 
@@ -54,7 +54,7 @@ And it stays light:
 ### Menu Bar
 - The active app's name and window title, with its window menu.
 - **Every system tray icon** (Zalo, Teams, OneDrive, Google Drive, PowerToys…), with an overflow (⌄) drawer. Show, overflow or hide each icon, and drag to reorder.
-- Volume (scroll to adjust), network, battery with time remaining, and a clock with your own date and time formats.
+- Battery with time remaining, Wi-Fi, a controls button (opens Quick Settings; scroll on it to adjust the volume), and a clock with your own date and time formats.
 
 ### Windows integration
 - **Tabbed File Explorer**: new Explorer windows open as tabs in one window. Hold Shift to open one separately.
@@ -70,7 +70,7 @@ And it stays light:
 
 ![WinDock's macOS-style Dock with magnification on Windows 11](docs/images/dock.png)
 
-**The Menu Bar**, with the system tray, volume, network, battery and clock:
+**The Menu Bar**, with the system tray, battery, Wi-Fi, controls and clock:
 
 ![WinDock's top Menu Bar with system tray icons on Windows 11](docs/images/menubar.png)
 
@@ -98,7 +98,7 @@ To uninstall, use **Settings › Apps › Installed apps › WinDock**. The task
 | Middle-click an icon | Open a new window |
 | Right-click an icon | Windows, jump list, *Keep in Dock*, run as administrator, quit |
 | Right-click the Dock or the Menu Bar | Task Manager, WinDock settings, restart, pause, quit |
-| Scroll on the volume icon | Change the volume |
+| Scroll on the controls button (two switches) | Change the volume |
 
 ### Command line
 
