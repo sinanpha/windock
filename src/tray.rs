@@ -41,10 +41,14 @@ const T_WATCH: usize = 4;
 /// avoiding oversized 128/256px tray bitmaps in RAM and expensive per-frame bicubic scaling.
 const MAX_TRAY_ICON_PX: u32 = 40;
 
+/// When the apps were last asked for their icons (`GetTickCount64`).
+static ASKED_AT: AtomicU64 = AtomicU64::new(0);
+
 /// Ask every app to (re-)add its notification icons. Our own bars get the message too
 /// (synchronously, same thread) and must not treat it as an Explorer restart.
 fn broadcast_taskbar_created(msg: u32) {
     unsafe {
+        ASKED_AT.store(GetTickCount64(), Ordering::Relaxed);
         let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), util::SELF_BROADCAST_MARK);
     }
 }
@@ -251,17 +255,18 @@ fn re_add_icons_now(was_passed: bool, passed_now: bool, since_ms: u64) -> (bool,
 /// Take first place back if Explorer's taskbar has it, and once it is ours again ask the apps for
 /// the icons they gave to Explorer meanwhile. (Tray thread)
 fn keep_first_place(hwnd: HWND) {
-    static ASKED_AT: AtomicU64 = AtomicU64::new(0);
     if LENT.load(Ordering::Acquire) {
         return;
     }
     let now = unsafe { GetTickCount64() };
     let passed_now = take_first_place(hwnd);
     let since = now.saturating_sub(ASKED_AT.load(Ordering::Relaxed));
-    let (re_add, passed) = re_add_icons_now(PASSED_BY_EXPLORER.load(Ordering::Relaxed), passed_now, since);
-    PASSED_BY_EXPLORER.store(passed, Ordering::Relaxed);
+    // (taken, not read and written back: another thread may set it meanwhile)
+    let (re_add, passed) = re_add_icons_now(PASSED_BY_EXPLORER.swap(false, Ordering::Relaxed), passed_now, since);
+    if passed {
+        PASSED_BY_EXPLORER.store(true, Ordering::Relaxed);
+    }
     if re_add {
-        ASKED_AT.store(now, Ordering::Relaxed);
         broadcast_taskbar_created(crate::taskbar_created_msg());
     }
 }
@@ -324,8 +329,7 @@ fn lend_first_place(ours_first: bool, explorer_answers: bool) -> bool {
 }
 
 /// Run one of WinDock's own `SHAppBarMessage` calls with Explorer's taskbar found first, then
-/// take first place back at once (a few milliseconds: an app adding its tray icon in that window
-/// would reach Explorer's hidden taskbar).
+/// take first place back at once (a few milliseconds).
 pub fn with_explorer_first<R>(call: impl FnOnce() -> R) -> R {
     let ours = fake_tray();
     let explorer = if ours.is_invalid() { None } else { explorer_tray() };
@@ -346,10 +350,18 @@ pub fn with_explorer_first<R>(call: impl FnOnce() -> R) -> R {
     }
     let r = call();
     if lend {
-        take_first_place(ours);
-        LENT.store(false, Ordering::Release);
+        take_back_first_place(ours);
     }
     r
+}
+
+/// An app may have given its icon to Explorer meanwhile, above all when all of them are just being
+/// asked for theirs (at the start the bars register at the same time; Windows Security, which
+/// answers first and only once, was missing until the next time): have them asked again.
+fn take_back_first_place(ours: HWND) {
+    take_first_place(ours);
+    PASSED_BY_EXPLORER.store(true, Ordering::Relaxed);
+    LENT.store(false, Ordering::Release);
 }
 
 fn fake_tray() -> HWND {
@@ -763,11 +775,12 @@ impl Drop for IconCall {
 struct IconCalls {
     last_id: usize,
     waiting: VecDeque<IconCall>,
-    /// The call applied last, and whether it changed an icon this tray does not know.
-    answered: (usize, bool),
+    /// The applied calls, not answered yet, that changed an icon this tray does not know. (Apps
+    /// call at the same time, so several are applied before the first is answered.)
+    unknown: Vec<usize>,
 }
 
-static CALLS: Mutex<IconCalls> = Mutex::new(IconCalls { last_id: 0, waiting: VecDeque::new(), answered: (0, false) });
+static CALLS: Mutex<IconCalls> = Mutex::new(IconCalls { last_id: 0, waiting: VecDeque::new(), unknown: Vec::new() });
 
 fn calls() -> std::sync::MutexGuard<'static, IconCalls> {
     CALLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -797,7 +810,9 @@ fn give_to_core(core: HWND, data: ShellTrayData, wait_ms: u32) -> bool {
         return res != 0;
     }
     // The UI is busy: the call waits for it, with an icon that lasts.
-    if let Some(call) = calls().waiting.iter_mut().find(|c| c.id == id) {
+    let mut c = calls();
+    c.unknown.retain(|&u| u != id); // (applied just now)
+    if let Some(call) = c.waiting.iter_mut().find(|c| c.id == id) {
         let nid = &mut call.data.nid;
         if nid.flags & NIF_ICON != 0 && nid.hicon != 0 {
             let copy = unsafe { CopyIcon(HICON(nid.hicon as usize as *mut _)) };
@@ -805,6 +820,7 @@ fn give_to_core(core: HWND, data: ShellTrayData, wait_ms: u32) -> bool {
             call.own_icon = copy.is_ok();
         }
     }
+    drop(c);
     unsafe {
         let _ = PostMessageW(Some(core), WM_TRAY_NIM, WPARAM(0), LPARAM(0));
     }
@@ -842,11 +858,18 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             loop {
                 let next = calls().waiting.pop_front(); // (not locked while it is applied)
                 let Some(call) = next else { break };
-                let unknown = apply_icon_call(&call.data);
-                calls().answered = (call.id, unknown);
+                if apply_icon_call(&call.data) {
+                    let mut c = calls();
+                    if c.unknown.len() >= 64 {
+                        c.unknown.remove(0); // (nobody waited for the answer)
+                    }
+                    c.unknown.push(call.id);
+                }
             }
-            // (a call can be applied just before its own message comes)
-            LRESULT((calls().answered == (wp.0, true)) as isize)
+            // (a call can be applied before its own message comes)
+            let mut c = calls();
+            let unknown = c.unknown.iter().position(|&u| u == wp.0);
+            LRESULT(unknown.map(|i| c.unknown.swap_remove(i)).is_some() as isize)
         }
         WM_TIMER if wp.0 == T_PRUNE => {
             // drop icons of dead windows (`window_gone` was not told of)
@@ -1375,6 +1398,19 @@ pub fn click(key: TrayKey, kind: Click, anchor: POINT) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn icons_given_to_explorer_while_it_was_lent_first_place_are_asked_for_again() {
+        // (no window of ours: only the bookkeeping)
+        LENT.store(true, Ordering::Release);
+        PASSED_BY_EXPLORER.store(false, Ordering::Relaxed);
+        take_back_first_place(HWND::default());
+        assert!(!LENT.load(Ordering::Acquire));
+        // as after Explorer came first by itself: asked once we are first, a second after the last time
+        let passed = PASSED_BY_EXPLORER.swap(false, Ordering::Relaxed);
+        assert_eq!(re_add_icons_now(passed, false, 300), (false, true));
+        assert_eq!(re_add_icons_now(passed, false, 1200), (true, false));
+    }
+
+    #[test]
     fn an_icon_handle_already_read_is_not_read_again() {
         // apps resend the same icon several times a second (e.g. to update the tooltip);
         // an HICON never changes, so only a new handle needs its pixels read
@@ -1599,16 +1635,20 @@ mod tests {
         assert_eq!((shrunk.width(), shrunk.height()), (MAX_TRAY_ICON_PX, MAX_TRAY_ICON_PX));
     }
 
-    #[test]
-    fn icon_calls_made_while_the_ui_is_busy_are_applied_when_it_is_free() {
-        use super::*;
+    fn icon_call(message: u32, uid: u32, hicon: HICON) -> ShellTrayData {
+        let mut d: ShellTrayData = unsafe { std::mem::zeroed() };
+        (d.signature, d.message) = (TRAY_SIGNATURE, message);
+        (d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.hicon) = (0x7fff_fff0, uid, NIF_ICON, hicon.0 as usize as u32);
+        d
+    }
+
+    /// (the calls wait in one list: one such test at a time)
+    static ONE_UI: Mutex<()> = Mutex::new(());
+
+    /// A UI thread that is busy until it is told (`send`), then free for 400 ms; it ends with the
+    /// icons it knows.
+    fn busy_ui() -> (HWND, mpsc::Sender<()>, std::thread::JoinHandle<Vec<(u32, bool)>>) {
         use std::time::{Duration, Instant};
-        fn call(message: u32, uid: u32, hicon: HICON) -> ShellTrayData {
-            let mut d: ShellTrayData = unsafe { std::mem::zeroed() };
-            (d.signature, d.message) = (TRAY_SIGNATURE, message);
-            (d.nid.hwnd, d.nid.uid, d.nid.flags, d.nid.hicon) = (0x7fff_fff0, uid, NIF_ICON, hicon.0 as usize as u32);
-            d
-        }
         let (tx, rx) = mpsc::channel::<isize>();
         let (free_tx, free) = mpsc::channel::<()>();
         let ui = std::thread::spawn(move || unsafe {
@@ -1628,7 +1668,33 @@ mod tests {
             let _ = DestroyWindow(core);
             icons
         });
-        let core = HWND(rx.recv().unwrap() as *mut _);
+        (HWND(rx.recv().unwrap() as *mut _), free_tx, ui)
+    }
+
+    #[test]
+    fn every_app_that_changes_an_unknown_icon_is_told_so_when_several_do_at_once() {
+        let _one = ONE_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let (core, free, ui) = busy_ui();
+        // as at the start, when all apps are asked for their icons while the bars are being made
+        let at = core.0 as isize;
+        let apps: Vec<_> = [11, 12, 13]
+            .map(|uid| std::thread::spawn(move || give_to_core(HWND(at as *mut _), icon_call(NIM_MODIFY, uid, HICON::default()), 2000)))
+            .into();
+        while calls().waiting.len() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        free.send(()).unwrap();
+        // (an app told that its icon is known does not add it, and it is missing)
+        let unknown: Vec<bool> = apps.into_iter().map(|a| a.join().unwrap()).collect();
+        assert_eq!(unknown, [true, true, true]);
+        ui.join().unwrap();
+    }
+
+    #[test]
+    fn icon_calls_made_while_the_ui_is_busy_are_applied_when_it_is_free() {
+        let _one = ONE_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let (core, free_tx, ui) = busy_ui();
+        let call = icon_call;
         // the app may destroy its icon as soon as its call returns
         let icon = unsafe { CopyIcon(LoadIconW(None, IDI_WARNING).unwrap()).unwrap() };
         assert!(!give_to_core(core, call(NIM_ADD, 1, icon), 50));
