@@ -135,6 +135,37 @@ fn set_shortcut(path: &std::path::Path, enable: bool) -> bool {
 mod tests {
     use super::*;
 
+    /// What Explorer (Properties > Details), the Task Manager and the installer's users read in the program.
+    #[test]
+    fn the_program_says_its_name_and_its_version() {
+        use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(crate::apps::file_description(&exe.to_string_lossy()).as_deref(), Some("Glasspier"));
+        unsafe {
+            let path = HSTRING::from(exe.as_path());
+            let mut data = vec![0u32; (GetFileVersionInfoSizeW(&path, None) as usize).div_ceil(4)];
+            GetFileVersionInfoW(&path, None, data.len() as u32 * 4, data.as_mut_ptr() as *mut _).unwrap();
+            let read = |what: &str| {
+                let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+                assert!(VerQueryValueW(data.as_ptr() as *const _, &HSTRING::from(what), &mut p, &mut len).as_bool(), "no {what}");
+                (p, len as usize)
+            };
+            let text = |name: &str| {
+                let (p, len) = read(&format!("\\StringFileInfo\\040904b0\\{name}"));
+                crate::util::from_wide(std::slice::from_raw_parts(p as *const u16, len))
+            };
+            assert_eq!(text("ProductName"), "Glasspier");
+            assert_eq!(text("OriginalFilename"), "glasspier.exe");
+            assert_eq!(text("FileVersion"), env!("CARGO_PKG_VERSION"));
+            assert_eq!(text("ProductVersion"), env!("CARGO_PKG_VERSION"));
+            assert!(text("LegalCopyright").contains("Glasspier contributors"));
+            let v = *(read("\\").0 as *const VS_FIXEDFILEINFO);
+            let numbers = [v.dwFileVersionMS >> 16, v.dwFileVersionMS & 0xffff, v.dwFileVersionLS >> 16].map(|n| n.to_string()).join(".");
+            assert_eq!(numbers, env!("CARGO_PKG_VERSION"));
+            assert_eq!((v.dwProductVersionMS, v.dwProductVersionLS), (v.dwFileVersionMS, v.dwFileVersionLS));
+        }
+    }
+
     #[test]
     fn renders_non_empty_icon_at_standard_sizes() {
         for sz in [16u32, 32, 64] {

@@ -1,5 +1,5 @@
-//! Embeds Glasspier's multi-resolution application icon into `glasspier.exe` as a
-//! standard Win32 `.res` file (pure Rust). The artwork comes from `src/icon_art.rs`, the same
+//! Embeds Glasspier's multi-resolution application icon, its name and its version into
+//! `glasspier.exe` as a standard Win32 `.res` file (pure Rust). The artwork comes from `src/icon_art.rs`, the same
 //! code the app uses at runtime, so the exe icon and the in-app icon always match.
 
 use std::env;
@@ -12,6 +12,7 @@ mod icon_art;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/icon_art.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os != "windows" || target_env != "msvc" {
@@ -118,5 +119,65 @@ fn build_res_file(icons: &[(u32, Vec<u8>)]) -> Vec<u8> {
         grp.extend_from_slice(&((idx + 1) as u16).to_le_bytes()); // nID
     }
     push_res_entry(&mut res, 14, 1, &grp);
+
+    // RT_VERSION = 16 (ID 1)
+    push_res_entry(&mut res, 16, 1, &version_info());
     res
+}
+
+/// A block of a version resource: its length, its value's length (in characters when it is `text`,
+/// else in bytes), its name, its value and the blocks in it, each starting at a multiple of 4.
+fn version_block(name: &str, text: bool, value: &[u8], inside: &[Vec<u8>]) -> Vec<u8> {
+    let pad = |b: &mut Vec<u8>| b.resize(b.len().next_multiple_of(4), 0);
+    let mut block = vec![0u8; 2];
+    block.extend_from_slice(&((if text { value.len() / 2 } else { value.len() }) as u16).to_le_bytes());
+    block.extend_from_slice(&(text as u16).to_le_bytes());
+    block.extend(utf16z(name));
+    pad(&mut block);
+    block.extend_from_slice(value);
+    for b in inside {
+        pad(&mut block);
+        block.extend_from_slice(b);
+    }
+    let len = (block.len() as u16).to_le_bytes();
+    block[..2].copy_from_slice(&len);
+    block
+}
+
+fn utf16z(s: &str) -> Vec<u8> {
+    s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+/// VS_VERSIONINFO: what Explorer (Properties > Details) and the Task Manager show of the program.
+fn version_info() -> Vec<u8> {
+    let part = |name: &str| env::var(format!("CARGO_PKG_VERSION_{name}")).ok().and_then(|v| v.parse::<u32>().ok()).expect("a version");
+    let (high, low) = (part("MAJOR") << 16 | part("MINOR"), part("PATCH") << 16);
+    // VS_FIXEDFILEINFO: signature, structure version, file version, product version, flags mask, flags,
+    // VOS_NT_WINDOWS32, VFT_APP, subtype, date
+    let fixed: Vec<u8> =
+        [0xFEEF04BD, 0x10000, high, low, high, low, 0x3F, 0, 0x40004, 1, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+    let version = env::var("CARGO_PKG_VERSION").expect("a version");
+    let strings = [
+        ("CompanyName", "Glasspier contributors"),
+        ("FileDescription", "Glasspier"), // (the name the Task Manager shows)
+        ("FileVersion", &version),
+        ("InternalName", "glasspier"),
+        ("LegalCopyright", "\u{a9} 2026 Glasspier contributors. MIT License."),
+        ("OriginalFilename", "glasspier.exe"),
+        ("ProductName", "Glasspier"),
+        ("ProductVersion", &version),
+    ]
+    .map(|(name, value)| version_block(name, true, &utf16z(value), &[]));
+    // US English, Unicode
+    let table = version_block("040904b0", true, &[], &strings);
+    let translation: Vec<u8> = [0x0409u16, 0x04B0].into_iter().flat_map(u16::to_le_bytes).collect();
+    version_block(
+        "VS_VERSION_INFO",
+        false,
+        &fixed,
+        &[
+            version_block("StringFileInfo", true, &[], &[table]),
+            version_block("VarFileInfo", true, &[], &[version_block("Translation", false, &translation, &[])]),
+        ],
+    )
 }
