@@ -11,6 +11,7 @@ p { font-size: 22px; line-height: 1.42; font-weight: 400; opacity: .9; margin-to
 .top { left: 0; right: 0; top: 54px; text-align: center }
 .top h1 { font-size: 54px } .top p { margin-top: 12px; font-size: 21px }
 .work-words { bottom: 230px }
+.top.low { top: 290px }
 .shade { position: absolute; inset: 0 }
 .side ~ .shade, .shade.left { background: linear-gradient(90deg, #0009, #0005 42%, #0000 64%) }
 .work { position: absolute; bottom: 0; left: 50%; transform: translateX(-50%) scale(1.22); transform-origin: 50% 100% }
@@ -40,6 +41,8 @@ const T = {
     vi: ['Nhìn là thấy mọi cửa sổ.', 'Rê chuột để xem trước, y như taskbar Windows. Bấm để chuyển, chuột giữa để đóng.'] },
   menu: { work: 1, en: ['It works like your taskbar.', 'Right-click for recent files. Unread badges and download progress show right on the icons.'],
     vi: ['Quen tay như taskbar.', 'Chuột phải là ra tệp vừa mở. Số tin chưa đọc và tiến trình tải hiện ngay trên icon.'] },
+  tray: { en: ['Every tray icon, one glance away.', 'Your tray icons sit on the bar, one click to use. The rest wait behind the arrow; drag to arrange them.'],
+    vi: ['Đủ icon khay như Windows.', 'Icon khay hiện ngay trên thanh, bấm là dùng. Phần còn lại nằm sau mũi tên, kéo để sắp xếp.'] },
   wireless: { en: ['Join. Connect. Done.', 'Type the Wi-Fi password right there. Link your headphones with one click.'],
     vi: ['Bấm là kết nối.', 'Nhập mật khẩu Wi-Fi ngay tại chỗ. Nối tai nghe chỉ với một cú bấm.'] },
   sound: { en: ['Every app at its own volume.', 'Switch the output, tune each app, and see how long the battery will last.'],
@@ -73,9 +76,10 @@ if (pic === 'hero' || pic === 'social') {
 } else {
   const t = T[pic], w = t[lang];
   if (pic === 'preview' || pic === 'menu') h = work(t);
+  else if (pic === 'tray') { document.body.style.height = '460px'; h = img('wall-tray') + `<div class="shade" style="background:linear-gradient(#0000 30%, #0007)"></div>` + img('tray-' + lang, 'height:auto;bottom:auto'); }
   else if (pic === 'languages') { document.body.style.height = '600px'; h = img('wall-languages') + [0, 1, 2, 3].map(i => img('language-' + i)).join(''); }
   else h = img('wall-' + pic) + (t.side ? '<div class="shade left"></div>' : '') + img(pic + '-' + lang);
-  h += `<div class="words ${t.work ? 'side work-words' : t.side ? 'side' : 'top'}"><h1>${w[0]}</h1><p>${w[1]}</p></div>`;
+  h += `<div class="words ${pic === 'tray' ? 'top low' : t.work ? 'side work-words' : t.side ? 'side' : 'top'}"><h1>${w[0]}</h1><p>${w[1]}</p></div>`;
 }
 document.body.innerHTML = h;
 </script>

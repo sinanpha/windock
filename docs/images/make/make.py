@@ -51,7 +51,7 @@ def main(tmp):
 def compose(tmp, only=()):
     jobs = [('social', 'en', 1280, 640, 1280)]
     for lang in ('en', 'vi'):
-        jobs += [('hero', lang, 1440, 900, 2400)] + [(p, lang, 1120, 740, 2000) for p in ('preview', 'menu', 'controls', 'notices', 'wireless', 'sound')] + [('languages', lang, 1120, 600, 2000)]
+        jobs += [('hero', lang, 1440, 900, 2400)] + [(p, lang, 1120, 740, 2000) for p in ('preview', 'menu', 'controls', 'notices', 'wireless', 'sound')] + [('tray', lang, 1120, 460, 2000), ('languages', lang, 1120, 600, 2000)]
     with ThreadPoolExecutor(4) as pool:
         all_ = [pool.submit(shoot, tmp, *j) for j in jobs if not only or j[0] in only]
         if not only or 'dock' in only:

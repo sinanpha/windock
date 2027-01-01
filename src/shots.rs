@@ -154,6 +154,25 @@ fn model(page: Page, w: &Words) -> Model {
     }
 }
 
+/// The bar close up, `BAR` points wide and as large as the picture needs it, over its open drawer.
+const BAR: i32 = 620;
+
+fn tray_open(cfg: &Config, screen: &crate::util::Monitor, w: &Words, clock: &str, out: String) {
+    let s = 2240.0 / BAR as f32;
+    let near = crate::util::Monitor { scale: s, ..screen.clone() };
+    let large = |ids: &[&str]| -> Vec<_> { ids.iter().filter_map(|id| icon(&store(id)).map(|i| i.large.clone())).collect() };
+    let drawer = large(&["Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI", "Microsoft.WindowsAlarms_8wekyb3d8bbwe!App", "Microsoft.PowerToysWin32", "Microsoft.YourPhone_8wekyb3d8bbwe!App", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "MSTeams_8wekyb3d8bbwe!MSTeams", "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows", "Microsoft.ScreenSketch_8wekyb3d8bbwe!App", "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App", "Microsoft.Paint_8wekyb3d8bbwe!App"]);
+    let mut on_bar = large(&["com.squirrel.slack.slack", "Telegram.TelegramDesktop", "com.vng.zalo"]);
+    on_bar.extend(icon("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Google Drive.lnk").map(|i| i.large.clone()));
+    let popup = crate::tray_overflow::picture(Some(&drawer), 1, s).unwrap();
+    let (bar, x) = crate::menubar::picture(cfg, &near, BAR, ("Word", w.files[0]), &on_bar, clock, None);
+    crate::tray_overflow::picture(None, 0, s);
+    let mut pm = Pixmap::new(bar.width(), bar.height() + popup.height() + (60.0 * S) as u32).unwrap();
+    pm.draw_pixmap(0, 0, bar.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    put(&mut pm, &popup, (x - popup.width() as f32 / 2.0).round() / S, (bar.height() as f32 + 6.0 * s).round() / S);
+    pm.save_png(out).unwrap();
+}
+
 /// A window at its place, with round corners and a shadow as Windows gives them.
 fn put(desk: &mut Pixmap, window: &Pixmap, x: f32, y: f32) {
     let (w, h) = (window.width() as f32, window.height() as f32);
@@ -292,13 +311,14 @@ fn parts() {
     for (lang, w, clock) in [("en", &EN, "Fri 15 Jan  9:41 AM"), ("vi", &VI, "T6 15 Thg1  9:41")] {
         crate::i18n::init(lang);
         crate::dock::picture(&cfg, &screen, &apps, 5.0, 1.0, true).0.save_png(format!("{dir}/dock-{lang}.png")).unwrap();
-        crate::menubar::picture(&cfg, &screen, 1440, ("WinDock", ""), &tray, clock, Some(Page::Controls)).save_png(format!("{dir}/bar-{lang}.png")).unwrap();
+        crate::menubar::picture(&cfg, &screen, 1440, ("WinDock", ""), &tray, clock, Some(Page::Controls)).0.save_png(format!("{dir}/bar-{lang}.png")).unwrap();
         let window = crate::settings::picture((930.0, 700.0), S, lang);
         let mut desk = wall("hero");
         put(&mut desk, &window, 30.0, 60.0);
         desk.save_png(format!("{dir}/desk-{lang}.png")).unwrap();
 
         let to = |name: &str| format!("{dir}/{name}-{lang}.png");
+        tray_open(&cfg, &screen, w, clock, to("tray"));
         let (x, y) = at_work(&cfg, &screen, &apps, w, to);
         std::fs::write(format!("{dir}/places-{lang}.js"), format!("var PREVIEW = [{x}, {y}];")).unwrap();
         scene(&to("hero"), &desk, 1.0, &[(980.0, 32.0, model(Page::Controls, w))]);

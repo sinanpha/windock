@@ -6,12 +6,15 @@
 
 ![Dock phóng to icon dưới con trỏ chuột](docs/images/dock.webp)
 
-**Nhìn như Dock, dùng như taskbar Windows.** Rê chuột lên app để xem trước từng cửa sổ, chuột phải để mở lại tệp vừa dùng, số tin chưa đọc và tiến trình tải hiện ngay trên icon.
+**Nhìn như Dock, dùng như taskbar Windows.** Rê chuột lên app để xem trước từng cửa sổ, chuột phải để mở lại tệp vừa dùng, số tin chưa đọc và tiến trình tải hiện ngay trên icon. Icon khay hệ thống cũng có đủ trên Menu Bar.
 
 <table>
 <tr>
 <td width="50%"><img src="docs/images/preview-vi.jpg" alt="Xem trước các cửa sổ của app ngay trên Dock, như taskbar Windows 11"></td>
 <td width="50%"><img src="docs/images/menu-vi.jpg" alt="Menu chuột phải có tệp gần đây; badge và tiến trình tải trên icon"></td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/images/tray-vi.jpg" alt="Icon khay hệ thống trên Menu Bar, ngăn icon ẩn đang mở, như taskbar Windows 11"></td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/images/controls-vi.jpg" alt="Bảng điều khiển: Wi-Fi, Bluetooth, nhạc, độ sáng, âm thanh"></td>

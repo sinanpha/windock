@@ -22,12 +22,15 @@ Free, open source, native Rust, about 20 MB of RAM.
 
 ![The WinDock Dock on Windows 11, magnifying the icons under the mouse](docs/images/dock.webp)
 
-**Looks like a Dock, works like the taskbar you know.** Hover over an app for live previews of its windows, right-click for its recent files, and see unread badges and download progress on the icons.
+**Looks like a Dock, works like the taskbar you know.** Hover over an app for live previews of its windows, right-click for its recent files, and see unread badges and download progress on the icons. Your tray icons are all there too, on the Menu Bar.
 
 <table>
 <tr>
 <td width="50%"><img src="docs/images/preview.jpg" alt="Live previews of an app's windows over the Dock, as on the Windows 11 taskbar"></td>
 <td width="50%"><img src="docs/images/menu.jpg" alt="Recent files in an app's right-click menu, with unread badges and download progress on the Dock"></td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/images/tray.jpg" alt="System tray icons on WinDock's Menu Bar with the overflow drawer open, as on the Windows 11 taskbar"></td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/images/controls.jpg" alt="WinDock's control panel on Windows 11: Wi-Fi, Bluetooth, music, brightness and sound"></td>

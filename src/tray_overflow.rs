@@ -134,30 +134,7 @@ fn ensure() {
         };
         let acrylic = gfx::style_popup_acrylic(hwnd, Some(theme::FLYOUT_BORDER_RGB));
         POPUP.with(|p| {
-            *p.borrow_mut() = Some(OverflowPopup {
-                hwnd,
-                acrylic,
-                visible: false,
-                items: vec![],
-                anchor_x: 0,
-                top: 0,
-                toggle_rect: RECT::default(),
-                scale: 1.0,
-                x: 0,
-                y: 0,
-                w: 10,
-                h: 10,
-                cols: 1,
-                cell: 38.0,
-                pad: 6.0,
-                hover: None,
-                pressed: None,
-                drag: None,
-                tracking: false,
-                was_btn_down: false,
-                fg_at_open: HWND::default(),
-                pm: None,
-            });
+            *p.borrow_mut() = Some(OverflowPopup::new(hwnd, acrylic));
         });
     }
 }
@@ -202,7 +179,59 @@ pub fn hide() {
     with(|p| p.hide());
 }
 
+/// The drawer with these icons, the mouse over the one numbered `hover`. Bars drawn until `None` is
+/// asked for show it open.
+#[cfg(test)]
+pub(crate) fn picture(icons: Option<&[Rc<Pixmap>]>, hover: usize, scale: f32) -> Option<Pixmap> {
+    let mut p = OverflowPopup::new(HWND::default(), false);
+    let pm = icons.map(|icons| {
+        p.items = icons.iter().map(|i| (TrayKey { hwnd: 0, uid: 0, guid: None }, Some(i.clone()), String::new())).collect();
+        (p.scale, p.hover, p.visible) = (scale, Some(hover), true);
+        p.lay_out();
+        p.render();
+        p.pm.take().unwrap()
+    });
+    POPUP.with(|c| *c.borrow_mut() = pm.is_some().then_some(p));
+    pm
+}
+
 impl OverflowPopup {
+    fn new(hwnd: HWND, acrylic: bool) -> Self {
+        OverflowPopup {
+            hwnd,
+            acrylic,
+            visible: false,
+            items: vec![],
+            anchor_x: 0,
+            top: 0,
+            toggle_rect: RECT::default(),
+            scale: 1.0,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            cols: 1,
+            cell: 38.0,
+            pad: 6.0,
+            hover: None,
+            pressed: None,
+            drag: None,
+            tracking: false,
+            was_btn_down: false,
+            fg_at_open: HWND::default(),
+            pm: None,
+        }
+    }
+
+    fn lay_out(&mut self) {
+        let (cols, _, cell, pad, w, h) = grid_metrics(self.items.len(), self.scale);
+        self.cols = cols;
+        self.cell = cell;
+        self.pad = pad;
+        self.w = w;
+        self.h = h;
+    }
+
     /// New icon list while open: keep the hover / press and the open-time state, so a tray
     /// icon changing (a tooltip, a new icon) does not drop what the cursor is on.
     fn update(&mut self, items: Vec<(TrayKey, Option<Rc<Pixmap>>, String)>) {
@@ -225,12 +254,8 @@ impl OverflowPopup {
         self.hover = None;
         self.pressed = None;
         self.drag = None;
-        let (cols, _, cell, pad, w, h) = grid_metrics(self.items.len(), self.scale);
-        self.cols = cols;
-        self.cell = cell;
-        self.pad = pad;
-        self.w = w;
-        self.h = h;
+        self.lay_out();
+        let (w, h) = (self.w, self.h);
         let (mon, _) = util::monitor_at(POINT { x: self.anchor_x, y: self.top });
         let margin = (8.0 * self.scale).round() as i32;
         self.x = (self.anchor_x - w / 2).clamp(mon.left + margin, (mon.right - w - margin).max(mon.left + margin));

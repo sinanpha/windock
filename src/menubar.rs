@@ -414,10 +414,13 @@ fn clock_text(cfg: &Config) -> String {
 }
 
 /// The bar with this app in front and these tray icons, `open` as if a panel hung from that button.
+/// Also where the middle of the drawer's arrow is.
 #[cfg(test)]
-pub(crate) fn picture(cfg: &Config, m: &util::Monitor, width: i32, app: (&str, &str), tray: &[Rc<Pixmap>], clock: &str, open: Option<crate::panel_ui::Page>) -> Pixmap {
+pub(crate) fn picture(cfg: &Config, m: &util::Monitor, width: i32, app: (&str, &str), tray: &[Rc<Pixmap>], clock: &str, open: Option<crate::panel_ui::Page>) -> (Pixmap, f32) {
     let mut b = MenuBar::new(HWND::default(), m, cfg);
     b.update_metrics();
+    b.scale = m.scale;
+    b.h = (cfg.menubar_height * b.scale).round() as i32;
     b.w = (width as f32 * b.scale) as i32;
     (b.app_name, b.title, b.clock) = (app.0.into(), app.1.into(), clock.into());
     b.tray = tray.iter().enumerate().map(|(i, p)| (TrayKey { hwnd: i as u32 + 1, uid: 0, guid: None }, Some(p.clone()), String::new())).collect();
@@ -425,7 +428,8 @@ pub(crate) fn picture(cfg: &Config, m: &util::Monitor, width: i32, app: (&str, &
     b.sys = Status { battery: Some((82, false)), battery_secs: None, volume: Some((0.5, false)), net: Net::Wifi };
     b.hover = [Hit::Clock, Hit::Controls, Hit::Network, Hit::Battery].into_iter().find(|h| open.is_some() && panel_page(*h) == open);
     b.render();
-    b.canvas.picture()
+    let (x0, x1) = b.hit_range(Hit::TrayOverflow).unwrap_or_default();
+    (b.canvas.picture(), (x0 + x1) / 2.0)
 }
 
 impl MenuBar {
