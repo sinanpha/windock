@@ -33,6 +33,8 @@ OutputDir=..\target\dist
 OutputBaseFilename=Glasspier-Setup-{#AppVersion}
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
+; What WinDock's setup noted for uninstalling would run windock.exe, which is gone: an error message.
+UninstallLogMode=overwrite
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -54,6 +56,10 @@ ko.RemoveSettings=Glasspier 설정(고정된 앱, 트레이 배치)도 삭제할
 
 [Tasks]
 Name: "autostart"; Description: "{cm:AutoStart}"
+
+[Dirs]
+; (noted anew by every update, when the folder is there already)
+Name: "{app}"; Flags: uninsalwaysuninstall
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
