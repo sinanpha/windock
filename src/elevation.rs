@@ -1,8 +1,8 @@
-//! Running WinDock as administrator, and starting WinDock with Windows.
+//! Running Glasspier as administrator, and starting Glasspier with Windows.
 //!
 //! Apps that run as administrator (PowerToys, …) only re-register their tray icons with a
 //! tray that is elevated too: Windows (UIPI) drops the `TaskbarCreated` broadcast a normal
-//! process sends them. So WinDock can optionally run elevated. In that mode it must:
+//! process sends them. So Glasspier can optionally run elevated. In that mode it must:
 //! * let normal apps reach its windows (`ChangeWindowMessageFilterEx`), and
 //! * start apps through Explorer so they do not inherit the administrator token.
 
@@ -196,7 +196,7 @@ pub fn shell_execute_as_user_async(verb: String, path: String, args: Option<Stri
     let _ = launcher_tx().send(LaunchJob::Exec { verb, path, args });
 }
 
-/// CLI flags forwarded when WinDock restarts or relaunches elevated.
+/// CLI flags forwarded when Glasspier restarts or relaunches elevated.
 pub fn build_relaunch_args(standby: bool, settings: bool, keep_taskbar: bool) -> Vec<String> {
     let mut args = vec!["--restart".to_string()];
     if standby {
@@ -211,7 +211,7 @@ pub fn build_relaunch_args(standby: bool, settings: bool, keep_taskbar: bool) ->
     args
 }
 
-/// Restart WinDock as administrator (asks for UAC consent), preserving runtime flags.
+/// Restart Glasspier as administrator (asks for UAC consent), preserving runtime flags.
 pub fn relaunch_elevated_with(standby: bool, settings: bool, keep_taskbar: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = wide(&exe.to_string_lossy());
@@ -222,7 +222,7 @@ pub fn relaunch_elevated_with(standby: bool, settings: bool, keep_taskbar: bool)
     r.0 as isize > 32
 }
 
-/// Restart WinDock as administrator (asks for UAC consent). Returns false if refused.
+/// Restart Glasspier as administrator (asks for UAC consent). Returns false if refused.
 pub fn relaunch_elevated() -> bool {
     relaunch_elevated_with(!crate::host::is_active(), crate::settings::is_open(), crate::host::keep_taskbar())
 }
@@ -239,8 +239,11 @@ pub enum Autostart {
 }
 
 const RUN_KEY: PCWSTR = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE: PCWSTR = windows::core::w!("WinDock");
-const TASK: &str = "WinDock";
+const APPROVED_KEY: PCWSTR = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+const VALUE: PCWSTR = windows::core::w!("Glasspier");
+const TASK: &str = "Glasspier";
+/// The task of WinDock, as Glasspier was called until 0.1.7.
+const OLD_TASK: &str = "WinDock";
 
 fn exe_path() -> String {
     std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
@@ -250,9 +253,9 @@ fn run_key_set() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE, RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
-fn task_exists() -> bool {
+fn task_exists(name: &str) -> bool {
     std::process::Command::new("schtasks.exe")
-        .args(["/Query", "/TN", TASK])
+        .args(["/Query", "/TN", name])
         .creation_flags_no_window()
         .output()
         .map(|o| o.status.success())
@@ -269,7 +272,7 @@ pub fn autostart_fast() -> Autostart {
 }
 
 pub fn autostart() -> Autostart {
-    if task_exists() {
+    if task_exists(TASK) || task_exists(OLD_TASK) {
         Autostart::Admin
     } else if run_key_set() {
         Autostart::Normal
@@ -303,7 +306,7 @@ fn task_xml() -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>WinDock (Dock + Menu Bar)</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Glasspier (Dock + Menu Bar)</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
@@ -358,35 +361,59 @@ fn schtasks(args: &str) -> bool {
     }
 }
 
-/// Change how WinDock starts with Windows. Returns false if the change failed or was refused.
+/// Put the task that starts us as administrator in place (UAC prompt when we are not already).
+fn create_task() -> bool {
+    let path = crate::config::dir().join("glasspier-task.xml");
+    let _ = std::fs::create_dir_all(crate::config::dir());
+    // schtasks wants UTF-16 for an XML that declares encoding="UTF-16"
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in task_xml().encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    if std::fs::write(&path, bytes).is_err() {
+        return false;
+    }
+    let ok = schtasks(&format!("/Create /TN {TASK} /XML \"{}\" /F", path.display()));
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+fn delete_task(name: &str) -> bool {
+    schtasks(&format!("/Delete /TN {name} /F"))
+}
+
+/// The task of WinDock becomes ours. Slow (it runs `schtasks`). True if ours is there.
+pub fn take_over_task() -> bool {
+    crate::moved::task(task_exists(OLD_TASK), task_exists(TASK), is_elevated(), create_task, || delete_task(OLD_TASK))
+}
+
+/// Start with Windows as WinDock did.
+pub fn take_over_from_windock() {
+    crate::moved::run_value(RUN_KEY, APPROVED_KEY, &exe_path());
+    if is_elevated() {
+        std::thread::spawn(take_over_task);
+    }
+}
+
+/// Change how Glasspier starts with Windows. Returns false if the change failed or was refused.
 pub fn set_autostart(mode: Autostart) -> bool {
     let current = autostart();
-    if current == mode {
+    if current == mode && (mode != Autostart::Admin || task_exists(TASK)) {
         return true;
     }
     match mode {
         Autostart::Off | Autostart::Normal => {
-            if current == Autostart::Admin && !schtasks(&format!("/Delete /TN {TASK} /F")) {
+            if ![TASK, OLD_TASK].into_iter().filter(|t| task_exists(t)).all(delete_task) {
                 return false;
             }
             set_run_key(mode == Autostart::Normal);
             true
         }
         Autostart::Admin => {
-            let path = crate::config::dir().join("windock-task.xml");
-            let _ = std::fs::create_dir_all(crate::config::dir());
-            // schtasks wants UTF-16 for an XML that declares encoding="UTF-16"
-            let mut bytes = vec![0xFF, 0xFE];
-            for u in task_xml().encode_utf16() {
-                bytes.extend_from_slice(&u.to_le_bytes());
-            }
-            if std::fs::write(&path, bytes).is_err() {
-                return false;
-            }
-            let ok = schtasks(&format!("/Create /TN {TASK} /XML \"{}\" /F", path.display()));
-            let _ = std::fs::remove_file(&path);
+            let ok = create_task();
             if ok {
                 set_run_key(false);
+                take_over_task();
             }
             ok
         }

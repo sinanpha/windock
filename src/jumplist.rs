@@ -585,8 +585,8 @@ pub fn open(target: &Target, hwnd: HWND, app: &App) {
         match target {
             Target::Item(si, source) => open_document(si, *source, hwnd, app),
             Target::Link(link) => {
-                // A shortcut to a program: started through WinDock's launcher (off this thread,
-                // and with the user's normal rights when WinDock runs as administrator).
+                // A shortcut to a program: started through Glasspier's launcher (off this thread,
+                // and with the user's normal rights when Glasspier runs as administrator).
                 let mut path = [0u16; 260];
                 let mut args = [0u16; 1024];
                 let _ = link.GetPath(&mut path, std::ptr::null_mut(), 0);
@@ -623,7 +623,7 @@ unsafe fn open_document(si: &IShellItem, source: Source, hwnd: HWND, app: &App) 
             "Không tìm thấy “{}”.\n\nMục này có thể đã bị đổi tên, di chuyển hoặc xoá. Gỡ nó khỏi danh sách?",
             &[&name],
         ));
-        if MessageBoxW(Some(hwnd), &text, w!("WinDock"), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES {
+        if MessageBoxW(Some(hwnd), &text, w!("Glasspier"), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES {
             remove(si, source, app.id);
         }
         return;

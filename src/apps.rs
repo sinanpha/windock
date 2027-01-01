@@ -560,7 +560,7 @@ pub fn app_name(meta: &WinMeta) -> String {
     }
     let mut name = None;
     if meta.pid == std::process::id() {
-        name = Some("WinDock".to_string());
+        name = Some("Glasspier".to_string());
     }
     if let (None, Some((kind, p))) = (&name, browser_profile(meta)) {
         name = Some(kind.display_name(&p));
@@ -1028,7 +1028,7 @@ mod tests {
     fn a_window_without_a_shortcut_goes_by_what_it_says_about_its_app() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let r = Relaunch { command: r#""C:\x\go.exe" run"#.into(), name: "Go App".into(), icon: Some(r"C:\x\go.ico,0".into()) };
-        let m = WinMeta { relaunch: Some(r.clone()), ..meta(CHROME, Some("WinDockTest.NoShortcut")) };
+        let m = WinMeta { relaunch: Some(r.clone()), ..meta(CHROME, Some("GlasspierTest.NoShortcut")) };
         assert_eq!(app_name(&m), "Go App");
         let l = launch_for(&m).unwrap();
         assert_eq!((l.path.as_str(), l.args.as_deref()), (r"C:\x\go.exe", Some("run")));
@@ -1041,7 +1041,7 @@ mod tests {
     #[test]
     fn the_command_line_of_a_process_can_be_read() {
         let own = command_line(std::process::id());
-        assert!(own.to_lowercase().contains("windock"), "{own:?}");
+        assert!(own.to_lowercase().contains("glasspier"), "{own:?}");
         assert_eq!(command_line(u32::MAX), "");
     }
 
@@ -1189,7 +1189,7 @@ mod tests {
     #[test]
     fn a_script_pinned_with_a_variable_in_its_arguments_takes_its_window() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let file = std::env::temp_dir().join(format!("windock-test-{}.lnk", std::process::id()));
+        let file = std::env::temp_dir().join(format!("glasspier-test-{}.lnk", std::process::id()));
         unsafe {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
             link.SetPath(&HSTRING::from(PYW)).unwrap();

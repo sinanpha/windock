@@ -2,7 +2,7 @@
 //!
 //! The taskbar is switched to auto-hide (so it stops reserving screen space) and its
 //! windows are hidden. The original auto-hide state is written to disk first, so that
-//! even after a crash `windock --restore-taskbar` can put everything back.
+//! even after a crash `glasspier --restore-taskbar` can put everything back.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
@@ -137,7 +137,7 @@ pub fn enforce() {
     for h in taskbars() {
         unsafe {
             if IsWindowVisible(h).as_bool() {
-                // asynchronously: a hung Explorer must not freeze WinDock (checked again soon)
+                // asynchronously: a hung Explorer must not freeze Glasspier (checked again soon)
                 let _ = ShowWindowAsync(h, SW_HIDE);
                 reshown = true;
             }
@@ -150,7 +150,7 @@ pub fn enforce() {
     }
 }
 
-/// Whether WinDock is hiding the native taskbar.
+/// Whether Glasspier is hiding the native taskbar.
 pub fn is_hidden() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
@@ -184,7 +184,7 @@ pub fn top_strip(rects: &[RECT], mon: RECT) -> i32 {
 /// An app bar moved or the taskbar state changed: Windows turns auto-hide off when the
 /// taskbar is moved to another edge in Settings, after which the hidden taskbar reserves
 /// its strip again and pushes the Menu Bar's reserved area below it. Coalesced, since every
-/// WinDock bar gets the same notification.
+/// Glasspier bar gets the same notification.
 pub fn recheck() {
     use std::sync::Mutex;
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -249,7 +249,7 @@ fn show_all(state: isize) {
     }
 }
 
-/// After Explorer (re)starts — also at logon when WinDock was faster than Explorer — the new
+/// After Explorer (re)starts — also at logon when Glasspier was faster than Explorer — the new
 /// taskbar has neither auto-hide nor our hiding: apply both again.
 pub fn reapply() {
     if !ACTIVE.load(Ordering::Relaxed) {
@@ -267,7 +267,7 @@ pub fn autohide_now() {
     }
 }
 
-/// `windock --restore-taskbar`: recovery after a crash.
+/// `glasspier --restore-taskbar`: recovery after a crash.
 pub fn force_restore() {
     let original = std::fs::read_to_string(state_file())
         .ok()

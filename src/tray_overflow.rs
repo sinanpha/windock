@@ -111,7 +111,7 @@ fn ensure() {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("WinDock.TrayOverflow"),
-            w!("WinDock Tray Overflow"),
+            w!("Glasspier Tray Overflow"),
             WS_POPUP,
             0,
             0,
@@ -328,7 +328,7 @@ impl OverflowPopup {
     fn draw(&self, pm: &mut PixmapMut) {
         let (w, h) = (pm.width(), pm.height());
         let s = self.scale;
-        // Same surface as WinDock menus: shell-like #2C2C2C tint over Acrylic, solid fallback.
+        // Same surface as Glasspier menus: shell-like #2C2C2C tint over Acrylic, solid fallback.
         pm.fill(tiny_skia::Color::TRANSPARENT);
         let surface = if self.acrylic { theme::FLYOUT_TINT } else { theme::FLYOUT_SOLID };
         gfx::fill_rrect(pm, 0.0, 0.0, w as f32, h as f32, theme::RADIUS_OVERLAY * s, surface);

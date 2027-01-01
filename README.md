@@ -1,26 +1,28 @@
 <div align="center">
 
-<img src="docs/images/social-preview.png" alt="WinDock – a Dock and a Menu Bar for Windows 11" width="100%">
+<img src="docs/images/social-preview.png" alt="Glasspier: a Dock and a Menu Bar for Windows 11" width="100%">
 
-# WinDock: the Windows 11 taskbar, split into a Dock and a Menu Bar
+# Glasspier: a macOS-style Dock and Menu Bar for Windows 11
 
 **The look of macOS, the workings of Windows.** The taskbar becomes a Dock at the bottom and a Menu Bar at the top, with glass panels for Wi-Fi, Bluetooth, sound and notifications. Start, jump lists, live previews and your tray icons stay as they are.
 Free, open source, native Rust, about 20 MB of RAM.
 
-[![Latest release](https://img.shields.io/github/v/release/sinanpha/windock?label=download&color=2f81f7)](https://github.com/sinanpha/windock/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/sinanpha/windock/total?color=2f81f7)](https://github.com/sinanpha/windock/releases)
+<sub>Called WinDock until version 0.1.7.</sub>
+
+[![Latest release](https://img.shields.io/github/v/release/sinanpha/glasspier?label=download&color=2f81f7)](https://github.com/sinanpha/glasspier/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/sinanpha/glasspier/total?color=2f81f7)](https://github.com/sinanpha/glasspier/releases)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/made%20with-Rust-dea584?logo=rust)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![Languages](https://img.shields.io/badge/UI-English%20·%20Tiếng%20Việt%20·%20中文%20·%20한국어-6e7681)
 
-**[⬇ Download for Windows 11](https://github.com/sinanpha/windock/releases/latest)** · [Features](#features) · [Screenshots](#screenshots) · [FAQ](#faq) · [Tiếng Việt](README.vi.md)
+**[⬇ Download for Windows 11](https://github.com/sinanpha/glasspier/releases/latest)** · [Features](#features) · [Screenshots](#screenshots) · [FAQ](#faq) · [Tiếng Việt](README.vi.md)
 
 </div>
 
 ---
 
-![The WinDock Dock on Windows 11, magnifying the icons under the mouse](docs/images/dock.webp)
+![The Glasspier Dock on Windows 11, magnifying the icons under the mouse](docs/images/dock.webp)
 
 **Looks like a Dock, works like the taskbar you know.** Hover over an app for live previews of its windows, right-click for its recent files, and see unread badges and download progress on the icons. Your tray icons are all there too, on the Menu Bar.
 
@@ -30,10 +32,10 @@ Free, open source, native Rust, about 20 MB of RAM.
 <td width="50%"><img src="docs/images/menu.jpg" alt="Recent files in an app's right-click menu, with unread badges and download progress on the Dock"></td>
 </tr>
 <tr>
-<td colspan="2"><img src="docs/images/tray.jpg" alt="System tray icons on WinDock's Menu Bar with the overflow drawer open, as on the Windows 11 taskbar"></td>
+<td colspan="2"><img src="docs/images/tray.jpg" alt="System tray icons on Glasspier's Menu Bar with the overflow drawer open, as on the Windows 11 taskbar"></td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/images/controls.jpg" alt="WinDock's control panel on Windows 11: Wi-Fi, Bluetooth, music, brightness and sound"></td>
+<td width="50%"><img src="docs/images/controls.jpg" alt="Glasspier's control panel on Windows 11: Wi-Fi, Bluetooth, music, brightness and sound"></td>
 <td width="50%"><img src="docs/images/notices.jpg" alt="Windows notifications grouped by app, above a calendar"></td>
 </tr>
 <tr>
@@ -42,9 +44,9 @@ Free, open source, native Rust, about 20 MB of RAM.
 </tr>
 </table>
 
-## Why WinDock?
+## Why Glasspier?
 
-Most "Mac dock for Windows" projects put a picture of macOS over Windows, and leave you to find out what stopped working. WinDock takes the layout and keeps the rest.
+Most "Mac dock for Windows" projects put a picture of macOS over Windows, and leave you to find out what stopped working. Glasspier takes the layout and keeps the rest.
 
 **It is still Windows 11.**
 - The **Start button opens the real Windows 11 Start menu** (right-click for Win+X).
@@ -56,7 +58,7 @@ Most "Mac dock for Windows" projects put a picture of macOS over Windows, and le
 
 And it stays light:
 - **Native and tiny.** Pure Rust on the Win32 API, drawn with tiny-skia and DirectWrite. No WebView, no Electron, no .NET. About a 3 MB download and around 20 MB of RAM while running.
-- **Easy to undo.** Pause or quit WinDock and the original Windows taskbar comes straight back.
+- **Easy to undo.** Pause or quit Glasspier and the original Windows taskbar comes straight back.
 - **Four languages.** English, Tiếng Việt, 中文 (简体) and 한국어. English by default; pick another, or *Windows default*, in Settings › Overview › Language.
 
 ## Features
@@ -83,27 +85,27 @@ And it stays light:
 - **Full-screen aware**: both bars step aside for videos, games and presentations, and when the PC is locked.
 - **Reserves screen space**, so maximized windows never cover the Dock or the Menu Bar.
 - **Start with Windows**, as a standard user or as administrator through Task Scheduler (no UAC prompt), so the tray icons of elevated apps like PowerToys show up too.
-- **Survives Explorer restarts** and brings the taskbar back even after a crash (`windock.exe --restore-taskbar`).
+- **Survives Explorer restarts** and brings the taskbar back even after a crash (`glasspier.exe --restore-taskbar`).
 
 ## Screenshots
 
-![WinDock on Windows 11: the Dock, the Menu Bar, the control panel and the settings window](docs/images/hero.jpg)
+![Glasspier on Windows 11: the Dock, the Menu Bar, the control panel and the settings window](docs/images/hero.jpg)
 
-![WinDock's control panel in English, Vietnamese, Chinese and Korean](docs/images/languages.jpg)
+![Glasspier's control panel in English, Vietnamese, Chinese and Korean](docs/images/languages.jpg)
 
-<sub>Drawn by WinDock's own code with sample data (`docs/images/make`).</sub>
+<sub>Drawn by Glasspier's own code with sample data (`docs/images/make`).</sub>
 
 ## Download and install
 
-1. Download **`WinDock-Setup-0.1.7.exe`** from the [latest release](https://github.com/sinanpha/windock/releases/latest).
-2. Run it. It installs for your account only, with no administrator rights, into `%LOCALAPPDATA%\Programs\WinDock`.
-3. WinDock starts, hides the Windows taskbar and puts your pinned taskbar apps on the Dock.
+1. Download **`Glasspier-Setup-0.2.0.exe`** from the [latest release](https://github.com/sinanpha/glasspier/releases/latest).
+2. Run it. It installs for your account only, with no administrator rights, into `%LOCALAPPDATA%\Programs\Glasspier`.
+3. Glasspier starts, hides the Windows taskbar and puts your pinned taskbar apps on the Dock.
 
-Prefer no installer? Download **`WinDock-0.1.7-portable-x64.zip`**, unzip it anywhere and run `windock.exe`.
+Prefer no installer? Download **`Glasspier-0.2.0-portable-x64.zip`**, unzip it anywhere and run `glasspier.exe`.
 
 **Requirements:** Windows 11 (64-bit). Windows 10 is not supported.
 
-To uninstall, use **Settings › Apps › Installed apps › WinDock**. The taskbar comes back, and you can choose to keep or delete your settings.
+To uninstall, use **Settings › Apps › Installed apps › Glasspier**. The taskbar comes back, and you can choose to keep or delete your settings.
 
 ## Usage
 
@@ -112,42 +114,45 @@ To uninstall, use **Settings › Apps › Installed apps › WinDock**. The task
 | Click an icon | Open the app, switch to it, or minimize it if it is already in front |
 | Middle-click an icon | Open a new window |
 | Right-click an icon | Windows, jump list, *Keep in Dock*, run as administrator, quit |
-| Right-click the Dock or the Menu Bar | Task Manager, WinDock settings, restart, pause, quit |
+| Right-click the Dock or the Menu Bar | Task Manager, Glasspier settings, restart, pause, quit |
 | Scroll on the controls button (two switches) | Change the volume |
 
 ### Command line
 
 | Command | What it does |
 |---|---|
-| `windock.exe` | Start WinDock (if it is already running, open Settings) |
-| `windock.exe --settings` | Open the settings window |
-| `windock.exe --keep-taskbar` | Run without hiding the Windows taskbar |
-| `windock.exe --quit` | Quit the running WinDock and restore the taskbar |
-| `windock.exe --restore-taskbar` | Rescue: show the Windows taskbar again |
+| `glasspier.exe` | Start Glasspier (if it is already running, open Settings) |
+| `glasspier.exe --settings` | Open the settings window |
+| `glasspier.exe --keep-taskbar` | Run without hiding the Windows taskbar |
+| `glasspier.exe --quit` | Quit the running Glasspier and restore the taskbar |
+| `glasspier.exe --restore-taskbar` | Rescue: show the Windows taskbar again |
 
-Settings live in `%APPDATA%\WinDock\config.toml`. Every change made in the settings window applies at once.
+Settings live in `%APPDATA%\Glasspier\config.toml`. Every change made in the settings window applies at once.
 
 ## FAQ
 
-**Is WinDock a macOS theme for Windows?**
-No. It borrows the layout of the Dock, the Menu Bar and its panels, but what is in them is Windows 11: the Start menu, your notifications, networks and devices, jump lists and taskbar behavior. If you want a Mac-like layout without giving up how Windows works, that is what WinDock is for.
+**Is Glasspier a macOS theme for Windows?**
+No. It borrows the layout of the Dock, the Menu Bar and its panels, but what is in them is Windows 11: the Start menu, your notifications, networks and devices, jump lists and taskbar behavior. If you want a Mac-like layout without giving up how Windows works, that is what Glasspier is for.
 
 **How do I get a Mac-like dock on Windows 11?**
-Install WinDock. It turns the taskbar into a Dock at the bottom and a Menu Bar at the top, and you can switch it off at any time from its tray icon or with `windock.exe --quit`.
+Install Glasspier. It turns the taskbar into a Dock at the bottom and a Menu Bar at the top, and you can switch it off at any time from its tray icon or with `glasspier.exe --quit`.
 
-**Does WinDock modify Windows system files?**
-No. It only hides the taskbar window and registers its bars as app bars. It saves the taskbar's original state in `%APPDATA%\WinDock\taskbar_state.txt` and restores it when you pause or quit WinDock, and even after a crash.
+**Does Glasspier modify Windows system files?**
+No. It only hides the taskbar window and registers its bars as app bars. It saves the taskbar's original state in `%APPDATA%\Glasspier\taskbar_state.txt` and restores it when you pause or quit Glasspier, and even after a crash.
 
 **How do I get the normal taskbar back?**
-Right-click the Dock and choose *Pause* or *Quit*. If something goes wrong, run `windock.exe --restore-taskbar`.
+Right-click the Dock and choose *Pause* or *Quit*. If something goes wrong, run `glasspier.exe --restore-taskbar`.
 
 **Windows SmartScreen warns about the installer. Is it safe?**
 The installer is not code-signed yet, so SmartScreen shows "Windows protected your PC" for a new download. Click *More info › Run anyway*. The full source code is in this repository, and you can build the exe yourself (see below).
 
-**Is WinDock free?**
+**I have WinDock. How do I update?**
+Glasspier is the new name of WinDock. Run the Glasspier installer: it replaces WinDock and keeps your settings, your pinned apps and how it starts with Windows. (With the zip, quit WinDock first, then run `glasspier.exe`.)
+
+**Is Glasspier free?**
 Yes. It is free and open source under the MIT License, with no ads and no telemetry.
 
-**Which languages does WinDock support?**
+**Which languages does Glasspier support?**
 English, Vietnamese (Tiếng Việt), Simplified Chinese (中文) and Korean (한국어). English is the default. Change it under **Settings › Overview › Language**, where *Windows default* follows your Windows display language.
 
 **Does it work with several monitors?**
@@ -156,31 +161,31 @@ Yes. Each display gets its own Dock and Menu Bar, and they rebuild themselves wh
 ## Build from source
 
 ```powershell
-git clone https://github.com/sinanpha/windock.git
-cd windock
+git clone https://github.com/sinanpha/glasspier.git
+cd glasspier
 cargo build --release
-.\target\release\windock.exe
+.\target\release\glasspier.exe
 ```
 
-You need the Rust toolchain for `x86_64-pc-windows-msvc`. To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC.exe installer\windock.iss`; the output goes to `target\dist\`.
+You need the Rust toolchain for `x86_64-pc-windows-msvc`. To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC.exe installer\glasspier.iss`; the output goes to `target\dist\`.
 
-Debug helpers: set `WINDOCK_DUMP=<folder>` to save every frame as a PNG, and `WINDOCK_FAKE_CURSOR=x,y` to fake the pointer position for the Dock.
+Debug helpers: set `GLASSPIER_DUMP=<folder>` to save every frame as a PNG, and `GLASSPIER_FAKE_CURSOR=x,y` to fake the pointer position for the Dock.
 
 ## How it works
 
 - The Dock and the Menu Bar are layered windows (`WS_EX_LAYERED`) drawn with tiny-skia and shown with `UpdateLayeredWindow`, for per-pixel alpha and click-through transparency.
 - Text is drawn with DirectWrite (Segoe UI Variable and Segoe Fluent Icons, with system font fallback for Chinese and Korean).
-- WinDock creates its own `Shell_TrayWnd` to receive `Shell_NotifyIcon` messages and forwards them to Explorer, so tray icons, badges (`SetOverlayIcon`) and progress (`SetProgressValue`) reach both.
+- Glasspier creates its own `Shell_TrayWnd` to receive `Shell_NotifyIcon` messages and forwards them to Explorer, so tray icons, badges (`SetOverlayIcon`) and progress (`SetProgressValue`) reach both.
 - Live previews use `DwmRegisterThumbnail`; the bars register as app bars with `SHAppBarMessage`.
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. Please [open an issue](https://github.com/sinanpha/windock/issues) first for larger changes. Translations into more languages are especially welcome: every string is in `src/i18n.rs`.
+Bug reports, ideas and pull requests are welcome. Please [open an issue](https://github.com/sinanpha/glasspier/issues) first for larger changes. Translations into more languages are especially welcome: every string is in `src/i18n.rs`.
 
-If WinDock is useful to you, please ⭐ **star the repository**. It helps other people find it.
+If Glasspier is useful to you, please ⭐ **star the repository**. It helps other people find it.
 
 ## License
 
-WinDock is released under the [MIT License](LICENSE).
+Glasspier is released under the [MIT License](LICENSE).
 
 <sub>Keywords: Windows 11 taskbar replacement, dock for Windows 11, top menu bar for Windows, macOS-style dock for Windows, Rust Win32 app.</sub>

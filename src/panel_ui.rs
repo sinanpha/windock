@@ -1233,7 +1233,7 @@ fn notification_center(ui: &mut Ui, m: &Model) -> (f32, f32) {
     y += 42.0;
     match (&m.notices, list) {
         (None, _) => y = note(ui, y, tr("Đang đọc thông báo…"), None),
-        (_, None) => y = note(ui, y, tr("Windows chưa cho WinDock đọc thông báo"), Some((tr("Cho phép…"), Act::AskNotices))),
+        (_, None) => y = note(ui, y, tr("Windows chưa cho Glasspier đọc thông báo"), Some((tr("Cho phép…"), Act::AskNotices))),
         (_, Some(l)) if l.is_empty() => y = note(ui, y, tr("Không có thông báo mới"), None),
         (_, Some(l)) => {
             let groups = notices::by_app(l);
@@ -2015,11 +2015,11 @@ pub mod tests {
         assert!(wrap("", 5.0, 2, w).is_empty());
     }
 
-    /// By hand: every page over a colored background, into the file named by WINDOCK_SHEET.
+    /// By hand: every page over a colored background, into the file named by GLASSPIER_SHEET.
     #[test]
     #[ignore]
     fn sheet() {
-        let Ok(path) = std::env::var("WINDOCK_SHEET") else { return };
+        let Ok(path) = std::env::var("GLASSPIER_SHEET") else { return };
         crate::i18n::init("vi");
         let s = 1.6;
         let mut out = Pixmap::new(3040, 2280).unwrap();

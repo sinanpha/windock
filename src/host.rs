@@ -1,6 +1,6 @@
 //! Persistent hidden controller window (`WinDock.Host`) owning Active/Standby
 //! lifecycle, IPC routing (`--settings`, `--quit`), session shutdown, and
-//! WinDock's standby tray icon on Explorer's native taskbar.
+//! Glasspier's standby tray icon on Explorer's native taskbar.
 
 use crate::i18n::tr;
 use std::cell::Cell;
@@ -73,7 +73,7 @@ fn standby_nid(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: STANDBY_TRAY_UID,
         ..Default::default()
     };
-    let tip = tr("WinDock (Đang tạm tắt — bấm để mở)");
+    let tip = tr("Glasspier (Đang tạm tắt — bấm để mở)");
     for (i, u) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
         nid.szTip[i] = u;
     }
@@ -159,7 +159,7 @@ pub fn request_monitor_sync() {
 
 fn sync_monitors(hwnd: HWND) {
     if !is_active() {
-        return; // the bars are made for the monitors of the moment when WinDock is on again
+        return; // the bars are made for the monitors of the moment when Glasspier is on again
     }
     if crate::menu::dismiss() {
         // the menu belongs to a bar that may go: let its own message loop end first
@@ -193,7 +193,7 @@ pub fn init(keep_tb: bool, start_standby: bool) {
         if let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("WinDock.Host"),
-            w!("WinDock Host"),
+            w!("Glasspier Host"),
             WS_POPUP,
             0,
             0,
@@ -219,7 +219,7 @@ pub fn init(keep_tb: bool, start_standby: bool) {
     }
 }
 
-/// Switch live between Active (WinDock Dock + Menu Bar) and Standby (native Explorer taskbar).
+/// Switch live between Active (Glasspier Dock + Menu Bar) and Standby (native Explorer taskbar).
 pub fn set_active(enable: bool) {
     let Some(next) = next_transition(is_active(), enable) else {
         return;
@@ -234,7 +234,7 @@ pub fn set_active(enable: bool) {
     settings::refresh_lists();
 }
 
-/// Undo all WinDock system changes and destroy the host window on final process exit.
+/// Undo all Glasspier system changes and destroy the host window on final process exit.
 pub fn shutdown() {
     settings::close();
     remove_standby_tray();
@@ -251,8 +251,8 @@ fn standby_menu(hwnd: HWND) {
     let p = util::cursor_pos();
     let (_, scale) = util::monitor_at(p);
     let items = vec![
-        crate::menu::Entry::item(1, tr("Mở WinDock"), Some('\u{E713}')),
-        crate::menu::Entry::item(2, tr("Bật lại WinDock"), Some('\u{E768}')),
+        crate::menu::Entry::item(1, tr("Mở Glasspier"), Some('\u{E713}')),
+        crate::menu::Entry::item(2, tr("Bật lại Glasspier"), Some('\u{E768}')),
         crate::menu::Entry::Separator,
         crate::menu::Entry::danger_item(3, tr("Thoát hoàn toàn"), Some('\u{E7E8}')),
     ];

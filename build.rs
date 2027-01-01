@@ -1,4 +1,4 @@
-//! Embeds WinDock's multi-resolution application icon into `windock.exe` as a
+//! Embeds Glasspier's multi-resolution application icon into `glasspier.exe` as a
 //! standard Win32 `.res` file (pure Rust). The artwork comes from `src/icon_art.rs`, the same
 //! code the app uses at runtime, so the exe icon and the in-app icon always match.
 
@@ -26,9 +26,9 @@ fn main() {
     assert!(res.len() > 64 && &res[0..8] == &[0, 0, 0, 0, 32, 0, 0, 0]);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let res_path = out_dir.join("windock.res");
-    fs::write(&res_path, &res).expect("write windock.res");
-    println!("cargo:rustc-link-arg-bin=windock={}", res_path.display());
+    let res_path = out_dir.join("glasspier.res");
+    fs::write(&res_path, &res).expect("write glasspier.res");
+    println!("cargo:rustc-link-arg-bin=glasspier={}", res_path.display());
 }
 
 fn encode_icon_dib(size: u32) -> Vec<u8> {

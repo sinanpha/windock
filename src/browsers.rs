@@ -219,7 +219,7 @@ fn safe_file_name(s: &str) -> String {
     s.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect()
 }
 
-/// Write `<name>.lnk` in WinDock's Pins folder: `exe args`, with the given icon and
+/// Write `<name>.lnk` in Glasspier's Pins folder: `exe args`, with the given icon and
 /// AppUserModelID (so the dock can match the profile's windows to it). Returns its path.
 pub fn create_shortcut(name: &str, exe: &str, args: &str, icon: Option<&str>, aumid: &str) -> Option<String> {
     let dir = pins_dir();
@@ -251,7 +251,7 @@ pub fn create_shortcut(name: &str, exe: &str, args: &str, icon: Option<&str>, au
     Some(path.to_string_lossy().into_owned())
 }
 
-/// Remove a shortcut WinDock created itself (never touches the user's own shortcuts).
+/// Remove a shortcut Glasspier created itself (never touches the user's own shortcuts).
 pub fn delete_own_shortcut(path: &str) {
     let p = Path::new(path);
     if p.parent().map(|d| d == pins_dir()).unwrap_or(false) {

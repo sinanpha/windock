@@ -306,7 +306,7 @@ fn relays_explorer_restart(class: &str) -> bool {
 static LAST_EXPLORER_TRAY: AtomicIsize = AtomicIsize::new(0);
 
 /// Explorer restarted: its taskbar is a new window. Explorer's own TaskbarCreated cannot be
-/// relied on: it does not reach WinDock's windows while our tray comes first.
+/// relied on: it does not reach Glasspier's windows while our tray comes first.
 fn explorer_restarted(last: isize, now: isize) -> bool {
     last != 0 && now != 0 && now != last
 }
@@ -332,7 +332,7 @@ fn lend_first_place(ours_first: bool, explorer_answers: bool) -> bool {
     ours_first && explorer_answers
 }
 
-/// Run one of WinDock's own `SHAppBarMessage` calls with Explorer's taskbar found first, then
+/// Run one of Glasspier's own `SHAppBarMessage` calls with Explorer's taskbar found first, then
 /// take first place back at once (a few milliseconds).
 pub fn with_explorer_first<R>(call: impl FnOnce() -> R) -> R {
     let ours = fake_tray();
@@ -378,7 +378,7 @@ fn fake_tray() -> HWND {
 pub fn toggle_desktop() {
     const SHOW_DESKTOP_TOGGLE: usize = 407;
     // The window in front before the click: the Dock itself never should be, but some input
-    // tools activate it; then the last window in front other than WinDock's bars counts.
+    // tools activate it; then the last window in front other than Glasspier's bars counts.
     let mut fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() || util::is_own_window(fg) {
         fg = HWND(LAST_OUTSIDE_FG.load(Ordering::Relaxed) as *mut _);
@@ -415,7 +415,7 @@ pub fn toggle_desktop() {
 /// windows back; and that window while its focus is pending.
 static DESKTOP_PREV: AtomicIsize = AtomicIsize::new(0);
 static DESKTOP_FOCUS: AtomicIsize = AtomicIsize::new(0);
-/// The last foreground window that is not one of WinDock's bars.
+/// The last foreground window that is not one of Glasspier's bars.
 static LAST_OUTSIDE_FG: AtomicIsize = AtomicIsize::new(0);
 
 /// Called on every foreground change.
@@ -528,7 +528,7 @@ fn find_index(v: &[TrayIcon], nid: &NotifyIconData32) -> Option<usize> {
 
 fn dump_dir() -> Option<&'static str> {
     static DIR: OnceLock<Option<String>> = OnceLock::new();
-    DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref()
+    DIR.get_or_init(|| std::env::var("GLASSPIER_DUMP").ok()).as_deref()
 }
 
 fn is_hidden_exe(exe: &str) -> bool {
@@ -724,10 +724,10 @@ fn debug_log(dir: &str, d: &ShellTrayData) {
 
 /// Sync forwarding timeout for non-icon `WM_COPYDATA` (AppBar / tray rect queries).
 /// Healthy Explorer replies in <2ms; capping at 250ms prevents 3-second cross-process
-/// deadlocks (`App -> WinDock -> Explorer -> App`, e.g. Microsoft Edge closing).
+/// deadlocks (`App -> Glasspier -> Explorer -> App`, e.g. Microsoft Edge closing).
 const SYNC_FORWARD_TIMEOUT_MS: u32 = 250;
 
-/// `Shell_NotifyIcon` (`dwData == 1`) is already processed by WinDock; forwarding it
+/// `Shell_NotifyIcon` (`dwData == 1`) is already processed by Glasspier; forwarding it
 /// asynchronously to Explorer's hidden tray eliminates synchronous 3-way deadlocks while
 /// keeping Explorer's tray in sync.
 fn should_forward_copydata_async(dw_data: usize) -> bool {
@@ -1021,7 +1021,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SYSCOMMAND | WM_COMMAND | WM_HOTKEY => {
             // Forward SC_TASKLIST (Start menu) and shell hotkeys/commands to Explorer's real taskbar
-            // so WinDock's top-stacked Shell_TrayWnd never swallows Win-key or shell routing.
+            // so Glasspier's top-stacked Shell_TrayWnd never swallows Win-key or shell routing.
             if let Some(real) = explorer_tray() {
                 let _ = PostMessageW(Some(real), msg, wp, lp);
                 return LRESULT(0);
@@ -1094,7 +1094,7 @@ unsafe extern "system" fn taskband_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             _ => {}
         }
-        // Keep Explorer's hidden taskbar in sync, so it is right again when WinDock exits.
+        // Keep Explorer's hidden taskbar in sync, so it is right again when Glasspier exits.
         if let Some(real) = explorer_taskband() {
             if msg == TB_PROGRESS_VALUE || msg == TB_PROGRESS_STATE {
                 let _ = PostMessageW(Some(real), msg, wp, lp);
@@ -1137,7 +1137,7 @@ fn start_taskband(tray: HWND) {
 }
 
 /// Ask a window to re-send its taskbar state (overlay badge…) as it does when its
-/// taskbar button is created, so that WinDock learns badges set before it started.
+/// taskbar button is created, so that Glasspier learns badges set before it started.
 pub fn request_button_state(h: HWND) {
     if TASKBAND.load(Ordering::Relaxed) == 0 {
         return;
@@ -1206,7 +1206,7 @@ fn run_tray_thread(tx: mpsc::Sender<isize>, go: mpsc::Receiver<()>) {
             return;
         };
         FAKE_TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
-        // When WinDock runs as administrator, normal apps must still be able to reach us.
+        // When Glasspier runs as administrator, normal apps must still be able to reach us.
         crate::elevation::allow_messages(hwnd, &[WM_COPYDATA, WM_SYSCOMMAND, WM_COMMAND, WM_HOTKEY, crate::taskbar_created_msg()]);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(Some(hwnd), T_FIRST, 2000, None);
@@ -1643,7 +1643,7 @@ mod tests {
 
     #[test]
     fn an_explorer_restart_is_passed_on_to_the_dock_and_menu_bars() {
-        // an elevated WinDock's bars can miss Explorer's own TaskbarCreated
+        // an elevated Glasspier's bars can miss Explorer's own TaskbarCreated
         assert!(relays_explorer_restart("WinDock.Dock"));
         assert!(relays_explorer_restart("WinDock.MenuBar"));
         assert!(!relays_explorer_restart("WinDock.Preview"));
@@ -1660,7 +1660,7 @@ mod tests {
 
     #[test]
     fn our_own_app_bar_calls_wait_longer_for_explorer_than_other_apps() {
-        // an app's call is capped so App -> WinDock -> Explorer -> App never deadlocks for long;
+        // an app's call is capped so App -> Glasspier -> Explorer -> App never deadlocks for long;
         // our bars' own calls can wait for a busy, just restarted Explorer
         assert_eq!(forward_timeout_ms(false), SYNC_FORWARD_TIMEOUT_MS);
         assert_eq!(forward_timeout_ms(true), 3000);

@@ -252,7 +252,7 @@ fn ensure() {
         };
         RegisterClassExW(&wc);
         let style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-        let Ok(hwnd) = CreateWindowExW(style, class, w!("WinDock Panel"), WS_POPUP, 0, 0, 1, 1, None, None, Some(util::hinstance()), None) else {
+        let Ok(hwnd) = CreateWindowExW(style, class, w!("Glasspier Panel"), WS_POPUP, 0, 0, 1, 1, None, None, Some(util::hinstance()), None) else {
             return;
         };
         // passwords are typed as they are, without an input method
@@ -1361,7 +1361,7 @@ mod tests {
         }
     }
 
-    /// By hand: open the real panels for a moment. WINDOCK_PANELS=notices opens only that one.
+    /// By hand: open the real panels for a moment. GLASSPIER_PANELS=notices opens only that one.
     #[test]
     #[ignore]
     fn live() {
@@ -1375,11 +1375,11 @@ mod tests {
         let (mon, scale) = util::monitor_at(POINT { x: 10, y: 10 });
         let button = RECT { left: mon.right - 500, top: 0, right: mon.right - 440, bottom: mon.top + (28.0 * scale) as i32 };
         let place = Place { mon, scale, button };
-        let pages: &[Page] = match std::env::var("WINDOCK_PANELS").as_deref() {
+        let pages: &[Page] = match std::env::var("GLASSPIER_PANELS").as_deref() {
             Ok("notices") => &[Page::Notices, Page::Notices],
             _ => &[Page::Controls, Page::Wifi, Page::Battery, Page::Controls],
         };
-        let dump = std::env::var("WINDOCK_DUMP").ok();
+        let dump = std::env::var("GLASSPIER_DUMP").ok();
         for (i, page) in pages.iter().enumerate() {
             if open_on(&mon) == Some(*page) {
                 hide();
@@ -1408,7 +1408,7 @@ mod tests {
             if let Some(d) = &dump {
                 for f in std::fs::read_dir(d).unwrap().flatten() {
                     let name = f.file_name().to_string_lossy().into_owned();
-                    if name.starts_with("WinDock_Panel@") {
+                    if name.starts_with("Glasspier_Panel@") {
                         std::fs::rename(f.path(), format!("{d}/live-{i}.png")).unwrap();
                     }
                 }
@@ -1945,8 +1945,8 @@ mod tests {
         let open = || {
             with(|p| {
                 let key = Key::Password("WPA2PSK", "AES");
-                p.model.state.networks.push(crate::controls::Network { ssid: "WinDock test".into(), key, ..Default::default() });
-                assert_eq!(p.click(Act::Password("WinDock test".into())), Then::Type);
+                p.model.state.networks.push(crate::controls::Network { ssid: "Glasspier test".into(), key, ..Default::default() });
+                assert_eq!(p.click(Act::Password("Glasspier test".into())), Then::Type);
                 p.model.typing = true;
             })
             .unwrap()

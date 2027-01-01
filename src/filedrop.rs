@@ -3,7 +3,7 @@
 //! * on an app icon: open the files with that app ("Mở bằng Zalo")
 //! * on File Explorer: open the folder of the file
 //! * (held over a running app for a moment, its window comes to the front: `spring.rs`, which
-//!   also works when WinDock runs as administrator and gets no OLE drag events)
+//!   also works when Glasspier runs as administrator and gets no OLE drag events)
 //! * .exe / .lnk dropped between icons: pin them there
 //!
 //! The dock decides what a drop means (`dock::file_drag_over`); this module talks OLE:
@@ -53,7 +53,7 @@ struct DockDrop {
 /// Accept files dropped on the dock window `hwnd`.
 ///
 /// Normally through OLE (`IDropTarget`), which also tells the drag source what a drop would
-/// do while it is over the dock. When WinDock runs as administrator Windows (UIPI) blocks OLE
+/// do while it is over the dock. When Glasspier runs as administrator Windows (UIPI) blocks OLE
 /// drag events from normal apps, and a registered OLE target also stops Windows from falling
 /// back to the classic `WM_DROPFILES` drop; so in that mode the window accepts `WM_DROPFILES`
 /// instead (and lets normal apps send it), handled by `handle_dropfiles`.
@@ -351,7 +351,7 @@ fn open_with_handler(aumid: &str, files: &[String], items: &IShellItemArray) -> 
 
 const ACTIVATE_FLAG: &str = "--activate-for-files";
 
-/// Command line for `windock.exe` to open `files` with packaged app `aumid` and exit.
+/// Command line for `glasspier.exe` to open `files` with packaged app `aumid` and exit.
 fn activate_args(aumid: &str, files: &[String]) -> String {
     format!("{ACTIVATE_FLAG} \"{aumid}\" {}", quote_all(files))
 }
@@ -424,7 +424,7 @@ fn open_command(launch: &Launch, files: &[String]) -> Option<OpenCmd> {
 pub fn open_with(launch: &Launch, files: &[String]) -> bool {
     match open_command(launch, files) {
         // Windows refuses to activate packaged apps for an elevated caller: hand it to a
-        // normal-rights WinDock started through Explorer (see `parse_activate_args`)
+        // normal-rights Glasspier started through Explorer (see `parse_activate_args`)
         Some(OpenCmd::Activate(aumid)) if crate::elevation::is_elevated() => {
             let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             util::launch(&exe, Some(&activate_args(&aumid, files)));
@@ -486,10 +486,10 @@ mod tests {
         assert_eq!(line, format!(r#"--activate-for-files "{aumid}" "C:\a b\report.pdf" "D:\x.txt""#));
         // what std::env::args() hands the helper process for that command line
         let argv: Vec<String> =
-            ["windock.exe", "--activate-for-files", aumid, r"C:\a b\report.pdf", r"D:\x.txt"].iter().map(|s| s.to_string()).collect();
+            ["glasspier.exe", "--activate-for-files", aumid, r"C:\a b\report.pdf", r"D:\x.txt"].iter().map(|s| s.to_string()).collect();
         assert_eq!(parse_activate_args(&argv), Some((aumid.to_string(), files())));
-        assert_eq!(parse_activate_args(&["windock.exe".into(), "--settings".into()]), None);
-        assert_eq!(parse_activate_args(&["windock.exe".into(), "--activate-for-files".into(), "X!App".into()]), None, "no files");
+        assert_eq!(parse_activate_args(&["glasspier.exe".into(), "--settings".into()]), None);
+        assert_eq!(parse_activate_args(&["glasspier.exe".into(), "--activate-for-files".into(), "X!App".into()]), None, "no files");
     }
 
     #[test]
@@ -526,7 +526,7 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let dir = std::env::temp_dir();
-        let paths: Vec<String> = ["windock_items_a.txt", "windock_items_b.txt"]
+        let paths: Vec<String> = ["glasspier_items_a.txt", "glasspier_items_b.txt"]
             .iter()
             .map(|n| {
                 let p = dir.join(n);

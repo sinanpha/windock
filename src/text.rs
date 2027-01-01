@@ -519,7 +519,7 @@ pub fn draw_glyph_centered<T: DrawTarget + ?Sized>(
 /// Release temporary DirectWrite scratch DIB (called when transient windows close).
 /// Release the DirectWrite / Direct2D objects before the process exits. Left to the
 /// thread-local destructor they are released inside `ExitProcess`, after Direct3D has already
-/// been torn down, and that crashed WinDock on every quit (0xC000000D in ntdll).
+/// been torn down, and that crashed Glasspier on every quit (0xC000000D in ntdll).
 pub fn shutdown() {
     ENGINE.with(|cell| {
         if let Ok(mut g) = cell.try_borrow_mut() {

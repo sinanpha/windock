@@ -1,6 +1,6 @@
 //! User-interface language: English, Tiếng Việt, 中文 (简体), 한국어.
 //!
-//! WinDock was written in Vietnamese: every string in the code is its Vietnamese text, passed
+//! Glasspier was written in Vietnamese: every string in the code is its Vietnamese text, passed
 //! through [`tr`] (or [`trf`] with `{}` placeholders), which looks it up in [`TABLE`]. A test
 //! checks that every string the code translates is in the table, with all four languages.
 
@@ -55,7 +55,7 @@ impl Lang {
 }
 
 /// The language for the `language` setting: one of the codes, or anything else ("auto")
-/// for Windows' display language (`ui_lang`, a LANGID), English when WinDock has none of it.
+/// for Windows' display language (`ui_lang`, a LANGID), English when Glasspier has none of it.
 pub fn resolve(setting: &str, ui_lang: u16) -> Lang {
     match setting {
         "en" => Lang::En,
@@ -71,7 +71,7 @@ pub fn resolve(setting: &str, ui_lang: u16) -> Lang {
     }
 }
 
-/// Windows' display language, as WinDock would show it.
+/// Windows' display language, as Glasspier would show it.
 pub fn windows_lang() -> Lang {
     resolve("auto", unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
 }
@@ -133,10 +133,10 @@ pub fn fill(template: &str, args: &[&str]) -> String {
     out
 }
 
-/// Every string WinDock shows: Tiếng Việt (the key), English, 中文 (简体), 한국어.
+/// Every string Glasspier shows: Tiếng Việt (the key), English, 中文 (简体), 한국어.
 pub const TABLE: &[[&str; 4]] = &[
-    ["File cấu hình có lỗi nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}", "The settings file has an error, so WinDock is using the default settings for now and will not overwrite the file until you fix it.\n\n{}\n\nError: {}", "配置文件有错误，WinDock 暂时使用默认设置，在你修复之前不会覆盖该文件。\n\n{}\n\n错误：{}", "설정 파일에 오류가 있어 WinDock이 당분간 기본 설정을 사용하며, 파일을 고칠 때까지 덮어쓰지 않습니다.\n\n{}\n\n오류: {}"],
-    ["Không đọc được file cấu hình nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}", "The settings file could not be read, so WinDock is using the default settings for now and will not overwrite the file.\n\n{}\n\nError: {}", "无法读取配置文件，WinDock 暂时使用默认设置，不会覆盖该文件。\n\n{}\n\n错误：{}", "설정 파일을 읽을 수 없어 WinDock이 당분간 기본 설정을 사용하며, 파일을 덮어쓰지 않습니다.\n\n{}\n\n오류: {}"],
+    ["File cấu hình có lỗi nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}", "The settings file has an error, so Glasspier is using the default settings for now and will not overwrite the file until you fix it.\n\n{}\n\nError: {}", "配置文件有错误，Glasspier 暂时使用默认设置，在你修复之前不会覆盖该文件。\n\n{}\n\n错误：{}", "설정 파일에 오류가 있어 Glasspier가 당분간 기본 설정을 사용하며, 파일을 고칠 때까지 덮어쓰지 않습니다.\n\n{}\n\n오류: {}"],
+    ["Không đọc được file cấu hình nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}", "The settings file could not be read, so Glasspier is using the default settings for now and will not overwrite the file.\n\n{}\n\nError: {}", "无法读取配置文件，Glasspier 暂时使用默认设置，不会覆盖该文件。\n\n{}\n\n错误：{}", "설정 파일을 읽을 수 없어 Glasspier가 당분간 기본 설정을 사용하며, 파일을 덮어쓰지 않습니다.\n\n{}\n\n오류: {}"],
     ["Bỏ khỏi Dock", "Remove from Dock", "从程序坞移除", "Dock에서 제거"],
     ["Thùng rác", "Trash", "回收站", "휴지통"],
     ["Màn hình nền", "Desktop", "桌面", "바탕 화면"],
@@ -152,17 +152,17 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Mở trong %1", "Open in %1", "在 %1 中打开", "%1에서 열기"],
     ["Ghim vào %1", "Pin to %1", "固定到 %1", "%1에 고정"],
     ["Chuyển vào %1", "Move to %1", "移到 %1", "%1(으)로 이동"],
-    ["WinDock (Đang tạm tắt — bấm để mở)", "WinDock (Paused — click to open)", "WinDock（已暂停 — 点击打开）", "WinDock (일시 중지됨 — 클릭하여 열기)"],
-    ["Mở WinDock", "Open WinDock", "打开 WinDock", "WinDock 열기"],
-    ["Bật lại WinDock", "Resume WinDock", "恢复 WinDock", "WinDock 다시 켜기"],
+    ["Glasspier (Đang tạm tắt — bấm để mở)", "Glasspier (Paused — click to open)", "Glasspier（已暂停 — 点击打开）", "Glasspier (일시 중지됨 — 클릭하여 열기)"],
+    ["Mở Glasspier", "Open Glasspier", "打开 Glasspier", "Glasspier 열기"],
+    ["Bật lại Glasspier", "Resume Glasspier", "恢复 Glasspier", "Glasspier 다시 켜기"],
     ["Thoát hoàn toàn", "Quit completely", "完全退出", "완전히 종료"],
     ["Gần đây", "Recent", "最近", "최근 항목"],
     ["Thường dùng", "Frequent", "常用", "자주 사용"],
     ["Tác vụ", "Tasks", "任务", "작업"],
     ["Không tìm thấy “{}”.\n\nMục này có thể đã bị đổi tên, di chuyển hoặc xoá. Gỡ nó khỏi danh sách?", "Can't find “{}”.\n\nIt may have been renamed, moved or deleted. Remove it from the list?", "找不到“{}”。\n\n该项目可能已被重命名、移动或删除。要将其从列表中移除吗？", "“{}”을(를) 찾을 수 없습니다.\n\n이름이 바뀌었거나 이동 또는 삭제되었을 수 있습니다. 목록에서 제거할까요?"],
-    ["Mở WinDock…", "Open WinDock…", "打开 WinDock…", "WinDock 열기…"],
+    ["Mở Glasspier…", "Open Glasspier…", "打开 Glasspier…", "Glasspier 열기…"],
     ["Tạm tắt về Taskbar Windows", "Pause (back to the Windows taskbar)", "暂停（恢复 Windows 任务栏）", "일시 중지 (Windows 작업 표시줄로)"],
-    ["Khởi động lại WinDock", "Restart WinDock", "重启 WinDock", "WinDock 다시 시작"],
+    ["Khởi động lại Glasspier", "Restart Glasspier", "重启 Glasspier", "Glasspier 다시 시작"],
     ["Chạy lại với quyền quản trị", "Restart as administrator", "以管理员身份重新运行", "관리자 권한으로 다시 실행"],
     ["Task Manager", "Task Manager", "任务管理器", "작업 관리자"],
     ["Ngăn thu gọn ({} biểu tượng)", "Overflow ({} icons)", "溢出区（{} 个图标）", "숨겨진 아이콘 ({}개)"],
@@ -180,7 +180,7 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Thu gọn kích thước", "Restore down", "向下还原", "이전 크기로"],
     ["Phóng to", "Maximize", "最大化", "최대화"],
     ["Luôn trên cùng", "Always on top", "置顶", "항상 위"],
-    ["Mở cài đặt WinDock", "Open WinDock settings", "打开 WinDock 设置", "WinDock 설정 열기"],
+    ["Mở cài đặt Glasspier", "Open Glasspier settings", "打开 Glasspier 设置", "Glasspier 설정 열기"],
     ["Quản lý icon khay hệ thống…", "Manage tray icons…", "管理系统托盘图标…", "트레이 아이콘 관리…"],
     ["Khôi phục", "Restore", "还原", "복원"],
     ["Chuyển tới cửa sổ", "Switch to window", "切换到窗口", "창으로 전환"],
@@ -190,7 +190,7 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Menu bar", "Menu bar", "菜单栏", "메뉴 막대"],
     ["App đã ghim", "Pinned apps", "已固定的应用", "고정된 앱"],
     ["Màn hình", "Displays", "显示器", "디스플레이"],
-    ["Trạng thái WinDock, khởi động cùng Windows và tích hợp hệ thống", "WinDock status, startup with Windows and system integration", "WinDock 状态、开机启动和系统集成", "WinDock 상태, Windows 시작 시 실행 및 시스템 통합"],
+    ["Trạng thái Glasspier, khởi động cùng Windows và tích hợp hệ thống", "Glasspier status, startup with Windows and system integration", "Glasspier 状态、开机启动和系统集成", "Glasspier 상태, Windows 시작 시 실행 및 시스템 통합"],
     ["Kích thước, hiệu ứng phóng to, nút Start, thùng rác và xem trước cửa sổ", "Size, magnification, Start button, Trash and window previews", "大小、放大效果、开始按钮、回收站和窗口预览", "크기, 확대 효과, 시작 단추, 휴지통 및 창 미리 보기"],
     ["Thanh trên cùng, định dạng ngày giờ và quản lý icon khay hệ thống", "Top bar, date and time format, and tray icons", "顶部栏、日期时间格式和系统托盘图标", "상단 바, 날짜/시간 형식 및 트레이 아이콘"],
     ["Sắp xếp ứng dụng đã ghim (cũng có thể kéo thả trực tiếp trên Dock)", "Arrange pinned apps (you can also drag them on the Dock)", "排列已固定的应用（也可以直接在程序坞上拖动）", "고정된 앱 정렬 (Dock에서 바로 끌어서 옮길 수도 있음)"],
@@ -246,7 +246,7 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Chọn hiện trên thanh, đưa vào ngăn thu gọn (⌄) hoặc ẩn hẳn · Chuột giữa lên icon để chuyển nhanh · Kéo icon để đổi chỗ", "Show on the bar, move to the overflow (⌄) or hide · Middle-click an icon to switch quickly · Drag icons to reorder", "显示在栏上、移入溢出区（⌄）或隐藏 · 中键单击图标可快速切换 · 拖动图标可调整顺序", "바에 표시, 숨겨진 아이콘(⌄)으로 이동 또는 숨기기 · 아이콘을 가운데 클릭하면 빠르게 전환 · 끌어서 순서 변경"],
     ["Kích thước icon khay", "Tray icon size", "托盘图标大小", "트레이 아이콘 크기"],
     ["Cỡ icon khay trên Menu bar · tự thu nhỏ nếu thanh thấp hơn", "Size of tray icons on the Menu bar · shrinks to fit a lower bar", "菜单栏上托盘图标的大小 · 栏较矮时自动缩小", "메뉴 막대의 트레이 아이콘 크기 · 바가 낮으면 자동으로 축소"],
-    ["WinDock đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại WinDock.", "WinDock is paused — the tray icon list updates when you resume WinDock.", "WinDock 已暂停 — 恢复 WinDock 后托盘图标列表会自动更新。", "WinDock이 일시 중지됨 — WinDock을 다시 켜면 트레이 아이콘 목록이 업데이트됩니다."],
+    ["Glasspier đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại Glasspier.", "Glasspier is paused — the tray icon list updates when you resume Glasspier.", "Glasspier 已暂停 — 恢复 Glasspier 后托盘图标列表会自动更新。", "Glasspier가 일시 중지됨 — Glasspier를 다시 켜면 트레이 아이콘 목록이 업데이트됩니다."],
     ["Bật mục trên để chọn hiện hoặc ẩn từng icon khay.", "Turn on the option above to show or hide each tray icon.", "打开上方选项即可逐个显示或隐藏托盘图标。", "위 항목을 켜면 트레이 아이콘을 하나씩 표시하거나 숨길 수 있습니다."],
     ["Chưa ghi nhận icon khay nào trên Menu bar.", "No tray icons on the Menu bar yet.", "菜单栏上还没有托盘图标。", "아직 메뉴 막대에 트레이 아이콘이 없습니다."],
     ["Chưa có ứng dụng nào được ghim — chuột phải vào icon trên Dock rồi chọn \"Giữ trong Dock\".", "No pinned apps yet — right-click an icon on the Dock and choose \"Keep in Dock\".", "还没有固定的应用 — 右键单击程序坞上的图标并选择“在程序坞中保留”。", "아직 고정된 앱이 없습니다 — Dock의 아이콘을 오른쪽 클릭하고 \"Dock에 유지\"를 선택하세요."],
@@ -256,12 +256,12 @@ pub const TABLE: &[[&str; 4]] = &[
     ["{} × {} px  ·  Tỉ lệ {}%  ·  {}", "{} × {} px  ·  Scale {}%  ·  {}", "{} × {} 像素  ·  缩放 {}%  ·  {}", "{} × {} px  ·  배율 {}%  ·  {}"],
     ["Tuỳ chọn đa màn hình", "Multiple displays", "多显示器选项", "다중 디스플레이"],
     ["Dock và Menu bar trên mọi màn hình", "Dock and Menu bar on every display", "在所有显示器上显示程序坞和菜单栏", "모든 디스플레이에 Dock과 메뉴 막대 표시"],
-    ["Tắt để chỉ hiển thị ở màn hình chính (đổi mục này sẽ tự khởi động lại WinDock)", "Turn off to show them only on the main display (changing this restarts WinDock)", "关闭后仅在主显示器上显示（更改此项会重启 WinDock）", "끄면 주 디스플레이에만 표시 (변경하면 WinDock이 다시 시작됨)"],
+    ["Tắt để chỉ hiển thị ở màn hình chính (đổi mục này sẽ tự khởi động lại Glasspier)", "Turn off to show them only on the main display (changing this restarts Glasspier)", "关闭后仅在主显示器上显示（更改此项会重启 Glasspier）", "끄면 주 디스플레이에만 표시 (변경하면 Glasspier가 다시 시작됨)"],
     ["Mỗi dock hiện ứng dụng của mọi màn hình", "Each Dock shows apps from all displays", "每个程序坞显示所有显示器上的应用", "각 Dock에 모든 디스플레이의 앱 표시"],
     ["Tắt để mỗi dock chỉ hiện cửa sổ đang mở trên màn hình tương ứng", "Turn off so each Dock only shows windows open on its own display", "关闭后每个程序坞只显示其所在显示器上的窗口", "끄면 각 Dock에 해당 디스플레이에 열린 창만 표시"],
     ["Hiện chỉ phát hiện 1 màn hình — cài đặt sẽ tự áp dụng khi bạn cắm thêm màn hình phụ.", "Only 1 display detected — these settings apply when you connect another one.", "目前只检测到 1 台显示器 — 连接其他显示器后这些设置会自动生效。", "디스플레이가 1개만 감지됨 — 다른 디스플레이를 연결하면 이 설정이 적용됩니다."],
     ["Mở file cấu hình", "Open settings file", "打开配置文件", "설정 파일 열기"],
-    ["Thoát WinDock", "Quit WinDock", "退出 WinDock", "WinDock 종료"],
+    ["Thoát Glasspier", "Quit Glasspier", "退出 Glasspier", "Glasspier 종료"],
     ["Tìm cài đặt", "Find a setting", "查找设置", "설정 검색"],
     ["Đang hoạt động", "Running", "运行中", "실행 중"],
     ["Đang tạm tắt", "Paused", "已暂停", "일시 중지됨"],
@@ -279,7 +279,7 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Giữ chỗ trên màn hình", "Reserve screen space", "保留屏幕空间", "화면 공간 확보"],
     ["Cửa sổ phóng to không che Dock và Menu bar", "Maximized windows don't cover the Dock and Menu bar", "最大化的窗口不会遮挡程序坞和菜单栏", "최대화한 창이 Dock과 메뉴 막대를 가리지 않음"],
     ["Lối tắt Start Menu", "Start menu shortcut", "“开始”菜单快捷方式", "시작 메뉴 바로 가기"],
-    ["Tìm WinDock ngay trong Start", "Find WinDock right in Start", "在“开始”中直接找到 WinDock", "시작에서 바로 WinDock 찾기"],
+    ["Tìm Glasspier ngay trong Start", "Find Glasspier right in Start", "在“开始”中直接找到 Glasspier", "시작에서 바로 Glasspier 찾기"],
     ["Khởi động cùng Windows", "Start with Windows", "开机启动", "Windows 시작 시 실행"],
     ["Thường", "Standard", "普通", "일반"],
     ["Quản trị", "Admin", "管理员", "관리자"],
@@ -290,7 +290,7 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Hiện", "Show", "显示", "표시"],
     ["Thu gọn", "Overflow", "溢出区", "숨김 영역"],
     ["Ẩn", "Hide", "隐藏", "숨기기"],
-    ["Không đổi được cách khởi động (có thể bạn đã từ chối hộp thoại quyền quản trị).", "Couldn't change how WinDock starts (you may have declined the administrator prompt).", "无法更改启动方式（你可能拒绝了管理员权限提示）。", "시작 방식을 바꾸지 못했습니다 (관리자 권한 요청을 거부했을 수 있습니다)."],
+    ["Không đổi được cách khởi động (có thể bạn đã từ chối hộp thoại quyền quản trị).", "Couldn't change how Glasspier starts (you may have declined the administrator prompt).", "无法更改启动方式（你可能拒绝了管理员权限提示）。", "시작 방식을 바꾸지 못했습니다 (관리자 권한 요청을 거부했을 수 있습니다)."],
     ["Mở rộng menu", "Expand menu", "展开菜单", "메뉴 펼치기"],
     ["Thu gọn menu", "Collapse menu", "收起菜单", "메뉴 접기"],
     ["Đóng", "Close", "关闭", "닫기"],
@@ -332,7 +332,7 @@ pub const TABLE: &[[&str; 4]] = &[
     ["Thông báo", "Notifications", "通知", "알림"],
     ["Xoá tất cả", "Clear All", "全部清除", "모두 지우기"],
     ["Đang đọc thông báo…", "Reading notifications…", "正在读取通知…", "알림을 읽는 중…"],
-    ["Windows chưa cho WinDock đọc thông báo", "Windows does not let WinDock read notifications yet", "Windows 尚未允许 WinDock 读取通知", "Windows가 아직 WinDock의 알림 읽기를 허용하지 않습니다"],
+    ["Windows chưa cho Glasspier đọc thông báo", "Windows does not let Glasspier read notifications yet", "Windows 尚未允许 Glasspier 读取通知", "Windows가 아직 Glasspier의 알림 읽기를 허용하지 않습니다"],
     ["Cho phép…", "Allow…", "允许…", "허용…"],
     ["Không có thông báo mới", "No new notifications", "没有新通知", "새 알림 없음"],
     ["Xem thêm {} ứng dụng", "{} more apps", "还有 {} 个应用", "앱 {}개 더 보기"],

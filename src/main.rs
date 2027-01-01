@@ -1,10 +1,10 @@
-//! WinDock — a macOS-style Dock (bottom) and Menu Bar (top) for Windows 11, in pure Rust.
+//! Glasspier — a macOS-style Dock (bottom) and Menu Bar (top) for Windows 11, in pure Rust.
 //!
 //! * Dock: pinned apps (imported from the taskbar) + running apps, magnification on hover,
 //!   running indicators, bounce on launch, right-click menus, pin/unpin.
 //! * Menu bar: Windows logo, active app name + window title, the notification-area (tray)
 //!   icons, battery / Wi-Fi / controls, date & time.
-//! * The native taskbar is hidden while WinDock is active and restored on standby or exit.
+//! * The native taskbar is hidden while Glasspier is active and restored on standby or exit.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -28,6 +28,7 @@ mod icon_art;
 mod icons;
 mod menu;
 mod menubar;
+mod moved;
 mod notices;
 mod panel;
 mod panel_ui;
@@ -88,13 +89,13 @@ pub fn cleanup() {
     host::shutdown();
 }
 
-/// End WinDock; `why` goes into the journal.
+/// End Glasspier; `why` goes into the journal.
 pub fn quit(why: &str) {
     log::write(&format!("quit: {why}"));
     unsafe { PostQuitMessage(0) };
 }
 
-/// Windows is signing out, or closes WinDock to update or replace a file. In the second case
+/// Windows is signing out, or closes Glasspier to update or replace a file. In the second case
 /// nobody ends the process for us: without quitting it stayed on with no bars, and no other
 /// copy could start.
 pub fn end_session() {
@@ -109,14 +110,14 @@ pub fn restart() {
     quit("restart");
 }
 
-/// WinDock's own menu items (ids 10..20), shared by the dock background and the menu bar.
+/// Glasspier's own menu items (ids 10..20), shared by the dock background and the menu bar.
 pub fn app_menu_items() -> Vec<menu::Entry> {
     let mut items = vec![
         menu::Entry::item(13, tr("Task Manager"), Some('\u{E9D9}')),
         menu::Entry::Separator,
-        menu::Entry::item(14, tr("Mở WinDock…"), Some('\u{E713}')),
+        menu::Entry::item(14, tr("Mở Glasspier…"), Some('\u{E713}')),
         menu::Entry::item(16, tr("Tạm tắt về Taskbar Windows"), Some('\u{E769}')),
-        menu::Entry::item(11, tr("Khởi động lại WinDock"), Some('\u{E72C}')),
+        menu::Entry::item(11, tr("Khởi động lại Glasspier"), Some('\u{E72C}')),
     ];
     if !elevation::is_elevated() {
         items.push(menu::Entry::item(15, tr("Chạy lại với quyền quản trị"), Some('\u{EA18}')));
@@ -166,9 +167,14 @@ fn main() {
         return;
     }
     if let Some((aumid, files)) = filedrop::parse_activate_args(&args) {
-        // helper started by an elevated WinDock: open dropped files with a packaged app
+        // helper started by an elevated Glasspier: open dropped files with a packaged app
         let ok = filedrop::run_activate(&aumid, &files);
         std::process::exit(if ok { 0 } else { 1 });
+    }
+    if args.iter().any(|a| a == "--move-startup") {
+        // the installer, when it finds WinDock's task: it would start a program that is gone
+        let _ = config::take_over_from_windock();
+        std::process::exit(if elevation::take_over_task() { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--quit") {
         // ask a running instance to exit cleanly (restores the taskbar) and wait briefly for exit
@@ -194,6 +200,7 @@ fn main() {
         MAIN_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
 
         // single instance (a copy running as administrator denies us access to its mutex)
+        // (its name is from before 0.2.0, see `moved`: an older version counts too)
         let mutex = CreateMutexW(None, true, w!("Local\\WinDock.SingleInstance")).ok();
         let err = GetLastError();
         if err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED {
@@ -203,7 +210,7 @@ fn main() {
                     r == WAIT_OBJECT_0 || r == WAIT_ABANDONED
                 }) == Some(true);
             if !acquired {
-                // Started again while running: show the WinDock window of the running copy.
+                // Started again while running: show the Glasspier window of the running copy.
                 if let Some(h) = find_running_host().filter(|_| !restarting) {
                     let _ = PostMessageW(Some(h), util::WM_APP_SETTINGS, WPARAM(0), LPARAM(0));
                 }
@@ -211,14 +218,22 @@ fn main() {
             }
         }
 
+        // (now that the other version, if one was running, is gone)
+        let taken_over = config::take_over_from_windock();
+        elevation::take_over_from_windock();
+        app_icon::take_over_from_windock();
+
         taskbar_created_msg();
+        if let Some(t) = taken_over {
+            log::write(&t);
+        }
         log::write(&format!(
             "start {}{} {}",
             env!("CARGO_PKG_VERSION"),
             if elevation::is_elevated() { " (administrator)" } else { "" },
             args[1..].join(" ")
         ));
-        // Should WinDock ever crash or hang, Windows starts it again (once it ran for a minute).
+        // Should Glasspier ever crash or hang, Windows starts it again (once it ran for a minute).
         let _ = windows::Win32::System::Recovery::RegisterApplicationRestart(w!("--restart"), RESTART_NO_REBOOT);
 
         // Never leave the user without a taskbar, even if we panic.

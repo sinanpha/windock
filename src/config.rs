@@ -1,4 +1,4 @@
-//! User configuration stored in %APPDATA%\WinDock\config.toml
+//! User configuration stored in %APPDATA%\Glasspier\config.toml
 
 use crate::i18n::trf;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
-    /// Ẩn taskbar gốc của Windows khi WinDock chạy (được khôi phục khi thoát).
+    /// Ẩn taskbar gốc của Windows khi Glasspier chạy (được khôi phục khi thoát).
     pub hide_taskbar: bool,
     /// Đưa các icon khay hệ thống (system tray) lên menu bar trên cùng.
     pub tray_host: bool,
@@ -101,9 +101,30 @@ impl Default for Config {
     }
 }
 
-pub fn dir() -> PathBuf {
+fn roaming(name: &str) -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("WinDock")
+    PathBuf::from(base).join(name)
+}
+
+/// The folder of the settings. WinDock's while they could not be copied to ours (see
+/// `take_over_from_windock`): the user then still has them, and the next start tries again.
+pub fn dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let (old, new) = (roaming("WinDock"), roaming("Glasspier"));
+        if old.exists() && !new.exists() { old } else { new }
+    })
+    .clone()
+}
+
+/// Before anything asks for `dir`. Returns what the journal should say, if anything.
+pub fn take_over_from_windock() -> Option<String> {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    match crate::moved::settings(&roaming("WinDock"), &roaming("Glasspier"), &exe) {
+        Ok(true) => Some("settings of WinDock taken over".into()),
+        Ok(false) => None,
+        Err(e) => Some(format!("settings of WinDock not copied: {}", e.kind())),
+    }
 }
 
 pub fn path() -> PathBuf {
@@ -129,7 +150,7 @@ pub fn load() -> Config {
                 BROKEN.store(true, Ordering::SeqCst);
                 let _ = std::fs::copy(&p, dir().join("config.toml.bad"));
                 warn_once(&trf(
-                    "File cấu hình có lỗi nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}",
+                    "File cấu hình có lỗi nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}",
                     &[&p.display(), &e],
                 ));
                 Config::default()
@@ -146,7 +167,7 @@ pub fn load() -> Config {
         Err(e) => {
             BROKEN.store(true, Ordering::SeqCst);
             warn_once(&trf(
-                "Không đọc được file cấu hình nên WinDock tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}",
+                "Không đọc được file cấu hình nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}",
                 &[&p.display(), &e],
             ));
             Config::default()
@@ -182,7 +203,7 @@ fn warn_once(msg: &str) {
     let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
     std::thread::spawn(move || unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
-        MessageBoxW(None, windows::core::PCWSTR(text.as_ptr()), windows::core::w!("WinDock"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        MessageBoxW(None, windows::core::PCWSTR(text.as_ptr()), windows::core::w!("Glasspier"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
     });
 }
 

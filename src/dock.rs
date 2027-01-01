@@ -1030,7 +1030,7 @@ impl Dock {
     fn tick(&mut self) -> u32 {
         static FAKE_CURSOR: std::sync::OnceLock<Option<POINT>> = std::sync::OnceLock::new();
         let fake = *FAKE_CURSOR.get_or_init(|| {
-            let s = std::env::var("WINDOCK_FAKE_CURSOR").ok()?;
+            let s = std::env::var("GLASSPIER_FAKE_CURSOR").ok()?;
             let (a, b) = s.split_once(',')?;
             Some(POINT { x: a.trim().parse().ok()?, y: b.trim().parse().ok()? })
         });
@@ -1384,7 +1384,7 @@ fn should_render_mousemove(anim_ms: u32, last_render_ms: Option<u128>) -> bool {
     last_render_ms.map(|ms| ms >= 16).unwrap_or(true)
 }
 
-/// A drag & drop is under way (see `spring::DragWatch`) and it is not WinDock's own (an icon
+/// A drag & drop is under way (see `spring::DragWatch`) and it is not Glasspier's own (an icon
 /// click or icon drag): something is being dragged from another app, e.g. a file from the
 /// desktop. An elevated dock gets no OLE drag events for it, so this is how it notices.
 fn drag_from_other_app(drag: bool, dock_press: bool, icon_drag: bool) -> bool {
@@ -1401,7 +1401,7 @@ enum SpringAct {
     Pick,
 }
 
-/// What a drag resting on a running app's icon does. With several windows WinDock cannot know
+/// What a drag resting on a running app's icon does. With several windows Glasspier cannot know
 /// which one the drag is meant for (a Chrome profile's Drive window or its other one), so the
 /// user picks, like on the taskbar.
 fn spring_action(windows: usize, previews: bool) -> SpringAct {
@@ -1797,7 +1797,7 @@ fn add_pin(d: &mut Dock, path: String) {
     d.pins.push(apps::resolve_pin(&path));
 }
 
-/// A shortcut that opens `profile` of the browser at `exe` (created in WinDock's Pins folder).
+/// A shortcut that opens `profile` of the browser at `exe` (created in Glasspier's Pins folder).
 fn profile_shortcut(kind: browsers::Kind, exe: &str, p: &browsers::Profile) -> Option<String> {
     browsers::create_shortcut(
         &kind.display_name(p),
@@ -2657,7 +2657,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // ---------------------------------------------------------------- win event hooks
 
 /// The process to hook title changes in now, if it differs from `hooked`. Never 0 (that hooks
-/// every process: some apps rename objects over a hundred times a second) nor WinDock itself.
+/// every process: some apps rename objects over a hundred times a second) nor Glasspier itself.
 fn name_hook_change(hooked: u32, fg_pid: u32, own_pid: u32) -> Option<u32> {
     (fg_pid != 0 && fg_pid != own_pid && fg_pid != hooked).then_some(fg_pid)
 }
@@ -2865,7 +2865,7 @@ pub fn bar_changes(have: &[String], want: &[String]) -> BarChanges {
 }
 
 /// Monitors came or went, or changed: give each its dock. The docks of the monitors that stayed
-/// are kept as they are (WinDock used to restart here: every sleep or wake-up with an external
+/// are kept as they are (Glasspier used to restart here: every sleep or wake-up with an external
 /// monitor made the Dock and the menu bar vanish and the Windows taskbar flash by).
 pub fn sync_monitors(cfg: &Config, mons: &[util::Monitor]) {
     let want: Vec<String> = mons.iter().map(|m| m.device.clone()).collect();
@@ -2941,7 +2941,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("WinDock.Dock"),
-            w!("WinDock Dock"),
+            w!("Glasspier Dock"),
             WS_POPUP,
             0,
             0,
@@ -2975,7 +2975,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool, own_windows_only: 
         SetTimer(Some(hwnd), T_REFRESH, 10_000, None);
         // coalescable: Windows may batch this wake-up with others (it only watches for drags)
         SetCoalescableTimer(Some(hwnd), T_SPRING, 100, None, 50);
-        if std::env::var_os("WINDOCK_FAKE_CURSOR").is_some() && primary {
+        if std::env::var_os("GLASSPIER_FAKE_CURSOR").is_some() && primary {
             with_hwnd(hwnd, |d| d.ensure_anim());
         }
         filedrop::register(hwnd);
@@ -3085,7 +3085,7 @@ mod tests {
         assert_eq!(name_hook_change(0, 100, own), Some(100), "first foreground app");
         assert_eq!(name_hook_change(100, 100, own), None, "same app: keep the hook");
         assert_eq!(name_hook_change(100, 200, own), Some(200), "switched app");
-        // pid 0 would hook every process again; WinDock's own windows need no hook
+        // pid 0 would hook every process again; Glasspier's own windows need no hook
         assert_eq!(name_hook_change(100, 0, own), None);
         assert_eq!(name_hook_change(100, own, own), None);
     }
@@ -3111,7 +3111,7 @@ mod tests {
     }
 
     /// Windows lets a click activate a WS_EX_NOACTIVATE window when its own program is in front:
-    /// a click on WinDock's icon then found the Dock in front, not the window it was to minimize.
+    /// a click on Glasspier's icon then found the Dock in front, not the window it was to minimize.
     #[test]
     fn a_click_on_the_bar_leaves_the_focus_where_it_is() {
         let answer = unsafe { wndproc(HWND::default(), WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)) };

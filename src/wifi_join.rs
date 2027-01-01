@@ -351,7 +351,7 @@ mod tests {
     fn windows_takes_the_profiles() {
         let wlan = Wlan::open().unwrap();
         let id = wlan.adapter().unwrap();
-        let name = "WinDock test & 'none'";
+        let name = "Glasspier test & 'none'";
         for key in [Key::Password("WPAPSK", "TKIP"), Key::Password("WPA2PSK", "AES"), Key::Password("WPA3SAE", "AES"), Key::None("open", "none"), Key::None("OWE", "AES")] {
             let p = profile(name, key, &secret("a<b>&\"c'd e"), false).unwrap();
             // (never over one that is there; not joined by itself, there is no such network)

@@ -1,4 +1,4 @@
-//! WinDock's application icon artwork, in the look of its control panel, drawn with tiny-skia.
+//! Glasspier's application icon artwork, in the look of its control panel, drawn with tiny-skia.
 //!
 //! Shared by the app (`app_icon.rs`: title bar, tray, Start Menu shortcut) and by `build.rs`
 //! (the exe's `.ico` resource) so every place shows the exact same icon. This file must only
@@ -94,15 +94,40 @@ fn tile_path() -> Option<Path> {
     pb.finish()
 }
 
-/// The W, one line from end to end, `zoom` times as large.
-fn w_path(zoom: f32) -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    pb.move_to(21.0, 33.0);
-    pb.cubic_to(25.0, 58.0, 29.0, 68.0, 35.5, 68.0);
-    pb.cubic_to(43.0, 68.0, 44.5, 42.0, 50.0, 42.0);
-    pb.cubic_to(55.5, 42.0, 57.0, 68.0, 64.5, 68.0);
-    pb.cubic_to(71.0, 68.0, 75.0, 58.0, 79.0, 33.0);
-    pb.finish()?.transform(Transform::from_row(zoom, 0.0, 0.0, zoom, 50.0 * (1.0 - zoom), 51.0 * (1.0 - zoom)))
+/// The G whose bar is a pier: a ring open to the right, a deck out over the water and a post under
+/// it, `zoom` times as large. `less` is how much thinner its lines are (for what is inside its edge).
+/// `k` is how large it is drawn, in px a unit.
+fn g_path(zoom: f32, less: f32, k: f32) -> Option<Path> {
+    const MIDDLE: (f32, f32) = (47.0, 50.0);
+    const RADIUS: f32 = 24.0;
+    // from the upper right, over the left, to where the ring ends inside the post (degrees, clockwise from the right)
+    const FROM: f32 = -42.0;
+    const TO: f32 = -326.0;
+    const PARTS: usize = 8;
+    let step = (TO - FROM).to_radians() / PARTS as f32;
+    let bend = 4.0 / 3.0 * (step / 4.0).tan() * RADIUS;
+    let on = |i: usize| {
+        let (sin, cos) = (FROM.to_radians() + step * i as f32).sin_cos();
+        ((MIDDLE.0 + RADIUS * cos, MIDDLE.1 + RADIUS * sin), (-sin * bend, cos * bend))
+    };
+    let mut ring = PathBuilder::new();
+    ring.move_to(on(0).0.0, on(0).0.1);
+    for i in 0..PARTS {
+        let ((p, d), (q, e)) = (on(i), on(i + 1));
+        ring.cubic_to(p.0 + d.0, p.1 + d.1, q.0 - e.0, q.1 - e.1, q.0, q.1);
+    }
+    let straight = |from: (f32, f32), to: (f32, f32)| {
+        let mut pb = PathBuilder::new();
+        pb.move_to(from.0, from.1);
+        pb.line_to(to.0, to.1);
+        pb.finish()
+    };
+    let lines = [(ring.finish(), 12.0), (straight((54.0, 50.0), (79.0, 50.0)), 12.0), (straight((68.0, 52.0), (68.0, 76.0)), 10.0)];
+    let mut all = PathBuilder::new();
+    for (path, width) in lines {
+        all.push_path(&path?.stroke(&line(width - less), k)?);
+    }
+    all.finish()?.transform(Transform::from_row(zoom, 0.0, 0.0, zoom, 50.0 * (1.0 - zoom), 50.0 * (1.0 - zoom)))
 }
 
 /// Blur as a gaussian of `sigma` px would (three box passes each way).
@@ -173,11 +198,11 @@ fn wallpaper(n: u32, k: f32, at: Transform) -> Pixmap {
     pm
 }
 
-/// Render the WinDock icon at `size` × `size` px (premultiplied RGBA).
+/// Render the Glasspier icon at `size` × `size` px (premultiplied RGBA).
 ///
-/// In the look of a macOS icon and of WinDock's panels: a W of glass over the wallpaper of WinDock's
+/// In the look of a macOS icon and of Glasspier's panels: a G of glass over the wallpaper of Glasspier's
 /// pictures, which shows through it blurred and lit. The smaller the icon the whiter the glass (and
-/// the larger the W at the smallest sizes), to keep it readable.
+/// the larger the G at the smallest sizes), to keep it readable.
 pub fn render(size: u32) -> Pixmap {
     let n = size.max(1);
     let (inset, t) = tile_rect(n);
@@ -185,7 +210,7 @@ pub fn render(size: u32) -> Pixmap {
     let at = Transform::from_row(k, 0.0, 0.0, k, inset, inset);
     let mut icon = wallpaper(n, k, at);
 
-    let (wide, zoom) = if is_small(n) { (13.0, 1.18) } else { (13.0, 1.0) };
+    let zoom = if is_small(n) { 1.14 } else { 1.0 };
     let (upper, lower) = match n {
         0..=24 => (1.0, 0.94),
         25..=47 => (0.92, 0.78),
@@ -199,14 +224,14 @@ pub fn render(size: u32) -> Pixmap {
     let mut lit = glass.clone();
     lit.fill_rect(whole, &down(26.0, 76.0, &[(0.0, white(1.0)), (0.5, white(0.4)), (1.0, white(0.8))]), at, None);
 
-    if let Some(w) = w_path(zoom) {
+    if let (Some(outer), Some(inner)) = (g_path(zoom, 0.0, k), g_path(zoom, 1.6, k)) {
         let mut shade = Pixmap::new(n, n).expect("icon size > 0");
-        shade.stroke_path(&w, &solid(rgba(7, 11, 44, 107)), &line(wide), at.pre_translate(0.0, 2.6), None);
+        shade.fill_path(&outer, &solid(rgba(7, 11, 44, 107)), FillRule::Winding, at.pre_translate(0.0, 2.6), None);
         blur(&mut shade, 2.6 * k);
         icon.draw_pixmap(0, 0, shade.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        // the lit glass shows as a line of light along the edge of the W
-        for (from, width) in [(&lit, wide), (&glass, wide - 1.6)] {
-            if let Some(shape) = w.stroke(&line(width), k).and_then(|p| p.transform(at)) {
+        // the lit glass shows as a line of light along the edge of the G
+        for (from, shape) in [(&lit, outer), (&glass, inner)] {
+            if let Some(shape) = shape.transform(at) {
                 icon.fill_path(&shape, &through(from), FillRule::Winding, Transform::identity(), None);
             }
         }
@@ -247,13 +272,20 @@ mod tests {
     }
 
     #[test]
-    fn the_w_stands_out_from_the_wallpaper_at_every_size() {
+    fn the_g_and_its_pier_stand_out_from_the_wallpaper_at_every_size() {
         for size in [16, 20, 24, 28, 32, 40, 48, 68, 256] {
             let pm = render(size);
-            // (the two lows and the peak of the W, and the gaps beside them)
-            for ((x, y), (u, v)) in [((35.5, 67.0), (35.5, 84.0)), ((64.5, 67.0), (64.5, 84.0)), ((50.0, 43.0), (50.0, 20.0)), ((24.0, 45.0), (8.0, 62.0))] {
-                let (w, behind) = (light(&pm, x, y), light(&pm, u, v));
-                assert!(w > behind + 35, "{w} on {behind} at {x},{y}, size {size}");
+            // (the ring's left, top and foot, the pier's deck and its post, each with a gap beside it)
+            for ((x, y), (u, v)) in [
+                ((23.0, 50.0), (8.0, 62.0)),
+                ((47.0, 26.0), (47.0, 11.0)),
+                ((47.0, 74.0), (47.0, 61.5)),
+                ((62.0, 50.0), (55.0, 61.5)),
+                ((76.0, 50.0), (88.0, 60.0)),
+                ((68.0, 74.0), (80.0, 80.0)),
+            ] {
+                let (g, behind) = (light(&pm, x, y), light(&pm, u, v));
+                assert!(g > behind + 30, "{g} on {behind} at {x},{y}, size {size}");
             }
         }
     }

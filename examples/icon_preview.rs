@@ -1,4 +1,4 @@
-//! Renders the WinDock icon at every resource size, plus a preview sheet on dark and light
+//! Renders the Glasspier icon at every resource size, plus a preview sheet on dark and light
 //! backgrounds, into `target/icon_preview/`.
 //!   cargo run --example icon_preview
 #[path = "../src/icon_art.rs"]

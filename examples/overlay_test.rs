@@ -1,4 +1,4 @@
-//! Manual check for WinDock's badge / attention support.
+//! Manual check for Glasspier's badge / attention support.
 //! Opens a window, puts an overlay icon (badge) on its taskbar button and flashes it.
 //!   cargo run --example overlay_test
 use windows::core::w;

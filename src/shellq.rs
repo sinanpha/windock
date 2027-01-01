@@ -1,4 +1,4 @@
-//! WinDock's own calls into Explorer, on a thread of their own: reserving the bars' screen
+//! Glasspier's own calls into Explorer, on a thread of their own: reserving the bars' screen
 //! space (app bars), the taskbar's auto-hide, the user's presence (locked / screen saver).
 //! Each is a synchronous round trip through Explorer, normally well under a millisecond but
 //! hundreds of milliseconds while Explorer (re)starts or the machine lags: on the UI thread
@@ -158,7 +158,7 @@ pub fn set_pos(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
     send(Msg::Job(Job::SetPos { hwnd: hwnd.0 as isize, edge, mon, thickness }));
 }
 
-/// Give the bar's space back, and wait for it: the bar is about to go (or WinDock to end),
+/// Give the bar's space back, and wait for it: the bar is about to go (or Glasspier to end),
 /// and a space nobody takes back would stay reserved.
 pub fn remove(hwnd: HWND) {
     send(Msg::Job(Job::Remove(hwnd.0 as isize)));

@@ -476,10 +476,10 @@ pub fn volume() -> Option<(f32, bool)> {
     pushed_volume()
 }
 
-/// WINDOCK_REALLY=1: what is measured by hand may change brightness and volume for a moment.
+/// GLASSPIER_REALLY=1: what is measured by hand may change brightness and volume for a moment.
 #[cfg(test)]
 pub fn really() -> bool {
-    std::env::var_os("WINDOCK_REALLY").is_some()
+    std::env::var_os("GLASSPIER_REALLY").is_some()
 }
 
 /// The level a slider is dragged to, until Windows says so.

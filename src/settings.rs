@@ -1,4 +1,4 @@
-//! The WinDock desktop application window ("WinDock").
+//! The Glasspier desktop application window ("Glasspier").
 //!
 //! A pure-Rust `tiny-skia` Windows 11 Settings (Fluent Design) application window:
 //! - Unified Mica-dark `#202020` surface seamlessly shared across caption, NavigationView, and content.
@@ -160,7 +160,7 @@ impl Tab {
     #[allow(dead_code)] // indexed by search (Task 7)
     fn subtitle(self) -> &'static str {
         match self {
-            Tab::Overview => tr("Trạng thái WinDock, khởi động cùng Windows và tích hợp hệ thống"),
+            Tab::Overview => tr("Trạng thái Glasspier, khởi động cùng Windows và tích hợp hệ thống"),
             Tab::Dock => tr("Kích thước, hiệu ứng phóng to, nút Start, thùng rác và xem trước cửa sổ"),
             Tab::MenuBar => tr("Thanh trên cùng, định dạng ngày giờ và quản lý icon khay hệ thống"),
             Tab::Pins => tr("Sắp xếp ứng dụng đã ghim (cũng có thể kéo thả trực tiếp trên Dock)"),
@@ -336,7 +336,7 @@ struct Settings {
     title_icon: Pixmap,
     window_active: bool,
     search_hover: bool,
-    /// Caption button under the mouse / held down (WinDock draws its own window buttons).
+    /// Caption button under the mouse / held down (Glasspier draws its own window buttons).
     caption_hover: Option<settings_frame::CaptionButton>,
     caption_pressed: Option<settings_frame::CaptionButton>,
     /// `TrackMouseEvent` armed for the non-client caption buttons.
@@ -383,8 +383,8 @@ fn with<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
     S.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
-/// Live taskbar/tray/bar updates should only run when WinDock itself is active.
-/// In Standby, edits still persist to `config.toml` and take effect when WinDock is re-enabled.
+/// Live taskbar/tray/bar updates should only run when Glasspier itself is active.
+/// In Standby, edits still persist to `config.toml` and take effect when Glasspier is re-enabled.
 fn should_run_live_side_effects(active: bool) -> bool {
     active
 }
@@ -461,12 +461,12 @@ pub fn close() {
     }
 }
 
-/// Open the WinDock app window (or bring it to the front).
+/// Open the Glasspier app window (or bring it to the front).
 pub fn open() {
     open_at(None);
 }
 
-/// Open the WinDock app window directly on the Menu bar tab (e.g. from the tray overflow chevron).
+/// Open the Glasspier app window directly on the Menu bar tab (e.g. from the tray overflow chevron).
 pub fn open_menubar_tab() {
     open_at(Some(Tab::MenuBar));
 }
@@ -528,7 +528,7 @@ fn open_at(initial_tab: Option<Tab>) {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("WinDock.Settings"),
-            w!("WinDock"),
+            w!("Glasspier"),
             style,
             x,
             y,
@@ -1199,7 +1199,7 @@ impl Settings {
                 }
                 if !active {
                     lay.card(
-                        Kind::Info(tr("WinDock đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại WinDock.").into()),
+                        Kind::Info(tr("Glasspier đang tạm tắt — danh sách icon khay sẽ tự cập nhật khi bạn bật lại Glasspier.").into()),
                         Some('\u{E946}'),
                         "",
                         "",
@@ -1273,7 +1273,7 @@ impl Settings {
                     Kind::Toggle(Field::AllMonitors),
                     Some(Field::AllMonitors.glyph()),
                     tr("Dock và Menu bar trên mọi màn hình"),
-                    tr("Tắt để chỉ hiển thị ở màn hình chính (đổi mục này sẽ tự khởi động lại WinDock)"),
+                    tr("Tắt để chỉ hiển thị ở màn hình chính (đổi mục này sẽ tự khởi động lại Glasspier)"),
                     66.0,
                 );
                 lay.card(
@@ -1475,7 +1475,7 @@ impl Settings {
         let cfg_y = quit_y - ng.item_h;
         gfx::fill_rect(pm, item_x, (cfg_y - 6.0 * s).round(), item_w, 1.0, theme::DIVIDER);
         draw_item(pm, &mut sidebar_hots, cfg_y, '\u{E8A5}', tr("Mở file cấu hình"), false, Act::OpenConfig);
-        draw_item(pm, &mut sidebar_hots, quit_y, '\u{E7E8}', tr("Thoát WinDock"), false, Act::QuitApp);
+        draw_item(pm, &mut sidebar_hots, quit_y, '\u{E7E8}', tr("Thoát Glasspier"), false, Act::QuitApp);
 
         self.sidebar_hots = sidebar_hots;
         self.content_hots = content_hots;
@@ -1552,7 +1552,7 @@ impl Settings {
     fn title_layout(&self) -> (settings_frame::FrameMetrics, Option<(f32, f32, f32, f32)>) {
         let m = settings_frame::frame_metrics(self.scale);
         let fs = (theme::FS_CAPTION * self.scale).round();
-        let title_right = m.title_x + gfx::text_width(&gfx::fonts().regular, fs, "WinDock");
+        let title_right = m.title_x + gfx::text_width(&gfx::fonts().regular, fs, "Glasspier");
         let search = settings_frame::search_rect(self.w as f32, title_right, &m);
         (m, search)
     }
@@ -1598,14 +1598,14 @@ impl Settings {
         }
     }
 
-    /// Draw only the title bar anew (app icon, "WinDock", centered search box, window buttons, over
+    /// Draw only the title bar anew (app icon, "Glasspier", centered search box, window buttons, over
     /// Mica); what is under it stays.
     fn render_title(&mut self) {
         let Some(mut frame) = self.frame.take() else { return };
         frame.rows(0, settings_frame::frame_metrics(self.scale).title_h as i32, |pm| self.draw_title(pm));
         if gfx::dump_dir().is_some() {
             let page = if self.searching() { "Search" } else { self.tab.title() };
-            gfx::dump_png(&format!("WinDock_Settings_{}", search::fold(page).replace(' ', "_")), &frame.picture(), theme::MICA_FALLBACK);
+            gfx::dump_png(&format!("Glasspier_Settings_{}", search::fold(page).replace(' ', "_")), &frame.picture(), theme::MICA_FALLBACK);
         }
         self.frame = Some(frame);
     }
@@ -1621,7 +1621,7 @@ impl Settings {
         gfx::draw_image(pm, &self.title_icon, m.icon_x, ((m.title_h - m.icon_size) / 2.0).round(), m.icon_size, 1.0);
         let fs = (theme::FS_CAPTION * s).round();
         let tcol = if self.window_active { theme::TEXT_PRIMARY } else { theme::TEXT_TERTIARY };
-        gfx::draw_text(pm, &fonts.regular, fs, m.title_x, (m.title_h / 2.0 + fs * 0.35).round(), "WinDock", tcol);
+        gfx::draw_text(pm, &fonts.regular, fs, m.title_x, (m.title_h / 2.0 + fs * 0.35).round(), "Glasspier", tcol);
         // Search box
         if let Some((sx, sy, sw, sh)) = search {
             let fill = if self.search_hover { theme::FILL_CONTROL_HOVER } else { theme::FILL_CONTROL };
@@ -1666,7 +1666,7 @@ impl Settings {
         self.draw_caption_buttons(pm, &m);
     }
 
-    /// Overview (`Tổng quan`): a status hero with the WinDock switch, four summary tiles that
+    /// Overview (`Tổng quan`): a status hero with the Glasspier switch, four summary tiles that
     /// open their page, then the Windows integration toggles beside startup and quick actions.
     /// Every action appears once (no repeats of the sidebar or the header).
     #[allow(clippy::too_many_arguments)]
@@ -1691,7 +1691,7 @@ impl Settings {
         let pad = (16.0 * s).round();
         let accent_text = gfx::ACCENT_TEXT;
 
-        // ---- WinDock itself: name, state and the master switch, as high as a tile below.
+        // ---- Glasspier itself: name, state and the master switch, as high as a tile below.
         let hero_y0 = (HEADER_H * s).round() + 4.0 * s;
         let hero_h = (68.0 * s).round();
         let hy = hero_y0 + off;
@@ -1704,7 +1704,7 @@ impl Settings {
         let sw_x = cx + cw - pad - sw_w;
         let tx = cx + 14.0 * s + mark + 12.0 * s;
         let tend = sw_x - 20.0 * s;
-        gfx::draw_text(pm, &fonts.bold, (18.0 * s).round(), tx, hy + 32.0 * s, "WinDock", TEXT);
+        gfx::draw_text(pm, &fonts.bold, (18.0 * s).round(), tx, hy + 32.0 * s, "Glasspier", TEXT);
         let dot = if active { [76, 194, 120, 255] } else { [255, 255, 255, 110] };
         let base = hy + 51.0 * s;
         gfx::fill_circle(pm, tx + 3.5 * s, base - fs_sub * 0.35, 3.5 * s, dot);
@@ -1835,7 +1835,7 @@ impl Settings {
                 self.cfg.reserve_space,
                 Act::Toggle(Field::ReserveSpace),
             ),
-            ('\u{E8A7}', tr("Lối tắt Start Menu"), tr("Tìm WinDock ngay trong Start"), self.start_menu_shortcut, Act::ToggleStartMenu),
+            ('\u{E8A7}', tr("Lối tắt Start Menu"), tr("Tìm Glasspier ngay trong Start"), self.start_menu_shortcut, Act::ToggleStartMenu),
         ];
         let n = rows.len();
         let (lx, lw) = (cols.left_x, cols.left_w);
@@ -2262,7 +2262,7 @@ impl Settings {
 
     // ------------------------------------------------------------ applying
 
-    /// Save `config.toml` and notify Dock/Menu bar when WinDock is active.
+    /// Save `config.toml` and notify Dock/Menu bar when Glasspier is active.
     fn apply(&mut self) {
         self.apply_inner(false);
     }
@@ -2820,7 +2820,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             if failed {
                 let text = windows::core::HSTRING::from(tr("Không đổi được cách khởi động (có thể bạn đã từ chối hộp thoại quyền quản trị)."));
-                MessageBoxW(Some(hwnd), &text, w!("WinDock"), MB_OK | MB_ICONWARNING);
+                MessageBoxW(Some(hwnd), &text, w!("Glasspier"), MB_OK | MB_ICONWARNING);
             }
             LRESULT(0)
         }
@@ -2989,7 +2989,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         0 => if s.nav_compact { tr("Mở rộng menu") } else { tr("Thu gọn menu") },
                         i if i <= Tab::ALL.len() => Tab::ALL[i - 1].title(),
                         i if i == Tab::ALL.len() + 1 => tr("Mở file cấu hình"),
-                        _ => tr("Thoát WinDock"),
+                        _ => tr("Thoát Glasspier"),
                     };
                     let r = s.sidebar_hots.get(i)?.rect;
                     let top = settings_frame::frame_metrics(s.scale).title_h;
@@ -3192,7 +3192,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// The window menu (Restore / Minimize / Maximize / Close) on a title-bar right-click or Alt+Space,
-/// drawn like WinDock's other menus.
+/// drawn like Glasspier's other menus.
 fn window_menu(hwnd: HWND, x: i32, y: i32) {
     use crate::menu::{self, Anchor, Entry};
     let (zoomed, iconic) = unsafe { (IsZoomed(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };

@@ -1,5 +1,5 @@
-//! A small journal, `%APPDATA%\WinDock\windock.log`: when WinDock started, why it ended, monitors
-//! coming and going, panics. WinDock has no console and ends without a crash report when it quits
+//! A small journal, `%APPDATA%\Glasspier\glasspier.log`: when Glasspier started, why it ended, monitors
+//! coming and going, panics. Glasspier has no console and ends without a crash report when it quits
 //! by itself: without this file nobody can tell why it went away. No window titles, file names or
 //! app names ever go in it.
 
@@ -12,7 +12,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 const MAX_BYTES: usize = 64 * 1024;
 
 fn path() -> PathBuf {
-    crate::config::dir().join("windock.log")
+    crate::config::dir().join("glasspier.log")
 }
 
 /// The newer half of `text`, from the start of a line.
@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn the_journal_never_grows_past_its_limit() {
-        let p = std::env::temp_dir().join(format!("windock-log-test-{}.log", std::process::id()));
+        let p = std::env::temp_dir().join(format!("glasspier-log-test-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&p);
         for i in 0..3000 {
             append(&p, &format!("line {i} {}", "x".repeat(60))).unwrap();

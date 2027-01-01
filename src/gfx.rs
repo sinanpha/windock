@@ -438,7 +438,7 @@ impl Canvas {
     pub fn present(&mut self, hwnd: HWND, x: i32, y: i32) {
         static DUMP_DIR: OnceLock<Option<String>> = OnceLock::new();
         if let Some(s) = self.surface.as_mut() {
-            let dump = DUMP_DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref();
+            let dump = DUMP_DIR.get_or_init(|| std::env::var("GLASSPIER_DUMP").ok()).as_deref();
             s.present_inplace(hwnd, x, y, dump);
         }
     }
@@ -515,7 +515,7 @@ impl Frame {
         }
     }
 
-    /// A copy, for tests and `WINDOCK_DUMP`.
+    /// A copy, for tests and `GLASSPIER_DUMP`.
     pub fn picture(&mut self) -> Pixmap {
         let (w, h) = self.size();
         let mut bytes = self.surface.bytes_mut().to_vec();
@@ -524,7 +524,7 @@ impl Frame {
     }
 }
 
-/// WinDock's accent: a deep, saturated blue (in the spirit of macOS dark-mode system blue)
+/// Glasspier's accent: a deep, saturated blue (in the spirit of macOS dark-mode system blue)
 /// used for fills such as switches, selections and check marks. Fixed, so the app keeps
 /// one refined look instead of the washed-out pastel Windows derives for dark mode.
 pub const ACCENT: Rgba = [10, 132, 255, 255];
@@ -669,10 +669,10 @@ mod tests {
 
 pub fn dump_dir() -> Option<&'static str> {
     static DIR: OnceLock<Option<String>> = OnceLock::new();
-    DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref()
+    DIR.get_or_init(|| std::env::var("GLASSPIER_DUMP").ok()).as_deref()
 }
 
-/// Debug aid: when `WINDOCK_DUMP=<dir>` is set, save `pm` composited over `bg` as `<dir>/<name>.png`
+/// Debug aid: when `GLASSPIER_DUMP=<dir>` is set, save `pm` composited over `bg` as `<dir>/<name>.png`
 /// (used for normal windows and popups, which `Canvas::present` does not cover).
 pub fn dump_png(name: &str, pm: &Pixmap, bg: Rgba) {
     let Some(dir) = dump_dir() else { return };

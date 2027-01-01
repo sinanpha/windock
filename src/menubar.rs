@@ -909,7 +909,7 @@ fn app_window_menu() {
         items.push(crate::menu::Entry::danger_item(4, tr("Đóng cửa sổ"), Some('\u{E8BB}')));
         items.push(crate::menu::Entry::Separator);
     }
-    items.push(crate::menu::Entry::item(5, tr("Mở cài đặt WinDock"), Some('\u{E713}')));
+    items.push(crate::menu::Entry::item(5, tr("Mở cài đặt Glasspier"), Some('\u{E713}')));
 
     match crate::menu::show(hwnd, anchor, &items) {
         1 if valid => util::minimize_window(fg),
@@ -940,7 +940,7 @@ fn overflow_chevron_menu() {
     let items = vec![
         crate::menu::Entry::item(1, tr("Quản lý icon khay hệ thống…"), Some('\u{EA8F}')),
         crate::menu::Entry::Separator,
-        crate::menu::Entry::item(2, tr("Mở cài đặt WinDock"), Some('\u{E713}')),
+        crate::menu::Entry::item(2, tr("Mở cài đặt Glasspier"), Some('\u{E713}')),
     ];
     match crate::menu::show(hwnd, anchor, &items) {
         1 => crate::settings::open_menubar_tab(),
@@ -1027,7 +1027,7 @@ fn panel_page(hit: Hit) -> Option<crate::panel_ui::Page> {
 }
 
 /// What a click is on, for `util::click_after_flyout`: a right click on the clock or a status icon
-/// brings up the bar's menu instead of its panel, and WinDock's own panels (`own_panels`) do not
+/// brings up the bar's menu instead of its panel, and Glasspier's own panels (`own_panels`) do not
 /// close those of Windows.
 fn click_on(pressed: Option<Hit>, start_pressed: bool, right: bool, own_panels: bool) -> ClickOn {
     match pressed {
@@ -1622,7 +1622,7 @@ fn create_one(cfg: &Config, m: &util::Monitor, primary: bool) {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("WinDock.MenuBar"),
-            w!("WinDock Menu Bar"),
+            w!("Glasspier Menu Bar"),
             WS_POPUP,
             0,
             0,

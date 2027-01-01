@@ -96,7 +96,7 @@ unsafe fn try_show(view: i32) -> Option<()> {
     let options = query(&options.cast::<IUnknown>().ok()?, &IID_SHOW_OPTIONS)?;
     slot::<SetI32Fn>(options.as_raw(), SLOT_OPTIONS_SET_INPUT_KIND)(options.as_raw(), INPUT_MOUSE).ok().ok()?;
 
-    // Let the flyout take the foreground (WinDock got the click, so it may hand that on); without
+    // Let the flyout take the foreground (Glasspier got the click, so it may hand that on); without
     // it the flyout neither light-dismisses on an outside click nor counts as "in front".
     if let Some(o3) = query(&options, &IID_SHOW_OPTIONS3) {
         let _ = slot::<SetBoolFn>(o3.as_raw(), SLOT_OPTIONS3_SET_TRANSFER_FG)(o3.as_raw(), true);

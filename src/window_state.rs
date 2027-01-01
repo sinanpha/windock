@@ -3,7 +3,7 @@
 //! Some multi-process/multi-profile apps (notably Chromium when another profile window is
 //! minimized) ignore their own saved `maximized = true` preference on relaunch and open in
 //! a tiled normal window. Recording per-entry maximized state on steady refreshes lets
-//! WinDock restore maximized windows reliably while respecting when a user intentionally
+//! Glasspier restore maximized windows reliably while respecting when a user intentionally
 //! un-maximizes a window.
 
 use std::collections::HashMap;
@@ -33,7 +33,7 @@ struct Store {
 }
 
 /// Without apps known by their command line: every other document or port would add a line, and
-/// WinDock never starts them by that key.
+/// Glasspier never starts them by that key.
 fn without_command_keys(mut maximized: HashMap<String, bool>) -> HashMap<String, bool> {
     maximized.retain(|k, _| !crate::apps::is_command_key(k));
     maximized
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn apps_known_by_their_command_line_leave_no_line_in_the_file() {
-        // every other document or port would add one, and WinDock never starts them by it
+        // every other document or port would add one, and Glasspier never starts them by it
         let run = r"c:\python\pythonw.exe|0516404936cbfac4";
         let mut s = Store::in_memory();
         assert!(!s.observe(run, true, Instant::now()));

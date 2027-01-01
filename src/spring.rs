@@ -2,7 +2,7 @@
 //! dock icon of a running app for a moment and its window comes to the front, so the drag
 //! can be dropped straight into it.
 //!
-//! Driven by polled cursor and mouse-button state rather than OLE drag events: when WinDock
+//! Driven by polled cursor and mouse-button state rather than OLE drag events: when Glasspier
 //! runs as administrator, Windows (UIPI) never delivers drag events from normal apps such as
 //! File Explorer, Chrome or Outlook to it, but the cursor and the button state are still
 //! visible to it.

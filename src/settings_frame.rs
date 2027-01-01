@@ -1,4 +1,4 @@
-//! Pure geometry of the WinDock app window chrome (Task Manager style): the 48px custom
+//! Pure geometry of the Glasspier app window chrome (Task Manager style): the 48px custom
 //! title bar with its centered search box, hit testing, and the NavigationView pane.
 //! No Win32 calls here, so everything is unit-tested.
 
@@ -48,7 +48,7 @@ pub fn search_rect(win_w: f32, title_text_right: f32, m: &FrameMetrics) -> Optio
     Some((x, y, w, m.search_h))
 }
 
-/// The window buttons WinDock draws itself in its title bar. (The system ones are sized for
+/// The window buttons Glasspier draws itself in its title bar. (The system ones are sized for
 /// the standard caption, so in our 48px bar they sat high, and hugged the screen edge when
 /// the window was maximized.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub enum TitleHit {
     /// Empty title bar: drag to move, double-click to maximize.
     Caption,
     Search,
-    /// One of WinDock's minimize / maximize / close buttons.
+    /// One of Glasspier's minimize / maximize / close buttons.
     Button(CaptionButton),
     ResizeTop,
     Client,

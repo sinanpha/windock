@@ -1,4 +1,4 @@
-//! Opt-in profiler: `WINDOCK_PROF=<file>` counts and times window messages and WinEvent
+//! Opt-in profiler: `GLASSPIER_PROF=<file>` counts and times window messages and WinEvent
 //! callbacks (wall time and CPU cycles) and rewrites `<file>` every 10 s. Off (one atomic load) otherwise.
 
 use std::cell::RefCell;
@@ -24,7 +24,7 @@ pub fn enabled() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let on = std::env::var_os("WINDOCK_PROF").is_some();
+            let on = std::env::var_os("GLASSPIER_PROF").is_some();
             STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }
@@ -77,7 +77,7 @@ fn cycles() -> u64 {
 }
 
 fn dump(s: &Stats) {
-    let Some(mut path) = std::env::var_os("WINDOCK_PROF") else { return };
+    let Some(mut path) = std::env::var_os("GLASSPIER_PROF") else { return };
     // Each thread keeps its own counts: threads other than the UI thread write to `<file>.<name>`.
     if let Some(name) = std::thread::current().name().filter(|n| *n != "main") {
         path.push(format!(".{name}"));

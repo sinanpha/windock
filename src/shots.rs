@@ -265,12 +265,12 @@ fn scene(out: &str, wall: &Pixmap, k: f32, panels: &[(f32, f32, Model)]) {
     pm.save_png(out).unwrap();
 }
 
-/// By hand, for docs/images/make: draws into the folder named by WINDOCK_SHOTS, where the
+/// By hand, for docs/images/make: draws into the folder named by GLASSPIER_SHOTS, where the
 /// wallpapers are. For a screen at 200 %.
 #[test]
 #[ignore]
 fn parts() {
-    let Ok(dir) = std::env::var("WINDOCK_SHOTS") else { return };
+    let Ok(dir) = std::env::var("GLASSPIER_SHOTS") else { return };
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -311,7 +311,7 @@ fn parts() {
     for (lang, w, clock) in [("en", &EN, "Fri 15 Jan  9:41 AM"), ("vi", &VI, "T6 15 Thg1  9:41")] {
         crate::i18n::init(lang);
         crate::dock::picture(&cfg, &screen, &apps, 5.0, 1.0, true).0.save_png(format!("{dir}/dock-{lang}.png")).unwrap();
-        crate::menubar::picture(&cfg, &screen, 1440, ("WinDock", ""), &tray, clock, Some(Page::Controls)).0.save_png(format!("{dir}/bar-{lang}.png")).unwrap();
+        crate::menubar::picture(&cfg, &screen, 1440, ("Glasspier", ""), &tray, clock, Some(Page::Controls)).0.save_png(format!("{dir}/bar-{lang}.png")).unwrap();
         let window = crate::settings::picture((930.0, 700.0), S, lang);
         let mut desk = wall("hero");
         put(&mut desk, &window, 30.0, 60.0);

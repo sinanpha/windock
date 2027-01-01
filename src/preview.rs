@@ -144,7 +144,7 @@ fn ensure() {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("WinDock.Preview"),
-            w!("WinDock Preview"),
+            w!("Glasspier Preview"),
             WS_POPUP,
             0,
             0,
@@ -434,7 +434,7 @@ impl Preview {
         let s = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
         let k = self.k;
         let fonts = gfx::fonts();
-        // Same surface as WinDock menus: shell-like #2C2C2C tint over Acrylic, solid fallback.
+        // Same surface as Glasspier menus: shell-like #2C2C2C tint over Acrylic, solid fallback.
         pm.fill(tiny_skia::Color::TRANSPARENT);
         let surface = if self.acrylic { theme::FLYOUT_TINT } else { theme::FLYOUT_SOLID };
         gfx::fill_rrect(pm, 0.0, 0.0, w as f32, h as f32, theme::RADIUS_OVERLAY * s, surface);

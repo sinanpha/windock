@@ -2,7 +2,7 @@
 
     python docs/images/make/make.py
 
-Everything is drawn by WinDock's own code (src/shots.rs) with made-up data: nothing of the screen
+Everything is drawn by Glasspier's own code (src/shots.rs) with made-up data: nothing of the screen
 or of this computer's networks, devices and notifications gets into the pictures.
 """
 import os, subprocess, sys, tempfile
@@ -45,7 +45,7 @@ def dock(tmp):
 
 def main(tmp):
     subprocess.run([sys.executable, here / 'walls.py', tmp], check=True)
-    subprocess.run(['cargo', 'test', '--release', '--bin', 'windock', 'shots::parts', '--', '--ignored'], cwd=root, check=True, env={**os.environ, 'WINDOCK_SHOTS': str(tmp)})
+    subprocess.run(['cargo', 'test', '--release', '--bin', 'glasspier', 'shots::parts', '--', '--ignored'], cwd=root, check=True, env={**os.environ, 'GLASSPIER_SHOTS': str(tmp)})
     compose(tmp)
 
 def compose(tmp, only=()):

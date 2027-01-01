@@ -1,8 +1,8 @@
 //! Single-window tabbed File Explorer mode (browser-like behavior for Windows 11).
 //!
-//! When enabled, WinDock watches for newly shown `CabinetWClass` windows on a dedicated STA
+//! When enabled, Glasspier watches for newly shown `CabinetWClass` windows on a dedicated STA
 //! worker thread using `SetWinEventHook` (zero DLL injection into `explorer.exe`). Whenever
-//! a second File Explorer window opens, WinDock reads its folder PIDL (and optional `/select`
+//! a second File Explorer window opens, Glasspier reads its folder PIDL (and optional `/select`
 //! item) through COM `IShellWindows`, opens a new tab in the primary File Explorer window via
 //! `WM_COMMAND 0xA21B` (with `Ctrl+T` fallback), navigates that new tab to the exact PIDL via
 //! `IShellBrowser::BrowseObject`, and closes the redundant window.
@@ -48,7 +48,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static MERGE_ON_START: AtomicBool = AtomicBool::new(false);
 static SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 static FG_IS_CABINET: AtomicBool = AtomicBool::new(false);
-/// Until when WinDock leaves File Explorer's windows alone (no COM calls into them): a window a
+/// Until when Glasspier leaves File Explorer's windows alone (no COM calls into them): a window a
 /// tab was just dragged out into is still being built, and calls into it only slow it down.
 static QUIET_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -70,10 +70,10 @@ fn is_quiet() -> bool {
     QUIET_UNTIL.lock().ok().and_then(|q| *q).is_some_and(|t| Instant::now() < t)
 }
 
-/// When WinDock itself last opened something (an app, a file, a folder).
+/// When Glasspier itself last opened something (an app, a file, a folder).
 static OWN_LAUNCH: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// WinDock is about to open something. Its Dock and menu bar never take the foreground, so a
+/// Glasspier is about to open something. Its Dock and menu bar never take the foreground, so a
 /// File Explorer window that was in front stays in front, and the window a folder opens in must
 /// not be taken for a tab dragged out of it.
 pub fn note_own_launch() {
@@ -82,7 +82,7 @@ pub fn note_own_launch() {
     }
 }
 
-fn launched_by_windock_recently() -> bool {
+fn launched_by_glasspier_recently() -> bool {
     OWN_LAUNCH
         .lock()
         .ok()
@@ -247,7 +247,7 @@ fn tracker() -> &'static Mutex<TabTracker> {
     TRACKER.get_or_init(|| Mutex::new(TabTracker::default()))
 }
 
-/// Tracks each open `CabinetWClass` window's `ShellTabWindowClass` children so WinDock can
+/// Tracks each open `CabinetWClass` window's `ShellTabWindowClass` children so Glasspier can
 /// distinguish tearing a tab out into a new browser-like window from opening a new folder.
 #[derive(Default)]
 struct TabTracker {
@@ -542,7 +542,7 @@ fn worker_main() {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
-        // folder windows open before WinDock started: their process, for the title hook
+        // folder windows open before Glasspier started: their process, for the title hook
         let cab = FindWindowW(windows::core::w!("CabinetWClass"), PCWSTR::null()).unwrap_or_default();
         if !cab.is_invalid() {
             let mut pid = 0u32;
@@ -837,7 +837,7 @@ fn open_shell_windows() -> Option<IShellWindows> {
 // "Show in folder", VS Code, Zalo, Run, etc.) re-opens a folder already open in an *inactive*
 // tab, `shell32` calls `IShellWindows::FindWindowSW`, hits that inactive tab, restores the
 // `CabinetWClass` frame, and fails to switch WinUI 3's `TabView` — never spawning a second
-// window for WinDock to intercept.
+// window for Glasspier to intercept.
 //
 // Replacing only *inactive* tabs' `IShellWindows` lookup PIDL with a synthetic non-colliding
 // sentinel via `IShellWindows::OnNavigate` keeps `IShellWindows::Item`, `IShellBrowser`, and
@@ -2577,7 +2577,7 @@ fn merge_window(
 
     // The File Explorer window in use before this one appeared: the one a tab leaves when it is
     // dragged out (its tab count from before, as the tracker last saw it).
-    let source = (!ignore_bypass && !launched_by_windock_recently())
+    let source = (!ignore_bypass && !launched_by_glasspier_recently())
         .then(|| tracker().lock().ok().and_then(|tr| {
             let src = tr.last_fg_cabinet.filter(|&c| c != sec_raw)?;
             let before = tr.cabinets.get(&src).map_or(0, Vec::len);

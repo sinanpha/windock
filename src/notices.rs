@@ -26,7 +26,7 @@ pub struct Notice {
     pub when: i64,
 }
 
-/// None: Windows does not let WinDock read them.
+/// None: Windows does not let Glasspier read them.
 pub type List = Option<Vec<Notice>>;
 
 /// How long a removed one stays hidden though Windows still lists it.
@@ -232,7 +232,7 @@ mod tests {
         let l = UserNotificationListener::Current().unwrap();
         println!("Windows has {}, listed {}", l.GetNotificationsAsync(NotificationKinds::Toast).unwrap().join().unwrap().Size().unwrap(), read().unwrap().len());
         let w = Watcher::start(HWND::default(), 0);
-        let own = || w.list().flatten().unwrap_or_default().into_iter().filter(|n| n.title.starts_with("WinDock test")).map(|n| (n.id, n.title, n.body.len(), n.app)).collect::<Vec<_>>();
+        let own = || w.list().flatten().unwrap_or_default().into_iter().filter(|n| n.title.starts_with("Glasspier test")).map(|n| (n.id, n.title, n.body.len(), n.app)).collect::<Vec<_>>();
         let t = std::time::Instant::now();
         while w.list().is_none() {
             std::thread::sleep(Duration::from_millis(1));

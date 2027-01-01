@@ -1,4 +1,4 @@
-//! Windows 11 Fluent (WinUI 3) dark design tokens shared by every WinDock surface:
+//! Windows 11 Fluent (WinUI 3) dark design tokens shared by every Glasspier surface:
 //! the app window, context menus, the tray overflow drawer, window previews and tooltips.
 //! Values are WinUI 3 dark-theme tokens expressed as straight RGBA.
 

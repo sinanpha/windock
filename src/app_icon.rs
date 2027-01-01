@@ -1,4 +1,4 @@
-//! WinDock's own application icon (tiny-skia vector render + Win32 HICON)
+//! Glasspier's own application icon (tiny-skia vector render + Win32 HICON)
 //! and Start Menu shortcut management.
 
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 
-/// Render the WinDock application icon into a premultiplied RGBA pixmap.
+/// Render the Glasspier application icon into a premultiplied RGBA pixmap.
 pub fn render_pixmap(size: u32) -> Pixmap {
     crate::icon_art::render(size.max(1))
 }
@@ -21,7 +21,7 @@ fn zero_mask_bytes(size: u32) -> Vec<u8> {
     vec![0u8; (stride * size) as usize]
 }
 
-/// Create a Win32 HICON from WinDock's vector icon. Caller owns and should DestroyIcon when done.
+/// Create a Win32 HICON from Glasspier's vector icon. Caller owns and should DestroyIcon when done.
 pub fn create_hicon(size: u32) -> Option<HICON> {
     let sz = size.clamp(16, 256) as i32;
     let pm = render_pixmap(sz as u32);
@@ -82,19 +82,29 @@ pub fn create_hicon(size: u32) -> Option<HICON> {
     }
 }
 
-/// Path to WinDock's Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\WinDock.lnk`).
+/// Path to Glasspier's Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Glasspier.lnk`).
 pub fn start_menu_shortcut_path() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs\WinDock.lnk")
+    PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs\Glasspier.lnk")
 }
 
 pub fn start_menu_shortcut_exists() -> bool {
     start_menu_shortcut_path().exists()
 }
 
-/// Create or remove WinDock's Start Menu shortcut so it can be launched from Windows Search / Start.
+/// Create or remove Glasspier's Start Menu shortcut so it can be launched from Windows Search / Start.
 pub fn set_start_menu_shortcut(enable: bool) -> bool {
     let path = start_menu_shortcut_path();
+    set_shortcut(&path, enable)
+}
+
+/// WinDock's shortcut becomes ours.
+pub fn take_over_from_windock() {
+    let new = start_menu_shortcut_path();
+    crate::moved::shortcut(&new.with_file_name("WinDock.lnk"), &new, |p| set_shortcut(p, true));
+}
+
+fn set_shortcut(path: &std::path::Path, enable: bool) -> bool {
     if !enable {
         if !path.exists() {
             return true;
@@ -111,7 +121,7 @@ pub fn set_start_menu_shortcut(enable: bool) -> bool {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&HSTRING::from(&exe_str))?;
             link.SetArguments(&HSTRING::from("--settings"))?;
-            link.SetDescription(&HSTRING::from("WinDock — Dock & Menu Bar"))?;
+            link.SetDescription(&HSTRING::from("Glasspier — Dock & Menu Bar"))?;
             let _ = link.SetIconLocation(&HSTRING::from(&exe_str), 0);
             let pf: IPersistFile = link.cast()?;
             pf.Save(&HSTRING::from(path.as_os_str()), true)?;
@@ -137,9 +147,9 @@ mod tests {
     }
 
     #[test]
-    fn start_menu_path_points_to_windock_lnk() {
+    fn start_menu_path_points_to_glasspier_lnk() {
         let p = start_menu_shortcut_path();
-        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("WinDock.lnk"));
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("Glasspier.lnk"));
         assert!(p.to_string_lossy().to_lowercase().contains("start menu\\programs"));
     }
 

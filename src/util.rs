@@ -20,7 +20,7 @@ pub const WM_APP_TRAY: u32 = WM_APP + 2; // menubar: tray icons changed
 pub const WM_APP_APPBAR: u32 = WM_APP + 3; // appbar callback
 pub const WM_APP_FOREGROUND: u32 = WM_APP + 4; // foreground window / title changed
 pub const WM_APP_REDRAW: u32 = WM_APP + 5; // dock: repaint only
-pub const WM_APP_SETTINGS: u32 = WM_APP + 6; // dock: open the settings window (from `windock --settings`)
+pub const WM_APP_SETTINGS: u32 = WM_APP + 6; // dock: open the settings window (from `glasspier --settings`)
 pub const WM_APP_RELOAD: u32 = WM_APP + 7; // dock / menubar: config changed, re-read it
 pub const WM_APP_HOST_TRAY: u32 = WM_APP + 8; // host: standby Explorer tray icon callback
 pub const WM_APP_SYSINFO: u32 = WM_APP + 9; // menubar: audio/network status changed asynchronously
@@ -49,7 +49,7 @@ pub fn post(a: &AtomicIsize, msg: u32) {
     }
 }
 
-/// One of WinDock's bars (a dock or a menu bar, on any monitor).
+/// One of Glasspier's bars (a dock or a menu bar, on any monitor).
 pub fn is_own_window(h: HWND) -> bool {
     h == hwnd_of(&DOCK_HWND) || h == hwnd_of(&MENUBAR_HWND) || {
         let c = class_name(h);
@@ -645,12 +645,12 @@ fn syscommand(h: HWND, cmd: u32) {
     }
 }
 
-/// How long WinDock waits for another app to answer before treating it as busy.
+/// How long Glasspier waits for another app to answer before treating it as busy.
 const ANSWER_MS: u32 = 150;
 
 /// Does the window's app answer within [`ANSWER_MS`]? Every synchronous call into another
 /// app's window (ShowWindow, SetWindowPos, BringWindowToTop…) waits until that app handles
-/// it: a hung or busy app would freeze WinDock's UI thread with it. Those calls go
+/// it: a hung or busy app would freeze Glasspier's UI thread with it. Those calls go
 /// asynchronously (or are skipped) when it doesn't answer.
 pub fn answers(h: HWND) -> bool {
     unsafe {
@@ -784,7 +784,7 @@ pub fn window_op_async(op: WindowOp) {
 pub fn focus_window(h: HWND) {
     unsafe {
         restore_window(h);
-        // 1. Plain SetForegroundWindow: succeeds whenever WinDock received the last input (dock/preview click).
+        // 1. Plain SetForegroundWindow: succeeds whenever Glasspier received the last input (dock/preview click).
         if SetForegroundWindow(h).as_bool() || is_foreground_of(h) {
             return;
         }
@@ -805,7 +805,7 @@ pub fn focus_window(h: HWND) {
         if is_foreground_of(h) {
             return;
         }
-        // 3. Last resort: a zero-distance mouse move (cursor is over WinDock's own dock/preview after a click),
+        // 3. Last resort: a zero-distance mouse move (cursor is over Glasspier's own dock/preview after a click),
         //    which refreshes "last input" ownership without any visible effect or keystroke reaching other apps.
         let mv = INPUT {
             r#type: INPUT_MOUSE,
@@ -1086,7 +1086,7 @@ pub fn launch_verb(verb: &str, path: &str, args: Option<&str>) {
 
 /// Opening a `shell:AppsFolder\<app>` item in our own process leaves ~14 registry-key handles of
 /// the item's verb menu open in the shell's code, on every launch, whatever thread or flags are
-/// used: WinDock grew by hundreds of handles and megabytes over a day of Dock clicks. Explorer
+/// used: Glasspier grew by hundreds of handles and megabytes over a day of Dock clicks. Explorer
 /// opens such items for us instead (~40 ms, no CPU or handles of ours). Plain programs and files
 /// leak nothing and still open in-process.
 fn opens_via_explorer(verb: &str, path: &str, args: Option<&str>) -> bool {
@@ -1163,7 +1163,7 @@ fn fullscreen_cache_lookup(entries: &[(RECT, bool, Instant)], mon: RECT, now: In
 /// a video can stay full screen on one monitor while you work on another.
 pub fn foreground_is_fullscreen(mon: &RECT) -> bool {
     static DUMP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DUMP_ON.get_or_init(|| std::env::var_os("WINDOCK_DUMP").is_some()) {
+    if *DUMP_ON.get_or_init(|| std::env::var_os("GLASSPIER_DUMP").is_some()) {
         return false; // debug runs render even on the lock screen
     }
     let now = Instant::now();
@@ -1410,7 +1410,7 @@ pub fn fit_new_window(h: HWND) {
             return;
         }
         let Some(f) = fitted_frame(&frame, &mi.rcWork) else { return };
-        // a busy app would block WinDock in SetWindowPos (it waits for the app's answer)
+        // a busy app would block Glasspier in SetWindowPos (it waits for the app's answer)
         if !answers(h) {
             fit_later(h);
             return;
@@ -1520,7 +1520,7 @@ unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     }
     let cls = class_name(h);
     if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "IslandWindow")
-        || cls.starts_with("WinDock.")
+        || cls.starts_with("Glasspier.")
     {
         return None;
     }
@@ -1529,12 +1529,12 @@ unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
 
 // ---------------------------------------------------------------- app bars
 
-/// lParam of WinDock's own TaskbarCreated broadcast (Explorer's is 0; apps only look at the
+/// lParam of Glasspier's own TaskbarCreated broadcast (Explorer's is 0; apps only look at the
 /// message). A flag set around the broadcast would not do: our tray broadcasts from its own
 /// thread, and the bars on the UI thread get the message only after it returns.
 pub const SELF_BROADCAST_MARK: LPARAM = LPARAM(0x5744_4B21); // "WDK!"
 
-/// TaskbarCreated from WinDock itself (tray start), not an Explorer restart.
+/// TaskbarCreated from Glasspier itself (tray start), not an Explorer restart.
 pub fn is_own_taskbar_created(lp: LPARAM) -> bool {
     lp == SELF_BROADCAST_MARK
 }
@@ -1543,7 +1543,7 @@ pub fn is_own_taskbar_created(lp: LPARAM) -> bool {
 /// they register and reserve again when it fires.
 pub const T_APPBAR_RETRY: usize = 0x5A11;
 
-/// WinDock's own `SHAppBarMessage` calls in flight: our tray (on its own thread) gives them
+/// Glasspier's own `SHAppBarMessage` calls in flight: our tray (on its own thread) gives them
 /// more time to reach a busy Explorer than other apps' calls.
 pub static OWN_APPBAR_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1555,7 +1555,7 @@ pub fn shappbar(msg: u32, abd: &mut windows::Win32::UI::Shell::APPBARDATA) -> us
 }
 
 /// How long app bars wait after an `ABN_POSCHANGED` before checking their position again.
-/// Every check (`ABM_QUERYPOS`) is a synchronous round trip through Explorer, and the shell sends these in bursts (all four WinDock bars set their position at
+/// Every check (`ABM_QUERYPOS`) is a synchronous round trip through Explorer, and the shell sends these in bursts (all four Glasspier bars set their position at
 /// start, and each change notifies the others): one check per burst instead of one per message.
 pub const APPBAR_SETTLE_MS: u32 = 150;
 
@@ -1658,7 +1658,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let name = windows::core::w!("WinDockTestRestoring");
+            let name = windows::core::w!("GlasspierTestRestoring");
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() });
             let style = WS_OVERLAPPEDWINDOW;
             let h = CreateWindowExW(Default::default(), name, name, style, 300, 250, 1000, 700, None, None, None, None).unwrap();
@@ -1676,7 +1676,7 @@ mod tests {
 
     #[test]
     fn a_window_a_slow_app_is_still_restoring_keeps_its_size() {
-        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }; // as WinDock
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }; // as Glasspier
         let (h, thread) = restoring_window(Duration::from_millis(140));
         let size = || {
             let mut r = RECT::default();
@@ -1716,7 +1716,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let name = windows::core::w!("WinDockTestMinimizing");
+            let name = windows::core::w!("GlasspierTestMinimizing");
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() });
             let h = CreateWindowExW(Default::default(), name, name, WS_OVERLAPPEDWINDOW, 300, 0, 800, 600, None, None, None, None).unwrap();
             // its title above the screen: it needs fitting whether or not the bars reserve space
@@ -1728,10 +1728,10 @@ mod tests {
                 DispatchMessageW(&msg);
             }
         });
-        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }; // as WinDock
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }; // as Glasspier
         let h = HWND(rx.recv().unwrap() as *mut _);
         let seen = || FIT_SEEN.with(|s| s.borrow().contains(&(h.0 as isize)));
-        // (at once: a WinDock that is running looks at new windows too)
+        // (at once: a Glasspier that is running looks at new windows too)
         MINIMIZE.store(true, Ordering::SeqCst);
         fit_new_window(h);
         let (minimized, counted) = (unsafe { IsIconic(h).as_bool() }, seen());

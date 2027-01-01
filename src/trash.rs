@@ -135,7 +135,7 @@ pub fn start_watch() {
     });
 }
 
-/// Ask the watcher to re-check the Recycle Bin (e.g. after emptying or recycling from WinDock).
+/// Ask the watcher to re-check the Recycle Bin (e.g. after emptying or recycling from Glasspier).
 pub fn trigger_check() {
     let h = HWND(WATCH_HWND.load(Ordering::Acquire) as *mut _);
     if !h.is_invalid() {

@@ -325,7 +325,7 @@ impl MenuPanel {
         let Some(mut frame) = gfx::Frame::reuse(self.frame.take(), w, h) else { return };
         frame.rows(0, h, |pm| self.draw(pm, active_submenu_idx));
         if gfx::dump_dir().is_some() {
-            gfx::dump_png("WinDock_Menu", &frame.picture(), [32, 32, 32, 255]);
+            gfx::dump_png("Glasspier_Menu", &frame.picture(), [32, 32, 32, 255]);
         }
         self.frame = Some(frame);
         unsafe {
@@ -642,7 +642,7 @@ pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
                 PostQuitMessage(msg.wParam.0 as i32);
                 break;
             }
-            // Clicking any other WinDock window (including WS_EX_NOACTIVATE Dock / MenuBar)
+            // Clicking any other Glasspier window (including WS_EX_NOACTIVATE Dock / MenuBar)
             // dismisses the menu cleanly instead of leaving it stranded.
             if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN) {
                 let inside = ACTIVE.with(|a| a.borrow().as_ref().map(|m| m.is_menu_hwnd(msg.hwnd)).unwrap_or(false));

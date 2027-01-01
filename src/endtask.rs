@@ -51,7 +51,7 @@ impl Plan {
     }
 }
 
-/// Processes WinDock never stops: the shell and the frame hosts that serve every app.
+/// Processes Glasspier never stops: the shell and the frame hosts that serve every app.
 const SHELL: [&str; 6] = [
     "explorer.exe",
     "applicationframehost.exe",
