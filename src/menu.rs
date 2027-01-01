@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PixmapMut};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -255,16 +255,16 @@ struct MenuPanel {
     rows: Vec<(f32, f32)>,
     hover: Option<usize>,
     tracking: bool,
-    pm: Option<Pixmap>,
+    frame: Option<gfx::Frame>,
 }
 
 /// A menu with the mouse over the row numbered `hover`.
 #[cfg(test)]
 pub(crate) fn picture(items: Vec<Entry>, hover: usize, scale: f32) -> Pixmap {
     let (w, h, gutter, rows) = MenuPanel::measure(&items, scale);
-    let mut m = MenuPanel { hwnd: HWND::default(), items, scale, acrylic: false, accent: [76, 194, 255, 255], x: 0, y: 0, w, h, gutter, rows, hover: Some(hover), tracking: false, pm: None };
+    let mut m = MenuPanel { hwnd: HWND::default(), items, scale, acrylic: false, accent: [76, 194, 255, 255], x: 0, y: 0, w, h, gutter, rows, hover: Some(hover), tracking: false, frame: None };
     m.render(None);
-    m.pm.take().unwrap()
+    m.frame.take().unwrap().picture()
 }
 
 impl MenuPanel {
@@ -322,10 +322,19 @@ impl MenuPanel {
 
     fn render(&mut self, active_submenu_idx: Option<usize>) {
         let (w, h) = (self.w.max(1), self.h.max(1));
-        if self.pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
-            self.pm = Pixmap::new(w as u32, h as u32);
+        let Some(mut frame) = gfx::Frame::reuse(self.frame.take(), w, h) else { return };
+        frame.rows(0, h, |pm| self.draw(pm, active_submenu_idx));
+        if gfx::dump_dir().is_some() {
+            gfx::dump_png("WinDock_Menu", &frame.picture(), [32, 32, 32, 255]);
         }
-        let Some(pm) = self.pm.as_mut() else { return };
+        self.frame = Some(frame);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn draw(&self, pm: &mut PixmapMut, active_submenu_idx: Option<usize>) {
+        let (w, h) = (pm.width(), pm.height());
         let s = self.scale;
         let m = menu_metrics(s);
         let fonts = gfx::fonts();
@@ -339,7 +348,7 @@ impl MenuPanel {
         let surface = if self.acrylic { theme::FLYOUT_TINT } else { theme::FLYOUT_SOLID };
         gfx::fill_rrect(pm, 0.0, 0.0, wf, hf, theme::RADIUS_OVERLAY * s, surface);
 
-        let row_bg = |pm: &mut Pixmap, ry: f32, rh: f32, c: Rgba| {
+        let row_bg = |pm: &mut PixmapMut, ry: f32, rh: f32, c: Rgba| {
             let x = m.side_margin;
             gfx::fill_rrect(pm, x, ry, wf - 2.0 * x, rh, theme::RADIUS_CONTROL * s, c);
         };
@@ -405,10 +414,6 @@ impl MenuPanel {
                     }
                 }
             }
-        }
-        gfx::dump_png("WinDock_Menu", pm, [32, 32, 32, 255]);
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 }
@@ -523,7 +528,7 @@ impl ActiveMenu {
             rows,
             hover: None,
             tracking: false,
-            pm: None,
+            frame: None,
         };
         if focus {
             sub.hover = next_selectable(&sub.items, None, 1);
@@ -607,7 +612,7 @@ pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
         rows,
         hover: None,
         tracking: false,
-        pm: None,
+        frame: None,
     };
     root.render(None);
 
@@ -674,7 +679,7 @@ pub fn show(owner: HWND, anchor: Anchor, items: &[Entry]) -> usize {
             0
         }
     });
-    gfx::release_blit_scratch();
+    crate::text::release_scratch();
     chosen
 }
 
@@ -728,13 +733,13 @@ unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 if let Ok(g) = a.try_borrow() {
                     if let Some(m) = g.as_ref() {
                         if m.root.hwnd == hwnd {
-                            if let Some(pm) = m.root.pm.as_ref() {
-                                gfx::blit_alpha(hdc, pm);
+                            if let Some(frame) = m.root.frame.as_ref() {
+                                frame.blit(hdc);
                             }
                         } else if let Some((_, sub)) = &m.sub {
                             if sub.hwnd == hwnd {
-                                if let Some(pm) = sub.pm.as_ref() {
-                                    gfx::blit_alpha(hdc, pm);
+                                if let Some(frame) = sub.frame.as_ref() {
+                                    frame.blit(hdc);
                                 }
                             }
                         }

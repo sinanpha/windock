@@ -269,10 +269,6 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
-fn any_mouse_down() -> bool {
-    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
-}
-
 fn inside(r: &RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
@@ -378,7 +374,7 @@ impl Panel {
         self.pressed = None;
         self.sliding = None;
         self.asked.clear();
-        self.esc_was_down = false;
+        self.esc_was_down = util::key_state(&[VK_ESCAPE]) < 0;
         self.turned = 0.0;
         self.ticks = 0;
         self.base = None;
@@ -420,7 +416,7 @@ impl Panel {
         }
 
         self.visible = true;
-        self.was_btn_down = any_mouse_down();
+        self.was_btn_down = util::key_state(&util::MOUSE_BUTTONS) < 0;
         self.fg_at_open = unsafe { GetForegroundWindow() };
         self.alpha = 0;
         self.render();
@@ -1041,20 +1037,17 @@ impl Panel {
             self.model.typing = typing;
             self.render();
         }
-        let esc = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
-        if esc && !std::mem::replace(&mut self.esc_was_down, esc) {
+        if util::newly_pressed(util::key_state(&[VK_ESCAPE]), &mut self.esc_was_down) {
             self.escape();
             return;
         }
-        self.esc_was_down = esc;
         if left {
             #[cfg(test)]
             println!("closed: another window in front {left} ({} -> {})", util::class_name(self.fg_at_open), util::class_name(fg));
             self.hide();
             return;
         }
-        let btn = any_mouse_down();
-        if btn && !std::mem::replace(&mut self.was_btn_down, btn) {
+        if util::newly_pressed(util::key_state(&util::MOUSE_BUTTONS), &mut self.was_btn_down) {
             let p = util::cursor_pos();
             // (its own button closes it when it is let go)
             if !inside(&self.at, p) && !inside(&self.place.button, p) {
@@ -1066,7 +1059,6 @@ impl Panel {
                 return;
             }
         }
-        self.was_btn_down = btn;
         self.ticks += 1;
         let mut changed = false;
         if self.sliding.is_none() {

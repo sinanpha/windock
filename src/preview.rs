@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use tiny_skia::Pixmap;
+use tiny_skia::PixmapMut;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -53,12 +53,11 @@ fn should_dismiss_pinned(outside_click_edge: bool, escape_pressed: bool, fg_chan
     escape_pressed || outside_click_edge || (past_grace && fg_changed)
 }
 
-fn any_mouse_down() -> bool {
-    unsafe {
-        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
-            || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
-            || (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0
-    }
+/// What is pressed from now on closes a pinned popup, not what was before. Returns whether a mouse
+/// button is down.
+fn forget_presses() -> bool {
+    util::key_state(&[VK_ESCAPE]);
+    util::key_state(&util::MOUSE_BUTTONS) < 0
 }
 
 /// What the dock wants previewed.
@@ -106,7 +105,7 @@ struct Preview {
     cards: Vec<Card>,
     hover: Option<usize>,
     hover_close: bool,
-    pm: Option<Pixmap>,
+    frame: Option<gfx::Frame>,
     w: i32,
     h: i32,
     k: f32,
@@ -207,7 +206,7 @@ pub fn toggle_click(t: Target) {
                 p.pinned = true;
                 p.pinned_at = Some(Instant::now());
                 p.last_fg = unsafe { GetForegroundWindow() };
-                p.was_btn_down = any_mouse_down();
+                p.was_btn_down = forget_presses();
                 p.away_since = None;
                 let same_wins = p.target.as_ref().map(|c| c.windows == t.windows).unwrap_or(false);
                 if !same_wins {
@@ -218,7 +217,7 @@ pub fn toggle_click(t: Target) {
                 p.pinned = true;
                 p.pinned_at = Some(Instant::now());
                 p.last_fg = unsafe { GetForegroundWindow() };
-                p.was_btn_down = any_mouse_down();
+                p.was_btn_down = forget_presses();
                 p.show(t);
             }
         }
@@ -290,14 +289,14 @@ pub fn is_showing_key(key: &str) -> bool {
 
 /// The popup of an app with windows of these titles, the mouse over the one numbered `hover`.
 #[cfg(test)]
-pub(crate) fn picture(titles: &[&str], icon: Option<Rc<IconSet>>, hover: usize, scale: f32) -> Pixmap {
+pub(crate) fn picture(titles: &[&str], icon: Option<Rc<IconSet>>, hover: usize, scale: f32) -> tiny_skia::Pixmap {
     let mut p = Preview::new(HWND::default(), false);
     let rects = p.lay_out(titles.len(), f32::MAX, scale);
     p.cards = titles.iter().zip(rects).map(|(t, (rect, tbox))| Card { hwnd: HWND::default(), title: t.to_string(), thumb: None, rect, tbox }).collect();
     p.target = Some(Target { key: String::new(), windows: vec![], icon, anchor_x: 0, bottom: 0, scale });
     p.hover = Some(hover);
     p.render();
-    p.pm.take().unwrap()
+    p.frame.take().unwrap().picture()
 }
 
 // ---------------------------------------------------------------- implementation
@@ -317,7 +316,7 @@ impl Preview {
             cards: vec![],
             hover: None,
             hover_close: false,
-            pm: None,
+            frame: None,
             w: 0,
             h: 0,
             k: 1.0,
@@ -350,7 +349,7 @@ impl Preview {
         }
         self.unregister();
         self.cards.clear();
-        self.pm = None;
+        self.frame = None;
         self.visible = false;
         self.pinned = false;
         self.pinned_at = None;
@@ -360,7 +359,7 @@ impl Preview {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        gfx::release_blit_scratch();
+        crate::text::release_scratch();
         crate::dock::request_redraw();
     }
 
@@ -385,7 +384,7 @@ impl Preview {
         self.target = Some(t);
         self.away_since = None;
         self.hover = None;
-        // Render into `self.pm` before showing so the first WM_PAINT never flashes a stale/black frame.
+        // Render before showing so the first WM_PAINT never flashes a stale/black frame.
         self.render();
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, self.w, self.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -422,10 +421,16 @@ impl Preview {
 
     fn render(&mut self) {
         let (w, h) = (self.w.max(1), self.h.max(1));
-        if self.pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
-            self.pm = Pixmap::new(w as u32, h as u32);
+        let Some(mut frame) = gfx::Frame::reuse(self.frame.take(), w, h) else { return };
+        frame.rows(0, h, |pm| self.draw(pm));
+        self.frame = Some(frame);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
-        let Some(pm) = self.pm.as_mut() else { return };
+    }
+
+    fn draw(&self, pm: &mut PixmapMut) {
+        let (w, h) = (pm.width(), pm.height());
         let s = self.target.as_ref().map(|t| t.scale).unwrap_or(1.0);
         let k = self.k;
         let fonts = gfx::fonts();
@@ -477,9 +482,6 @@ impl Preview {
                     gfx::draw_image(pm, set.best_for(sz), bx + (bw - sz) / 2.0, by + (bh - sz) / 2.0, sz, 1.0);
                 }
             }
-        }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -533,10 +535,11 @@ impl Preview {
             let _ = GetWindowRect(self.hwnd, &mut r);
         }
         let over_popup = p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
-        let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
+        let esc_state = util::key_state(&[VK_ESCAPE]);
+        let esc = esc_state < 0;
         if self.pick.is_some() {
             // the popup gets no mouse messages during a drag: follow the cursor ourselves
-            if !any_mouse_down() || esc {
+            if util::key_state(&util::MOUSE_BUTTONS) >= 0 || esc {
                 self.hide(); // dropped, or the drag was cancelled
                 return;
             }
@@ -554,13 +557,12 @@ impl Preview {
             }
         }
         if self.pinned {
-            let btn_down = any_mouse_down();
+            let pressed = util::newly_pressed(util::key_state(&util::MOUSE_BUTTONS), &mut self.was_btn_down);
             let over_dock = crate::dock::is_point_over_dock(p);
-            let outside_click_edge = btn_down && !self.was_btn_down && !over_popup && !over_dock;
-            self.was_btn_down = btn_down;
+            let outside_click_edge = pressed && !over_popup && !over_dock;
             let fg_changed = unsafe { GetForegroundWindow() } != self.last_fg;
             let past_grace = self.pinned_at.map(|t| t.elapsed().as_millis() > PIN_FG_GRACE_MS).unwrap_or(true);
-            if should_dismiss_pinned(outside_click_edge, esc, fg_changed, past_grace) {
+            if should_dismiss_pinned(outside_click_edge, esc_state != 0, fg_changed, past_grace) {
                 self.hide();
             }
             return;
@@ -660,7 +662,7 @@ fn show_card_menu(owner: HWND, target: HWND, scale: f32) {
     with(|pv| {
         pv.menu_open = false;
         pv.away_since = None;
-        pv.was_btn_down = any_mouse_down();
+        pv.was_btn_down = forget_presses();
         pv.last_fg = unsafe { GetForegroundWindow() };
     });
 
@@ -703,8 +705,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let hdc = BeginPaint(hwnd, &mut ps);
             PV.with(|p| {
                 if let Ok(g) = p.try_borrow() {
-                    if let Some(pm) = g.as_ref().and_then(|p| p.pm.as_ref()) {
-                        gfx::blit_alpha(hdc, pm);
+                    if let Some(frame) = g.as_ref().and_then(|p| p.frame.as_ref()) {
+                        frame.blit(hdc);
                     }
                 }
             });
@@ -824,7 +826,7 @@ mod tests {
 
     #[test]
     fn an_open_preview_takes_its_apps_new_icon() {
-        let icon = || IconSet::single(Pixmap::new(4, 4).unwrap());
+        let icon = || IconSet::single(tiny_skia::Pixmap::new(4, 4).unwrap());
         let (old, new) = (icon(), icon());
         let mut t = Target { key: "a".into(), windows: vec![], icon: Some(old.clone()), anchor_x: 0, bottom: 0, scale: 1.0 };
         assert!(!t.take_icon("b", &new), "another app's");

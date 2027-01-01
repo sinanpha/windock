@@ -164,7 +164,8 @@ pub fn fill_rect<T: DrawTarget + ?Sized>(pm: &mut T, x: f32, y: f32, w: f32, h: 
 
 /// Set every pixel of the integer rect `[x0, x1) × [y0, y1)` to `c` (no blending, clipped).
 /// Much faster than `fill_rect` for large areas, e.g. clearing a window to its background.
-pub fn fill_rect_replace(pm: &mut Pixmap, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgba) {
+pub fn fill_rect_replace<T: DrawTarget + ?Sized>(pm: &mut T, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgba) {
+    let mut pm = pm.as_pixmap_mut();
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let (x0, x1, y0, y1) = (x0.clamp(0, w), x1.clamp(0, w), y0.clamp(0, h), y1.clamp(0, h));
     if x0 >= x1 || y0 >= y1 {
@@ -175,26 +176,6 @@ pub fn fill_rect_replace(pm: &mut Pixmap, x0: i32, y0: i32, x1: i32, y1: i32, c:
     for y in y0..y1 {
         let row = (y * w) as usize;
         pixels[row + x0 as usize..row + x1 as usize].fill(px);
-    }
-}
-
-/// Copy `src` into `dst` with its top-left corner at `(x, y)`, replacing pixels (clipped).
-/// A plain row copy: `draw_pixmap` runs the full raster pipeline for the same result.
-pub fn copy_pixmap(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32) {
-    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
-    let (sw, sh) = (src.width() as i32, src.height() as i32);
-    let (cx0, cy0) = (x.max(0), y.max(0));
-    let (cx1, cy1) = ((x + sw).min(dw), (y + sh).min(dh));
-    if cx0 >= cx1 || cy0 >= cy1 {
-        return;
-    }
-    let n = (cx1 - cx0) as usize;
-    let sp = src.pixels();
-    let dp = dst.pixels_mut();
-    for dy in cy0..cy1 {
-        let s0 = ((dy - y) * sw + (cx0 - x)) as usize;
-        let d0 = (dy * dw + cx0) as usize;
-        dp[d0..d0 + n].copy_from_slice(&sp[s0..s0 + n]);
     }
 }
 
@@ -490,63 +471,57 @@ impl Canvas {
 
 // ---------------------------------------------------------------- normal (non-layered) windows
 
-thread_local! {
-    static BLIT_SURFACE: std::cell::RefCell<Option<Surface>> = const { std::cell::RefCell::new(None) };
+/// The one picture a window keeps of itself: drawn straight into the bitmap `BitBlt` takes, and
+/// redrawn a band of rows at a time (a full-size copy for each step cost 12 MB apiece at 200 %).
+pub struct Frame {
+    surface: Surface,
 }
 
-/// Drop reusable staging DIBs after transient windows (Settings, Preview, Menu) close
-/// so peak window sizes (up to 33 MB on 4K) are not permanently retained in RAM.
-pub fn release_blit_scratch() {
-    BLIT_SURFACE.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
-    crate::text::release_scratch();
-}
-
-fn blit_inner(hdc: HDC, pm: &Pixmap, preserve_alpha: bool) {
-    let (w, h) = (pm.width() as i32, pm.height() as i32);
-    if w <= 0 || h <= 0 {
-        return;
+impl Frame {
+    pub fn new(w: i32, h: i32) -> Option<Self> {
+        Surface::new(w.max(1), h.max(1)).map(|surface| Frame { surface })
     }
-    BLIT_SURFACE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_new = slot.as_ref().map(|s| s.w != w || s.h != h).unwrap_or(true);
-        if needs_new {
-            *slot = Surface::new(w, h);
+
+    /// The last one if it still has this size, else a new one.
+    pub fn reuse(last: Option<Self>, w: i32, h: i32) -> Option<Self> {
+        last.filter(|f| f.size() == (w.max(1), h.max(1))).or_else(|| Self::new(w, h))
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.surface.w, self.surface.h)
+    }
+
+    /// Draw the `n` rows from `y` on anew. `draw` gets a picture of just those rows and has to cover
+    /// all of it: what it finds there is the last one, with red and blue the other way round.
+    pub fn rows(&mut self, y: i32, n: i32, draw: impl FnOnce(&mut PixmapMut<'_>)) {
+        let (w, h) = self.size();
+        let (y0, y1) = (y.clamp(0, h), (y + n).clamp(0, h));
+        if y0 >= y1 {
+            return;
         }
-        let Some(surf) = slot.as_mut() else { return };
-        let dst_bytes = surf.bytes_mut();
-        if preserve_alpha {
-            for (dst, src) in dst_bytes.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
-            }
-        } else {
-            for (dst, src) in dst_bytes.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
-            }
+        let row = w as usize * 4;
+        let bytes = &mut self.surface.bytes_mut()[y0 as usize * row..y1 as usize * row];
+        if let Some(mut pm) = PixmapMut::from_bytes(bytes, w as u32, (y1 - y0) as u32) {
+            draw(&mut pm);
         }
+        swap_rgba_bgra_inplace(bytes);
+    }
+
+    /// Onto a window DC, alpha included (Mica shows through where it is not opaque).
+    pub fn blit(&self, hdc: HDC) {
+        let s = &self.surface;
         unsafe {
-            let _ = BitBlt(hdc, 0, 0, w, h, Some(surf.memdc), 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc, 0, 0, s.w, s.h, Some(s.memdc), 0, 0, SRCCOPY);
         }
-    });
-}
+    }
 
-/// Paint an opaque pixmap onto a window DC (used in WM_PAINT of normal windows).
-#[allow(dead_code)]
-pub fn blit(hdc: HDC, pm: &Pixmap) {
-    blit_inner(hdc, pm, false);
-}
-
-/// Paint a premultiplied-alpha pixmap onto a DWM-extended window DC via `BitBlt` from a 32-bit
-/// DIBSection so all 4 channels (B, G, R, A) pass cleanly to Windows 11 Mica / Acrylic DWM compositing.
-pub fn blit_alpha(hdc: HDC, pm: &Pixmap) {
-    blit_inner(hdc, pm, true);
+    /// A copy, for tests and `WINDOCK_DUMP`.
+    pub fn picture(&mut self) -> Pixmap {
+        let (w, h) = self.size();
+        let mut bytes = self.surface.bytes_mut().to_vec();
+        swap_rgba_bgra_inplace(&mut bytes);
+        Pixmap::from_vec(bytes, tiny_skia::IntSize::from_wh(w as u32, h as u32).unwrap()).unwrap()
+    }
 }
 
 /// WinDock's accent: a deep, saturated blue (in the spirit of macOS dark-mode system blue)
@@ -633,21 +608,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_pixmap_copies_rows_at_offset_and_clips() {
-        let mut src = Pixmap::new(3, 2).unwrap();
-        fill_rect_replace(&mut src, 0, 0, 3, 2, [200, 0, 0, 255]);
-        let mut dst = Pixmap::new(4, 4).unwrap();
-        copy_pixmap(&mut dst, &src, 2, 3); // only (2..4, 3) is inside
-        assert_eq!(dst.pixel(2, 3).unwrap().red(), 200);
-        assert_eq!(dst.pixel(3, 3).unwrap().red(), 200);
-        assert_eq!(dst.pixel(1, 3).unwrap().alpha(), 0);
-        assert_eq!(dst.pixel(2, 2).unwrap().alpha(), 0);
-        copy_pixmap(&mut dst, &src, -2, -1); // (0, 0) gets src (2, 1)
-        assert_eq!(dst.pixel(0, 0).unwrap().red(), 200);
-        assert_eq!(dst.pixel(1, 0).unwrap().alpha(), 0);
-    }
-
-    #[test]
     fn directwrite_measures_and_rasterizes_vietnamese_text() {
         let f = &fonts().regular;
         let w = text_width(f, 14.0, "Bỏ khỏi Dock");
@@ -681,6 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_redraws_only_the_rows_asked_for_and_keeps_the_rest() {
+        let mut f = Frame::new(3, 4).unwrap();
+        f.rows(0, 4, |pm| fill_rect_replace(pm, 0, 0, 3, 4, [10, 20, 30, 255]));
+        let mut size = (0, 0);
+        f.rows(1, 2, |pm| {
+            size = (pm.width(), pm.height());
+            fill_rect_replace(pm, 0, 0, 3, 2, [0, 0, 0, 0]);
+            fill_rect_replace(pm, 2, 1, 3, 2, [200, 100, 50, 255]);
+        });
+        assert_eq!(size, (3, 2), "the picture drawn on is just those rows");
+        let p = f.picture();
+        let at = |x, y| p.pixel(x, y).map(|c| [c.red(), c.green(), c.blue(), c.alpha()]).unwrap();
+        assert_eq!((at(0, 0), at(2, 3)), ([10, 20, 30, 255], [10, 20, 30, 255]), "the other rows are as they were");
+        assert_eq!((at(0, 1), at(2, 2)), ([0, 0, 0, 0], [200, 100, 50, 255]));
+        f.rows(3, 9, |pm| assert_eq!(pm.height(), 1, "never past the end"));
+        f.rows(4, 1, |_| panic!("no rows there"));
+    }
+
+    #[test]
     fn swap_rgba_bgra_inplace_swaps_red_and_blue_preserving_green_and_alpha() {
         let mut buf = [10, 20, 30, 200, 255, 128, 0, 255];
         swap_rgba_bgra_inplace(&mut buf);
@@ -688,11 +667,15 @@ mod tests {
     }
 }
 
+pub fn dump_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref()
+}
+
 /// Debug aid: when `WINDOCK_DUMP=<dir>` is set, save `pm` composited over `bg` as `<dir>/<name>.png`
 /// (used for normal windows and popups, which `Canvas::present` does not cover).
 pub fn dump_png(name: &str, pm: &Pixmap, bg: Rgba) {
-    static DIR: OnceLock<Option<String>> = OnceLock::new();
-    let Some(dir) = DIR.get_or_init(|| std::env::var("WINDOCK_DUMP").ok()).as_deref() else { return };
+    let Some(dir) = dump_dir() else { return };
     let Some(mut out) = Pixmap::new(pm.width(), pm.height()) else { return };
     out.fill(tiny_skia::Color::from_rgba8(bg[0], bg[1], bg[2], 255));
     out.draw_pixmap(0, 0, pm.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);

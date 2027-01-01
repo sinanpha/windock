@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PixmapMut};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -47,7 +47,7 @@ struct OverflowPopup {
     tracking: bool,
     was_btn_down: bool,
     fg_at_open: HWND,
-    pm: Option<Pixmap>,
+    frame: Option<gfx::Frame>,
 }
 
 /// An icon held in the drawer (`item` = its index, `key` its tray key); `down` and `pt` are the
@@ -91,14 +91,6 @@ fn grid_metrics(count: usize, scale: f32) -> (usize, usize, f32, f32, i32, i32) 
     let w = (pad * 2.0 + cols as f32 * cell).ceil() as i32;
     let h = (pad * 2.0 + rows as f32 * cell).ceil() as i32;
     (cols, rows, cell, pad, w, h)
-}
-
-fn any_mouse_down() -> bool {
-    unsafe {
-        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
-            || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
-            || (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0
-    }
 }
 
 fn ensure() {
@@ -189,7 +181,7 @@ pub(crate) fn picture(icons: Option<&[Rc<Pixmap>]>, hover: usize, scale: f32) ->
         (p.scale, p.hover, p.visible) = (scale, Some(hover), true);
         p.lay_out();
         p.render();
-        p.pm.take().unwrap()
+        p.frame.take().unwrap().picture()
     });
     POPUP.with(|c| *c.borrow_mut() = pm.is_some().then_some(p));
     pm
@@ -219,7 +211,7 @@ impl OverflowPopup {
             tracking: false,
             was_btn_down: false,
             fg_at_open: HWND::default(),
-            pm: None,
+            frame: None,
         }
     }
 
@@ -260,8 +252,10 @@ impl OverflowPopup {
         let margin = (8.0 * self.scale).round() as i32;
         self.x = (self.anchor_x - w / 2).clamp(mon.left + margin, (mon.right - w - margin).max(mon.left + margin));
         self.y = self.top.clamp(mon.top + margin, (mon.bottom - h - margin).max(mon.top + margin));
-        self.visible = true;
-        self.was_btn_down = any_mouse_down();
+        if !std::mem::replace(&mut self.visible, true) {
+            util::key_state(&[VK_ESCAPE]); // (an Escape before this is not for the drawer)
+        }
+        self.was_btn_down = util::key_state(&util::MOUSE_BUTTONS) < 0;
         self.fg_at_open = unsafe { GetForegroundWindow() };
         // Paint fresh pixmap before showing to avoid a 1-frame stale/black flash.
         self.render();
@@ -290,7 +284,7 @@ impl OverflowPopup {
             crate::menubar::drawer_drag_cancel();
         }
         self.tracking = false;
-        self.pm = None;
+        self.frame = None;
         self.items.clear();
         tooltip::hide();
         unsafe {
@@ -298,7 +292,7 @@ impl OverflowPopup {
             let _ = KillTimer(Some(self.hwnd), T_TIP);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        gfx::release_blit_scratch();
+        crate::text::release_scratch();
         util::post(&util::MENUBAR_HWND, util::WM_APP_REDRAW);
     }
 
@@ -323,28 +317,34 @@ impl OverflowPopup {
 
     fn render(&mut self) {
         let (w, h) = (self.w.max(1), self.h.max(1));
-        if self.pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
-            self.pm = Pixmap::new(w as u32, h as u32);
+        let Some(mut frame) = gfx::Frame::reuse(self.frame.take(), w, h) else { return };
+        frame.rows(0, h, |pm| self.draw(pm));
+        self.frame = Some(frame);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
-        let Some(mut pm) = self.pm.take() else { return };
+    }
+
+    fn draw(&self, pm: &mut PixmapMut) {
+        let (w, h) = (pm.width(), pm.height());
         let s = self.scale;
         // Same surface as WinDock menus: shell-like #2C2C2C tint over Acrylic, solid fallback.
         pm.fill(tiny_skia::Color::TRANSPARENT);
         let surface = if self.acrylic { theme::FLYOUT_TINT } else { theme::FLYOUT_SOLID };
-        gfx::fill_rrect(&mut pm, 0.0, 0.0, w as f32, h as f32, theme::RADIUS_OVERLAY * s, surface);
+        gfx::fill_rrect(pm, 0.0, 0.0, w as f32, h as f32, theme::RADIUS_OVERLAY * s, surface);
         let isz = (18.0 * s).round();
         for (i, (_, icon, _)) in self.items.iter().enumerate() {
             let (cx, cy, cw, ch) = self.cell_rect(i);
             if self.hover == Some(i) {
                 if let Some(p) = gfx::rounded_rect(cx + 2.0 * s, cy + 2.0 * s, cw - 4.0 * s, ch - 4.0 * s, 4.0 * s) {
-                    gfx::fill_path(&mut pm, &p, HOVER);
-                    gfx::stroke_path(&mut pm, &p, HOVER_BORDER, 1.0);
+                    gfx::fill_path(pm, &p, HOVER);
+                    gfx::stroke_path(pm, &p, HOVER_BORDER, 1.0);
                 }
             }
             if let Some(img) = icon {
                 let held = self.drag.is_some_and(|d| d.active && d.item == i);
                 gfx::draw_image(
-                    &mut pm,
+                    pm,
                     img,
                     (cx + (cw - isz) / 2.0).round(),
                     (cy + (ch - isz) / 2.0).round(),
@@ -357,12 +357,8 @@ impl OverflowPopup {
         if let Some(d) = self.drag.filter(|d| d.active) {
             if let Some(img) = self.items.get(d.item).and_then(|t| t.1.as_ref()) {
                 let (x, y) = ((d.pt.x - self.x) as f32, (d.pt.y - self.y) as f32);
-                gfx::draw_image(&mut pm, img, (x - isz / 2.0).round(), (y - isz / 2.0).round(), isz, 1.0);
+                gfx::draw_image(pm, img, (x - isz / 2.0).round(), (y - isz / 2.0).round(), isz, 1.0);
             }
-        }
-        self.pm = Some(pm);
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -370,8 +366,7 @@ impl OverflowPopup {
         if !self.visible {
             return;
         }
-        let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
-        if esc {
+        if util::key_state(&[VK_ESCAPE]) != 0 {
             self.hide();
             return;
         }
@@ -380,10 +375,7 @@ impl OverflowPopup {
             self.hide();
             return;
         }
-        let btn = any_mouse_down();
-        let edge = btn && !self.was_btn_down;
-        self.was_btn_down = btn;
-        if edge {
+        if util::newly_pressed(util::key_state(&util::MOUSE_BUTTONS), &mut self.was_btn_down) {
             let p = util::cursor_pos();
             let inside = p.x >= self.x && p.x < self.x + self.w && p.y >= self.y && p.y < self.y + self.h;
             let on_toggle = p.x >= self.toggle_rect.left
@@ -407,8 +399,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let hdc = BeginPaint(hwnd, &mut ps);
             POPUP.with(|p| {
                 if let Ok(g) = p.try_borrow() {
-                    if let Some(pm) = g.as_ref().and_then(|x| x.pm.as_ref()) {
-                        gfx::blit_alpha(hdc, pm);
+                    if let Some(frame) = g.as_ref().and_then(|x| x.frame.as_ref()) {
+                        frame.blit(hdc);
                     }
                 }
             });

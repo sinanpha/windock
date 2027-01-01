@@ -346,6 +346,23 @@ pub fn capture_start_click_intent() -> StartClickIntent {
     decide_start_click_action(open_now, ms_since_closed)
 }
 
+pub const MOUSE_BUTTONS: [VIRTUAL_KEY; 3] = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON];
+
+/// `GetAsyncKeyState` of these keys taken together: negative while one is down, its lowest bit set
+/// when one was pressed since the last look (so a look also forgets what was pressed before it).
+pub fn key_state(keys: &[VIRTUAL_KEY]) -> i16 {
+    keys.iter().fold(0, |s, k| s | unsafe { GetAsyncKeyState(k.0 as i32) })
+}
+
+/// Whether a key looked at now and then was pressed since the last look (`was_down` then), also
+/// when it is up again already: a quick tap on a key or the touchpad is shorter than the 50 ms
+/// between two looks.
+pub fn newly_pressed(state: i16, was_down: &mut bool) -> bool {
+    let down = state < 0;
+    let was = std::mem::replace(was_down, down);
+    !was && state != 0
+}
+
 fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
@@ -1541,6 +1558,24 @@ pub const APPBAR_SETTLE_MS: u32 = 150;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tap_shorter_than_the_time_between_two_looks_is_seen_once() {
+        const DOWN: i16 = i16::MIN;
+        let mut was = false;
+        assert!(!newly_pressed(0, &mut was));
+        // pressed and let go between two looks
+        assert!(newly_pressed(1, &mut was));
+        assert!(!newly_pressed(0, &mut was));
+        // held over several looks: once
+        assert!(newly_pressed(DOWN | 1, &mut was));
+        assert!(!newly_pressed(DOWN | 1, &mut was));
+        assert!(!newly_pressed(0, &mut was));
+        // one already dealt with (its message came first) and let go since
+        was = true;
+        assert!(!newly_pressed(1, &mut was));
+        assert!(newly_pressed(1, &mut was));
+    }
 
     #[test]
     fn the_stand_in_for_switched_off_displays_gets_no_bars() {

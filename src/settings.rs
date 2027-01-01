@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PixmapMut};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
@@ -326,9 +326,8 @@ struct Settings {
     slider: Option<Field>,
     pending_apply: bool,
     skip_next_activate: bool,
-    pm: Option<Pixmap>,
-    /// Navigation pane + content, composited under the custom title bar.
-    body_pm: Option<Pixmap>,
+    /// The window as last drawn: the custom title bar over the navigation pane + content.
+    frame: Option<gfx::Frame>,
     /// 16px app icon for the title bar.
     title_icon: Pixmap,
     window_active: bool,
@@ -373,7 +372,7 @@ pub(crate) fn picture(size: (f32, f32), scale: f32, language: &str) -> Pixmap {
     s.pins = (0..10).map(|_| Default::default()).collect();
     s.build();
     s.render();
-    s.pm.take().unwrap()
+    s.frame.take().unwrap().picture()
 }
 
 fn with<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
@@ -588,8 +587,7 @@ fn open_at(initial_tab: Option<Tab>) {
             slider: None,
             pending_apply: false,
             skip_next_activate: true,
-            pm: None,
-            body_pm: None,
+            frame: None,
             title_icon: app_icon::render_pixmap(settings_frame::frame_metrics(scale).icon_size as u32),
             window_active: true,
             search_hover: false,
@@ -1307,14 +1305,19 @@ impl Settings {
         (self.h as f32 - settings_frame::frame_metrics(self.scale).title_h).max(1.0)
     }
 
-    /// Paint the body (navigation pane + content) into `body_pm`, then compose the window:
-    /// the custom title bar on top, the body below it.
+    /// Draw the whole window anew: the body (navigation pane + content), then the title bar.
     fn render(&mut self) {
-        let (w, h) = (self.w.max(1), self.body_h() as i32);
-        if self.body_pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
-            self.body_pm = Pixmap::new(w as u32, h as u32);
-        }
-        let Some(mut pm) = self.body_pm.take() else { return };
+        let size = (self.w.max(1), self.h.max(1));
+        let Some(mut frame) = gfx::Frame::reuse(self.frame.take(), size.0, size.1) else { return };
+        let top = settings_frame::frame_metrics(self.scale).title_h as i32;
+        frame.rows(top, size.1 - top, |pm| self.render_body(pm));
+        self.frame = Some(frame);
+        self.render_title();
+    }
+
+    /// The navigation pane and the content, covering all of `pm`.
+    fn render_body(&mut self, pm: &mut PixmapMut) {
+        let (w, h) = (pm.width() as i32, pm.height() as i32);
         let s = self.scale;
         let fonts = gfx::fonts();
         let (sb_w, cx, cw) = pane_geometry(w as f32, s, self.nav_compact);
@@ -1324,7 +1327,7 @@ impl Settings {
 
         // 1) Transparent Mica Alt base + Task Manager-style rounded top-left Layer pane
         let mica = self.mica;
-        let paint_backdrop = |pm: &mut Pixmap| {
+        let paint_backdrop = |pm: &mut PixmapMut| {
             // Plain row fills for the big areas; only the rounded top-left corner of the layer
             // is rasterized (filling and stroking the whole layer path cost ~4 ms a frame).
             let base = if mica { [0, 0, 0, 0] } else { BASE_BG_FALLBACK };
@@ -1352,7 +1355,7 @@ impl Settings {
                 gfx::stroke_path(pm, &p, LAYER_BORDER, 1.0);
             }
         };
-        paint_backdrop(&mut pm);
+        paint_backdrop(pm);
 
         let hovered_content = match self.hover {
             Some(HoverTarget::Content(i)) => Some(i),
@@ -1363,28 +1366,28 @@ impl Settings {
         // 2) Right Content Area
         if self.tab == Tab::Overview && !self.searching() {
             let old_scroll = self.scroll;
-            let total_h = self.render_home(&mut pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
+            let total_h = self.render_home(pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
             self.content_h = total_h;
             self.clamp_scroll();
             if (self.scroll - old_scroll).abs() > 0.5 {
                 // Widening from 1-column to 2-column while scrolled down clamped scroll: re-render cleanly.
-                paint_backdrop(&mut pm);
+                paint_backdrop(pm);
                 content_hots.clear();
-                let _ = self.render_home(&mut pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
+                let _ = self.render_home(pm, cx, cw, active, elevated, accent, hovered_content, &mut content_hots);
             }
         } else {
-            self.render_detail_rows(&mut pm, cx, cw, accent, hovered_content, &mut content_hots);
+            self.render_detail_rows(pm, cx, cw, accent, hovered_content, &mut content_hots);
         }
 
         // 2b) Fixed Task Manager command bar: page title + commands; content scrolls under it.
-        self.render_header(&mut pm, sb_w, cx, cw, active, accent);
+        self.render_header(pm, sb_w, cx, cw, active, accent);
 
         // Subtle Windows 11 thin scrollbar on right edge
         if self.content_h > h as f32 {
             let frac = h as f32 / self.content_h;
             let bar_h = (h as f32 * frac).max(34.0 * s);
             let bar_y = (self.scroll / (self.content_h - h as f32)) * (h as f32 - bar_h);
-            gfx::fill_rrect(&mut pm, w as f32 - 6.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, [255, 255, 255, 84]);
+            gfx::fill_rrect(pm, w as f32 - 6.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, [255, 255, 255, 84]);
         }
 
         // 3) NavigationView (Task Manager): hamburger, items with accent pill, footer items.
@@ -1403,14 +1406,14 @@ impl Settings {
 
         let (hx, hy, hw, hh) = ng.hamburger;
         if hovered_sidebar == Some(sidebar_hots.len()) {
-            gfx::fill_rrect(&mut pm, hx, hy, hw, hh, radius, theme::FILL_SUBTLE_HOVER);
+            gfx::fill_rrect(pm, hx, hy, hw, hh, radius, theme::FILL_SUBTLE_HOVER);
         }
         if let Some(icons) = icons {
-            gfx::draw_glyph_centered(&mut pm, icons, isz, '\u{E700}', hx + hw / 2.0, hy + hh / 2.0, theme::TEXT_PRIMARY);
+            gfx::draw_glyph_centered(pm, icons, isz, '\u{E700}', hx + hw / 2.0, hy + hh / 2.0, theme::TEXT_PRIMARY);
         }
         sidebar_hots.push(Hot { rect: (hx, hy, hw, hh), act: Act::ToggleNav });
 
-        let draw_item = |pm: &mut Pixmap, hots: &mut Vec<Hot>, y: f32, glyph: char, label: &str, selected: bool, act: Act| {
+        let draw_item = |pm: &mut PixmapMut, hots: &mut Vec<Hot>, y: f32, glyph: char, label: &str, selected: bool, act: Act| {
             let hovered = hovered_sidebar == Some(hots.len());
             if selected || hovered {
                 gfx::fill_rrect(pm, item_x, y, item_w, ng.item_h, radius, theme::FILL_SUBTLE_HOVER);
@@ -1431,21 +1434,19 @@ impl Settings {
 
         let mut ty = ng.items_y;
         for tab in Tab::ALL {
-            draw_item(&mut pm, &mut sidebar_hots, ty, tab.glyph(), tab.title(), self.tab == tab && !self.searching(), Act::SelectTab(tab));
+            draw_item(pm, &mut sidebar_hots, ty, tab.glyph(), tab.title(), self.tab == tab && !self.searching(), Act::SelectTab(tab));
             ty += ng.item_h;
         }
 
         // Footer: pinned to the bottom after a divider, same item style.
         let quit_y = h as f32 - (8.0 * s).round() - ng.item_h;
         let cfg_y = quit_y - ng.item_h;
-        gfx::fill_rect(&mut pm, item_x, (cfg_y - 6.0 * s).round(), item_w, 1.0, theme::DIVIDER);
-        draw_item(&mut pm, &mut sidebar_hots, cfg_y, '\u{E8A5}', tr("Mở file cấu hình"), false, Act::OpenConfig);
-        draw_item(&mut pm, &mut sidebar_hots, quit_y, '\u{E7E8}', tr("Thoát WinDock"), false, Act::QuitApp);
+        gfx::fill_rect(pm, item_x, (cfg_y - 6.0 * s).round(), item_w, 1.0, theme::DIVIDER);
+        draw_item(pm, &mut sidebar_hots, cfg_y, '\u{E8A5}', tr("Mở file cấu hình"), false, Act::OpenConfig);
+        draw_item(pm, &mut sidebar_hots, quit_y, '\u{E7E8}', tr("Thoát WinDock"), false, Act::QuitApp);
 
         self.sidebar_hots = sidebar_hots;
         self.content_hots = content_hots;
-        self.body_pm = Some(pm);
-        self.compose_window();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -1454,7 +1455,7 @@ impl Settings {
     /// Fixed command-bar header (Task Manager): the page title (Subtitle 20 SemiBold) and the
     /// page's command buttons on the right. Repaints the layer strip so scrolled content
     /// disappears under it.
-    fn render_header(&mut self, pm: &mut Pixmap, sb_w: f32, cx: f32, cw: f32, active: bool, accent: Rgba) {
+    fn render_header(&mut self, pm: &mut PixmapMut, sb_w: f32, cx: f32, cw: f32, active: bool, accent: Rgba) {
         let s = self.scale;
         let fonts = gfx::fonts();
         let w = pm.width() as f32;
@@ -1526,7 +1527,7 @@ impl Settings {
 
     /// Windows 11 caption buttons, 46px wide and the full title bar tall: subtle fill on hover,
     /// red behind the close glyph; glyphs dim while the window is inactive.
-    fn draw_caption_buttons(&self, pm: &mut Pixmap, m: &settings_frame::FrameMetrics) {
+    fn draw_caption_buttons(&self, pm: &mut PixmapMut, m: &settings_frame::FrameMetrics) {
         use settings_frame::CaptionButton;
         let s = self.scale;
         let Some(icons) = gfx::fonts().icons.as_ref() else { return };
@@ -1565,36 +1566,40 @@ impl Settings {
         }
     }
 
-    /// Task Manager title bar (app icon, "WinDock", centered search box) over Mica, with the
-    /// body composited below it. The caption buttons are drawn by DWM in the right corner.
-    fn compose_window(&mut self) {
-        let (w, h) = (self.w.max(1), self.h.max(1));
-        if self.pm.as_ref().map(|p| p.width() as i32 != w || p.height() as i32 != h).unwrap_or(true) {
-            self.pm = Pixmap::new(w as u32, h as u32);
+    /// Draw only the title bar anew (app icon, "WinDock", centered search box, window buttons, over
+    /// Mica); what is under it stays.
+    fn render_title(&mut self) {
+        let Some(mut frame) = self.frame.take() else { return };
+        frame.rows(0, settings_frame::frame_metrics(self.scale).title_h as i32, |pm| self.draw_title(pm));
+        if gfx::dump_dir().is_some() {
+            let page = if self.searching() { "Search" } else { self.tab.title() };
+            gfx::dump_png(&format!("WinDock_Settings_{}", search::fold(page).replace(' ', "_")), &frame.picture(), theme::MICA_FALLBACK);
         }
-        let Some(mut pm) = self.pm.take() else { return };
+        self.frame = Some(frame);
+    }
+
+    fn draw_title(&self, pm: &mut PixmapMut) {
+        let (w, h) = (pm.width() as i32, pm.height() as i32);
         let s = self.scale;
         let fonts = gfx::fonts();
         let (m, search) = self.title_layout();
-        // Only the title strip needs clearing: the body copy below replaces everything under it.
         let strip = if self.mica { [0, 0, 0, 0] } else { theme::MICA_FALLBACK };
-        let body_top = if self.body_pm.is_some() { m.title_h.ceil() as i32 } else { h };
-        gfx::fill_rect_replace(&mut pm, 0, 0, w, body_top, strip);
+        gfx::fill_rect_replace(pm, 0, 0, w, h, strip);
         // App icon + title (dimmed while the window is inactive, like Windows)
-        gfx::draw_image(&mut pm, &self.title_icon, m.icon_x, ((m.title_h - m.icon_size) / 2.0).round(), m.icon_size, 1.0);
+        gfx::draw_image(pm, &self.title_icon, m.icon_x, ((m.title_h - m.icon_size) / 2.0).round(), m.icon_size, 1.0);
         let fs = (theme::FS_CAPTION * s).round();
         let tcol = if self.window_active { theme::TEXT_PRIMARY } else { theme::TEXT_TERTIARY };
-        gfx::draw_text(&mut pm, &fonts.regular, fs, m.title_x, (m.title_h / 2.0 + fs * 0.35).round(), "WinDock", tcol);
+        gfx::draw_text(pm, &fonts.regular, fs, m.title_x, (m.title_h / 2.0 + fs * 0.35).round(), "WinDock", tcol);
         // Search box
         if let Some((sx, sy, sw, sh)) = search {
             let fill = if self.search_hover { theme::FILL_CONTROL_HOVER } else { theme::FILL_CONTROL };
-            gfx::fill_rrect(&mut pm, sx, sy, sw, sh, theme::RADIUS_CONTROL * s, fill);
+            gfx::fill_rrect(pm, sx, sy, sw, sh, theme::RADIUS_CONTROL * s, fill);
             if let Some(p) = gfx::rounded_rect(sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, theme::RADIUS_CONTROL * s) {
-                gfx::stroke_path(&mut pm, &p, theme::STROKE_CONTROL, 1.0);
+                gfx::stroke_path(pm, &p, theme::STROKE_CONTROL, 1.0);
             }
             let mid = sy + sh / 2.0;
             if let Some(icons) = &fonts.icons {
-                gfx::draw_glyph_centered(&mut pm, icons, (theme::ICON_SIZE * s).round(), '\u{E721}', sx + 20.0 * s, mid, theme::TEXT_SECONDARY);
+                gfx::draw_glyph_centered(pm, icons, (theme::ICON_SIZE * s).round(), '\u{E721}', sx + 20.0 * s, mid, theme::TEXT_SECONDARY);
             }
             let bfs = (theme::FS_BODY * s).round();
             let tx = sx + 40.0 * s;
@@ -1603,39 +1608,30 @@ impl Settings {
                 Some(q) => {
                     if q.focused {
                         // WinUI TextBox focus: 2px accent underline
-                        gfx::fill_rect(&mut pm, sx + 1.0, sy + sh - 2.0 * s, sw - 2.0, 2.0 * s, self.accent);
+                        gfx::fill_rect(pm, sx + 1.0, sy + sh - 2.0 * s, sw - 2.0, 2.0 * s, self.accent);
                     }
                     if q.edit.text.is_empty() {
-                        gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, tr("Tìm cài đặt"), theme::TEXT_SECONDARY);
+                        gfx::draw_text(pm, &fonts.regular, bfs, tx, base, tr("Tìm cài đặt"), theme::TEXT_SECONDARY);
                     } else {
                         let t = gfx::fit_text(&fonts.regular, bfs, &q.edit.text, sw - 52.0 * s);
-                        gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, &t, theme::TEXT_PRIMARY);
+                        gfx::draw_text(pm, &fonts.regular, bfs, tx, base, &t, theme::TEXT_PRIMARY);
                         if q.select_all {
                             let tw = gfx::text_width(&fonts.regular, bfs, &t);
-                            gfx::fill_rect(&mut pm, tx, mid - 10.0 * s, tw, 20.0 * s, [self.accent[0], self.accent[1], self.accent[2], 90]);
+                            gfx::fill_rect(pm, tx, mid - 10.0 * s, tw, 20.0 * s, [self.accent[0], self.accent[1], self.accent[2], 90]);
                         }
                     }
                     if q.focused && q.caret_on {
                         let before: String = q.edit.text.chars().take(q.edit.caret).collect();
                         let cx = tx + gfx::text_width(&fonts.regular, bfs, &before).min(sw - 52.0 * s);
-                        gfx::fill_rect(&mut pm, cx.round(), mid - 9.0 * s, 1.0 * s.max(1.0), 18.0 * s, theme::TEXT_PRIMARY);
+                        gfx::fill_rect(pm, cx.round(), mid - 9.0 * s, 1.0 * s.max(1.0), 18.0 * s, theme::TEXT_PRIMARY);
                     }
                 }
                 None => {
-                    gfx::draw_text(&mut pm, &fonts.regular, bfs, tx, base, tr("Tìm cài đặt"), theme::TEXT_SECONDARY);
+                    gfx::draw_text(pm, &fonts.regular, bfs, tx, base, tr("Tìm cài đặt"), theme::TEXT_SECONDARY);
                 }
             }
         }
-        self.draw_caption_buttons(&mut pm, &m);
-        if let Some(body) = self.body_pm.as_ref() {
-            let top = m.title_h as i32;
-            gfx::copy_pixmap(&mut pm, body, 0, top);
-            // Rows the body does not reach (rounding, mid-resize) must not keep an old frame.
-            gfx::fill_rect_replace(&mut pm, 0, top + body.height() as i32, w, h, strip);
-        }
-        let page = if self.searching() { "Search" } else { self.tab.title() };
-        gfx::dump_png(&format!("WinDock_Settings_{}", search::fold(page).replace(' ', "_")), &pm, theme::MICA_FALLBACK);
-        self.pm = Some(pm);
+        self.draw_caption_buttons(pm, &m);
     }
 
     /// Overview (`Tổng quan`): a status hero with the WinDock switch, four summary tiles that
@@ -1644,7 +1640,7 @@ impl Settings {
     #[allow(clippy::too_many_arguments)]
     fn render_home(
         &self,
-        pm: &mut Pixmap,
+        pm: &mut PixmapMut,
         cx: f32,
         cw: f32,
         active: bool,
@@ -1764,11 +1760,11 @@ impl Settings {
         // ---- Sections below: titles sit above their cards (Windows Settings style).
         let cols = home_columns(cx, cw, s);
         let sec_h = (38.0 * s).round();
-        let section = |pm: &mut Pixmap, x: f32, y0: f32, title: &str| {
+        let section = |pm: &mut PixmapMut, x: f32, y0: f32, title: &str| {
             gfx::draw_text(pm, &fonts.bold, fs, x + 2.0 * s, y0 + off + 26.0 * s, title, TEXT);
         };
         // Hover fill for a row inside a card: round only the corners the card has there.
-        let row_hover = |pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, first: bool, last: bool| {
+        let row_hover = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, first: bool, last: bool| {
             let rt = if first { card_r - 1.0 } else { 0.0 };
             let rb = if last { card_r - 1.0 } else { 0.0 };
             if let Some(p) = gfx::rounded_rect_corners(x + 1.0, y + 1.0, w - 2.0, h - 2.0, rt, rt, rb, rb) {
@@ -1933,7 +1929,7 @@ impl Settings {
     /// individual `SettingsCard` rows with leading icons and 4px vertical spacing.
     fn render_detail_rows(
         &self,
-        pm: &mut Pixmap,
+        pm: &mut PixmapMut,
         cx: f32,
         cw: f32,
         accent: Rgba,
@@ -2000,7 +1996,7 @@ impl Settings {
                 text_x = cx + 52.0 * s;
             }
 
-            let draw_label = |pm: &mut Pixmap, x: f32, max_w: f32| {
+            let draw_label = |pm: &mut PixmapMut, x: f32, max_w: f32| {
                 let max_w = max_w.max(40.0 * s);
                 if row.sub.is_empty() {
                     let t = gfx::fit_text(&fonts.regular, fs, &row.label, max_w);
@@ -2309,14 +2305,14 @@ impl Settings {
 
 // ---------------------------------------------------------------- Win11 Fluent primitives
 
-fn draw_card_box(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32) {
+fn draw_card_box(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32) {
     if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r) {
         gfx::fill_path(pm, &p, CARD_BG);
         gfx::stroke_path(pm, &p, CARD_BORDER, 1.0);
     }
 }
 
-fn draw_win11_button(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, label: &str, hovered: bool) {
+fn draw_win11_button(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, s: f32, label: &str, hovered: bool) {
     let fonts = gfx::fonts();
     let fs = (12.0 * s).round();
     let bg = if hovered { CONTROL_HOVER } else { CONTROL_BG };
@@ -2334,7 +2330,7 @@ fn draw_win11_button(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, la
 /// ToggleSwitch: translucent hollow pill with thin outline when OFF; when ON a deep accent
 /// fill with a white knob (with a soft shadow), which reads cleaner than WinUI's dark knob
 /// on a saturated blue.
-fn draw_win11_switch(pm: &mut Pixmap, tx: f32, mid: f32, tw: f32, th: f32, s: f32, on: bool, accent: Rgba) {
+fn draw_win11_switch(pm: &mut PixmapMut, tx: f32, mid: f32, tw: f32, th: f32, s: f32, on: bool, accent: Rgba) {
     let ty = mid - th / 2.0;
     if on {
         gfx::fill_rrect(pm, tx, ty, tw, th, th / 2.0, accent);
@@ -2644,7 +2640,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 if s.caption_hover != b {
                     s.caption_hover = b;
-                    s.compose_window();
+                    s.render_title();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
@@ -2657,7 +2653,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|s| {
                 s.nc_tracking = false;
                 if s.caption_hover.take().is_some() | s.caption_pressed.take().is_some() {
-                    s.compose_window();
+                    s.render_title();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
@@ -2667,7 +2663,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Handled here: DefWindowProc would track (and paint) the classic buttons.
             with(|s| {
                 s.caption_pressed = caption_button_of(wp.0 as u32);
-                s.compose_window();
+                s.render_title();
                 let _ = InvalidateRect(Some(hwnd), None, false);
             });
             LRESULT(0)
@@ -2676,7 +2672,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let b = caption_button_of(wp.0 as u32);
             let clicked = with(|s| {
                 let was = s.caption_pressed.take();
-                s.compose_window();
+                s.render_title();
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 was
             })
@@ -2714,7 +2710,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Released somewhere else after pressing a caption button: cancel the press.
             with(|s| {
                 if s.caption_pressed.take().is_some() {
-                    s.compose_window();
+                    s.render_title();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
@@ -2725,8 +2721,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let hdc = BeginPaint(hwnd, &mut ps);
             S.with(|c| {
                 if let Ok(g) = c.try_borrow() {
-                    if let Some(pm) = g.as_ref().and_then(|s| s.pm.as_ref()) {
-                        gfx::blit_alpha(hdc, pm);
+                    if let Some(frame) = g.as_ref().and_then(|s| s.frame.as_ref()) {
+                        frame.blit(hdc);
                     }
                 }
             });
@@ -2819,7 +2815,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 if on_search != s.search_hover {
                     s.search_hover = on_search;
-                    s.compose_window();
+                    s.render_title();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 let h = s.hit(x as f32, y as f32);
@@ -2844,7 +2840,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|s| {
                 s.tracking = false;
                 if std::mem::take(&mut s.search_hover) {
-                    s.compose_window();
+                    s.render_title();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 if s.hover.take().is_some() {
@@ -2874,7 +2870,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if let Some(q) = s.search.as_mut() {
                     q.focused = false;
                 }
-                s.compose_window();
+                s.render_title();
                 hit
             })
             .unwrap_or(false);
@@ -2893,7 +2889,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             with(|s| {
                 if s.caption_pressed.take().is_some() {
-                    s.compose_window();
+                    s.render_title();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
@@ -2936,7 +2932,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let keep = with(|s| match s.search.as_mut() {
                 Some(q) if q.focused => {
                     q.caret_on = !q.caret_on;
-                    s.compose_window();
+                    s.render_title();
                     true
                 }
                 _ => false,
@@ -3003,7 +2999,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if ctrl && vk == b'F' as u16 {
                 with(|s| {
                     s.start_search();
-                    s.compose_window();
+                    s.render_title();
                 });
                 SetTimer(Some(hwnd), T_CARET, 530, None);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3033,7 +3029,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if let Some(q) = s.search.as_mut() {
                             q.select_all = !q.edit.text.is_empty();
                         }
-                        s.compose_window();
+                        s.render_title();
                     });
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
@@ -3123,7 +3119,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetTimer(Some(hwnd), T_CARET, 530, None);
                 }
                 if dirty {
-                    s.compose_window();
+                    s.render_title();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
@@ -3167,7 +3163,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             });
-            gfx::release_blit_scratch();
+            crate::text::release_scratch();
             util::post(&DOCK_HWND, WM_APP_REFRESH);
             LRESULT(0)
         }
@@ -3294,8 +3290,7 @@ mod tests {
             slider: None,
             pending_apply: false,
             skip_next_activate: false,
-            pm: None,
-            body_pm: None,
+            frame: None,
             title_icon: px(),
             window_active: true,
             search_hover: false,
