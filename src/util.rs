@@ -1663,9 +1663,8 @@ mod tests {
             let name = windows::core::w!("WinDockTestMinimizing");
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() });
             let h = CreateWindowExW(Default::default(), name, name, WS_OVERLAPPEDWINDOW, 300, 0, 800, 600, None, None, None, None).unwrap();
-            // taller than the screen (a new window is not allowed to be)
-            let tall = GetSystemMetrics(SM_CYSCREEN) - 4;
-            let _ = SetWindowPos(h, None, 300, 0, 800, tall, SWP_NOZORDER | SWP_NOACTIVATE);
+            // its title above the screen: it needs fitting whether or not the bars reserve space
+            let _ = SetWindowPos(h, None, 300, -60, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             tx.send(h.0 as isize).unwrap();
             let mut msg = MSG::default();

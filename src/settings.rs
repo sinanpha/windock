@@ -365,7 +365,7 @@ pub(crate) fn picture(size: (f32, f32), scale: f32, language: &str) -> Pixmap {
     s.autostart = Autostart::Normal;
     s.start_menu_shortcut = true;
     s.title_icon = app_icon::render_pixmap(settings_frame::frame_metrics(scale).icon_size as u32);
-    s.brand_icon = app_icon::render_pixmap((40.0 * scale).round() as u32);
+    s.brand_icon = app_icon::render_pixmap((34.0 * scale).round() as u32);
     s.monitors = util::monitors().into_iter().take(1).collect();
     s.cfg.explorer_single_window = true;
     s.cfg.icon_size = 44.0;
@@ -598,7 +598,7 @@ fn open_at(initial_tab: Option<Tab>) {
             nc_tracking: false,
             nav_compact: false,
             search: None,
-            brand_icon: app_icon::render_pixmap((40.0 * scale).round() as u32),
+            brand_icon: app_icon::render_pixmap((34.0 * scale).round() as u32),
             hicon_big,
             hicon_small,
             tray: vec![],
@@ -1663,56 +1663,51 @@ impl Settings {
         let pad = (16.0 * s).round();
         let accent_text = gfx::ACCENT_TEXT;
 
-        // ---- Hero: preview, name + live status, and the master switch on the right.
+        // ---- WinDock itself: name, state and the master switch, as high as a tile below.
         let hero_y0 = (HEADER_H * s).round() + 4.0 * s;
-        let hero_h = (92.0 * s).round();
+        let hero_h = (68.0 * s).round();
         let hy = hero_y0 + off;
-        draw_card_box(pm, cx, hy, cw, hero_h, card_r);
-        let thumb_w = (112.0 * s).round();
-        let thumb_h = (70.0 * s).round();
-        draw_desktop_preview(pm, cx + pad, hy + ((hero_h - thumb_h) / 2.0).round(), thumb_w, thumb_h, s, active);
-
         let mid = hy + hero_h / 2.0;
-        let (sw_w, sw_h) = (44.0 * s, 22.0 * s);
-        let sw_x = cx + cw - pad - 4.0 * s - sw_w;
-        let state = if active { tr("Bật") } else { tr("Tắt") };
-        let state_w = gfx::text_width(&fonts.regular, fs, state);
-        let block_x = sw_x - 12.0 * s - state_w;
+        draw_card_box(pm, cx, hy, cw, hero_h, card_r);
+        let mark = (34.0 * s).round();
+        gfx::draw_image(pm, &self.brand_icon, (cx + 14.0 * s).round(), hy + ((hero_h - mark) / 2.0).round(), mark, if active { 1.0 } else { 0.45 });
 
-        let tx = cx + pad + thumb_w + 18.0 * s;
-        let tmax = (block_x - tx - 16.0 * s).max(80.0 * s);
-        gfx::draw_text(pm, &fonts.bold, (17.0 * s).round(), tx, hy + 32.0 * s, "WinDock", TEXT);
+        let (sw_w, sw_h) = (40.0 * s, 20.0 * s);
+        let sw_x = cx + cw - pad - sw_w;
+        let tx = cx + 14.0 * s + mark + 12.0 * s;
+        let tend = sw_x - 20.0 * s;
+        gfx::draw_text(pm, &fonts.bold, (18.0 * s).round(), tx, hy + 32.0 * s, "WinDock", TEXT);
         let dot = if active { [76, 194, 120, 255] } else { [255, 255, 255, 110] };
-        gfx::fill_circle(pm, tx + 4.0 * s, hy + 50.0 * s, 3.5 * s, dot);
-        let status = if active { tr("Đang hoạt động · Dock và Menu bar đang chạy") } else { tr("Đang tạm tắt · Đang dùng taskbar Windows") };
-        let status = gfx::fit_text(&fonts.regular, fs_sub, status, tmax - 14.0 * s);
-        gfx::draw_text(pm, &fonts.regular, fs_sub, tx + 14.0 * s, hy + 54.0 * s, &status, TEXT_SEC);
-        let meta = trf(
-            "Phiên bản {} · {}",
-            &[&env!("CARGO_PKG_VERSION"), &if elevated { tr("Quyền quản trị") } else { tr("Quyền thường") }],
+        let base = hy + 51.0 * s;
+        gfx::fill_circle(pm, tx + 3.5 * s, base - fs_sub * 0.35, 3.5 * s, dot);
+        let line = format!(
+            "{} · {} · {}",
+            if active { tr("Đang hoạt động") } else { tr("Đang tạm tắt") },
+            env!("CARGO_PKG_VERSION"),
+            if elevated { tr("Quyền quản trị") } else { tr("Quyền thường") }
         );
-        let meta_end = gfx::draw_text(pm, &fonts.regular, fs_sub, tx, hy + 74.0 * s, &meta, TEXT_MUTED);
+        let line = gfx::fit_text(&fonts.regular, fs_sub, &line, tend - tx - 13.0 * s);
+        let line_end = gfx::draw_text(pm, &fonts.regular, fs_sub, tx + 13.0 * s, base, &line, TEXT_SEC);
         if !elevated {
             // Inline link right after the privilege level: only offered when it would change something.
-            let lx = meta_end + 10.0 * s;
+            let lx = line_end + 10.0 * s;
             let link = tr("Nâng quyền");
             let lw = gfx::text_width(&fonts.regular, fs_sub, link);
-            if lx + lw <= block_x - 8.0 * s {
+            if lx + lw <= tend {
                 let idx = hots.len();
-                gfx::draw_text(pm, &fonts.regular, fs_sub, lx, hy + 74.0 * s, link, accent_text);
+                gfx::draw_text(pm, &fonts.regular, fs_sub, lx, base, link, accent_text);
                 if hovered_content == Some(idx) {
-                    gfx::fill_rect(pm, lx, hy + 76.0 * s, lw, 1.0 * s.max(1.0), accent_text);
+                    gfx::fill_rect(pm, lx, base + 2.0 * s, lw, 1.0 * s.max(1.0), accent_text);
                 }
-                hots.push(Hot { rect: (lx - 3.0 * s, hero_y0 + 74.0 * s - fs_sub - 2.0 * s, lw + 6.0 * s, fs_sub + 8.0 * s), act: Act::RunElevated });
+                hots.push(Hot { rect: (lx - 3.0 * s, base - off - fs_sub - 2.0 * s, lw + 6.0 * s, fs_sub + 8.0 * s), act: Act::RunElevated });
             }
         }
 
         let idx = hots.len();
-        let (bx, bw, bh) = (block_x - 10.0 * s, sw_x + sw_w + 10.0 * s - (block_x - 10.0 * s), 40.0 * s);
+        let (bx, bw, bh) = (sw_x - 10.0 * s, sw_w + 20.0 * s, 40.0 * s);
         if hovered_content == Some(idx) {
             gfx::fill_rrect(pm, bx, mid - bh / 2.0, bw, bh, theme::RADIUS_CONTROL * s, theme::FILL_SUBTLE_HOVER);
         }
-        gfx::draw_text(pm, &fonts.regular, fs, block_x, mid + fs * 0.35, state, TEXT_SEC);
         draw_win11_switch(pm, sw_x, mid, sw_w, sw_h, s, active, accent);
         hots.push(Hot { rect: (bx, hero_y0 + hero_h / 2.0 - bh / 2.0, bw, bh), act: Act::MasterToggle });
 
@@ -2356,113 +2351,6 @@ fn draw_win11_switch(pm: &mut Pixmap, tx: f32, mid: f32, tw: f32, th: f32, s: f3
     }
 }
 
-/// A little desktop: folds of light under the Dock, the Menu Bar and its panel, or in grey under a
-/// taskbar while WinDock is off.
-fn draw_desktop_preview(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, s: f32, active: bool) {
-    use tiny_skia::*;
-    let Some(mut small) = Pixmap::new(w as u32, h as u32) else { return };
-    let shade = |c: [u8; 3]| {
-        let grey = (0.3 * c[0] as f32 + 0.59 * c[1] as f32 + 0.11 * c[2] as f32) * 0.55;
-        if active { Color::from_rgba8(c[0], c[1], c[2], 255) } else { Color::from_rgba8(grey as u8, grey as u8, grey as u8 + 3, 255) }
-    };
-    let down = |y0: f32, y1: f32, from: Color, to: Color| {
-        let stops = vec![GradientStop::new(0.0, from), GradientStop::new(1.0, to)];
-        let shader = LinearGradient::new(Point::from_xy(0.0, y0), Point::from_xy(0.0, y1), stops, SpreadMode::Pad, Transform::identity());
-        Paint { shader: shader.unwrap_or(Shader::SolidColor(from)), anti_alias: true, ..Default::default() }
-    };
-    let id = Transform::identity();
-    if let Some(all) = Rect::from_xywh(0.0, 0.0, w, h) {
-        small.fill_rect(all, &down(0.0, h, shade([14, 24, 66]), shade([38, 74, 190])), id, None);
-    }
-    // (where a fold begins on the left and on the right, how much it swings, its light and its shade)
-    let folds: [(f32, f32, f32, [u8; 3], [u8; 3]); 4] = [
-        (0.38, 0.30, 0.07, [58, 120, 255], [40, 40, 150]),
-        (0.58, 0.40, -0.06, [146, 92, 246], [84, 40, 130]),
-        (0.80, 0.52, 0.05, [250, 122, 150], [150, 60, 110]),
-        (0.98, 0.74, -0.05, [255, 184, 112], [220, 110, 100]),
-    ];
-    for (left, right, swing, light, dark) in folds {
-        let edge = |u: f32| (left + (right - left) * u + swing * (u * 5.2).sin()) * h;
-        let mut pb = PathBuilder::new();
-        pb.move_to(0.0, edge(0.0));
-        for i in 1..=24 {
-            let u = i as f32 / 24.0;
-            pb.line_to(u * w, edge(u));
-        }
-        let rim = pb.clone().finish();
-        pb.line_to(w, h);
-        pb.line_to(0.0, h);
-        pb.close();
-        if let Some(p) = pb.finish() {
-            let top = left.min(right) * h;
-            small.fill_path(&p, &down(top, top + 0.55 * h, shade(light), shade(dark)), FillRule::Winding, id, None);
-        }
-        if let Some(p) = rim {
-            gfx::stroke_path(&mut small, &p, [255, 255, 255, 46], 0.6 * s);
-        }
-    }
-
-    if active {
-        let glass = |pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32| {
-            gfx::fill_rrect(pm, x, y, w, h, r, [24, 26, 38, 150]);
-            if let Some(p) = gfx::rounded_rect(x, y, w, h, r) {
-                gfx::stroke_path(pm, &p, [255, 255, 255, 70], 0.5 * s);
-            }
-        };
-        // the bar, with a name on the left and what is told on the right
-        gfx::fill_rect(&mut small, 0.0, 0.0, w, 6.0 * s, [12, 14, 26, 130]);
-        gfx::fill_rrect(&mut small, 4.0 * s, 2.2 * s, 11.0 * s, 1.6 * s, 0.8 * s, [255, 255, 255, 220]);
-        for (from_right, wide) in [(13.0, 9.0), (17.5, 2.6), (21.8, 2.6)] {
-            gfx::fill_rrect(&mut small, w - from_right * s, 2.2 * s, wide * s, 1.6 * s, 0.8 * s, [255, 255, 255, 200]);
-        }
-        // the panel under it
-        let (px, py) = (w - 31.0 * s, 9.0 * s);
-        glass(&mut small, px, py, 27.0 * s, 25.0 * s, 5.0 * s);
-        gfx::fill_rrect(&mut small, px + 3.0 * s, py + 3.0 * s, 9.5 * s, 5.5 * s, 2.7 * s, [10, 132, 255, 255]);
-        gfx::fill_rrect(&mut small, px + 14.5 * s, py + 3.0 * s, 9.5 * s, 5.5 * s, 2.7 * s, [255, 255, 255, 70]);
-        for (down, full) in [(12.0, 0.7), (18.0, 0.45)] {
-            gfx::fill_rrect(&mut small, px + 3.0 * s, py + down * s, 21.0 * s, 2.6 * s, 1.3 * s, [255, 255, 255, 60]);
-            gfx::fill_rrect(&mut small, px + 3.0 * s, py + down * s, 21.0 * full * s, 2.6 * s, 1.3 * s, [255, 255, 255, 235]);
-        }
-        // the Dock, as if the mouse were over it
-        let icons: [([u8; 3], [u8; 3], f32); 6] = [
-            ([92, 200, 255], [20, 110, 240], 6.0),
-            ([255, 214, 92], [250, 150, 30], 7.0),
-            ([120, 236, 150], [30, 178, 90], 9.0),
-            ([255, 140, 150], [236, 56, 90], 9.0),
-            ([200, 160, 255], [120, 80, 236], 7.0),
-            ([250, 250, 252], [196, 200, 212], 6.0),
-        ];
-        let (gap, pad) = (2.2 * s, 3.4 * s);
-        let dw = icons.iter().map(|i| i.2 * s).sum::<f32>() + gap * 5.0 + pad * 2.0;
-        let (dx, dy, dh) = ((w - dw) / 2.0, h - 14.0 * s, 11.0 * s);
-        glass(&mut small, dx, dy, dw, dh, 3.8 * s);
-        let mut ix = dx + pad;
-        for (light, dark, size) in icons {
-            let size = size * s;
-            let iy = dy + dh - 2.6 * s - size;
-            if let Some(p) = gfx::rounded_rect(ix, iy, size, size, size * 0.27) {
-                small.fill_path(&p, &down(iy, iy + size, shade(light), shade(dark)), FillRule::Winding, id, None);
-            }
-            ix += size + gap;
-        }
-    } else {
-        gfx::fill_rect(&mut small, 0.0, h - 8.0 * s, w, 8.0 * s, [24, 24, 28, 235]);
-        for i in 0..5 {
-            gfx::fill_rrect(&mut small, w / 2.0 + (i as f32 * 7.0 - 16.0) * s, h - 6.0 * s, 4.0 * s, 4.0 * s, 1.0 * s, [165, 165, 172, 230]);
-        }
-    }
-
-    let (x, y, r) = (x.round(), y.round(), 8.0 * s);
-    let picture = Paint { shader: Pattern::new(small.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, 1.0, Transform::from_translate(x, y)), anti_alias: true, ..Default::default() };
-    if let Some(p) = gfx::rounded_rect(x, y, w, h, r) {
-        pm.fill_path(&p, &picture, FillRule::Winding, id, None);
-    }
-    if let Some(p) = gfx::rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r) {
-        gfx::stroke_path(pm, &p, [255, 255, 255, 56], 1.0);
-    }
-}
-
 /// Run an action outside the Settings borrow (safe for modal menus / dialogs / host switches).
 fn run(act: Act, hwnd: HWND, x: f32) {
     match act {
@@ -2874,7 +2762,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let suggested = *(lp.0 as *const RECT);
             with(|s| {
                 s.scale = (dpi as f32 / 96.0).max(1.0);
-                s.brand_icon = app_icon::render_pixmap((40.0 * s.scale).round() as u32);
+                s.brand_icon = app_icon::render_pixmap((34.0 * s.scale).round() as u32);
                 s.title_icon = app_icon::render_pixmap(settings_frame::frame_metrics(s.scale).icon_size as u32);
                 extend_frame(hwnd, s.scale, s.mica);
                 s.load_lists();
