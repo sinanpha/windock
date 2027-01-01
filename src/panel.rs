@@ -24,15 +24,16 @@ use crate::controls::{self, same_switch, Do, Worker};
 use crate::gfx::{self, Canvas};
 use crate::glass::{self, Backdrop};
 use crate::notices::Watcher;
-use crate::panel_ui::{Act, Area, Entry, Model, Page, Slider, Tile, Ui, View, within_years, ART, ART_RADIUS, NOTICE_ICON, SIZE, WIDTH};
+use crate::panel_ui::{Act, Area, Entry, Model, Page, Slider, Tile, Ui, View, whole_percent, within_years, ART, ART_RADIUS, NOTICE_ICON, SIZE, WIDTH};
 use crate::wifi_join::{Joining, Key};
 use crate::{sysinfo, tooltip, util};
 
 const T_POLL: usize = 1;
 const T_FADE: usize = 2;
 const T_SLIDE: usize = 3;
-/// A dragged slider moves this often: a mouse may tell ten times as often where it is.
-const FRAME: Duration = Duration::from_millis(12);
+/// A dragged slider moves this often: twice a picture of the screen, or its steps are uneven. A mouse
+/// may tell a thousand times a second where it is.
+const FRAME: Duration = Duration::from_millis(7);
 const WM_STATE: u32 = WM_APP + 40;
 const WM_NOTICES: u32 = WM_APP + 41;
 
@@ -99,7 +100,8 @@ struct Panel {
     /// Where the mouse is in the window.
     mouse: Option<(i32, i32)>,
     pressed: Option<Act>,
-    sliding: Option<(Slider, Area)>,
+    /// The slider that is dragged, its track, and how far from the knob's middle it was taken.
+    sliding: Option<(Slider, Area, f32)>,
     /// When the slider last moved, and where to since then.
     slid: Instant,
     late: Option<(Slider, f32)>,
@@ -680,8 +682,8 @@ impl Panel {
 
     fn mouse_moved(&mut self, x: i32, y: i32) {
         self.mouse = Some((x, y));
-        if let Some((which, track)) = self.sliding.clone() {
-            self.slide(which, track.along(self.page_point(x, y).0));
+        if let Some((which, track, grip)) = self.sliding.clone() {
+            self.slide(which, track.along(self.page_point(x, y).0 - grip));
             return;
         }
         let hover = self.act_at(x, y).map(|h| h.1);
@@ -689,6 +691,13 @@ impl Panel {
             self.hover = hover;
             self.render();
         }
+    }
+
+    /// The mouse goes down on a slider.
+    fn take_slider(&mut self, which: Slider, track: Area, x: i32, y: i32) {
+        let grip = track.grip(self.model.level(&which), self.page_point(x, y).0);
+        self.sliding = Some((which, track, grip));
+        self.mouse_moved(x, y);
     }
 
     fn slide(&mut self, which: Slider, v: f32) {
@@ -704,7 +713,13 @@ impl Panel {
                 sysinfo::set_volume(v);
                 self.model.sys.volume = Some((v, v <= 0.0));
             }
-            Slider::Brightness => self.ask(Do::Brightness((v * 100.0).round() as u8)),
+            Slider::Brightness => {
+                self.model.dragged = Some(v);
+                let b = whole_percent(v);
+                if self.model.state.brightness != Some(b) {
+                    self.ask(Do::Brightness(b));
+                }
+            }
             Slider::App(exe) => self.ask(Do::AppVolume(exe, v)),
         }
         self.render();
@@ -1158,8 +1173,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|p| {
                 let hit = p.act_at(x, y);
                 if let Some((track, Act::Slide(which))) = hit.clone() {
-                    p.sliding = Some((which, track));
-                    p.mouse_moved(x, y);
+                    p.take_slider(which, track, x, y);
                 }
                 p.pressed = hit.map(|h| h.1);
                 if p.pressed.is_some() && p.sliding.is_none() {
@@ -1411,6 +1425,53 @@ mod tests {
     }
 
     #[test]
+    fn the_brightness_slider_moves_between_two_percent_too() {
+        let mut p = example(Page::Controls);
+        let mut to = |v| {
+            p.slid = Instant::now() - FRAME;
+            p.slide(Slider::Brightness, v);
+            (p.model.level(&Slider::Brightness), p.model.state.brightness)
+        };
+        assert_eq!(to(0.304), (0.304, Some(30)));
+        assert_eq!(to(0.301), (0.301, Some(30)));
+        // (the screen itself knows whole percents only)
+        let asked = p.asked.len();
+        assert_eq!(asked, 1);
+        // the brightness keys, or another program
+        p.model.state.brightness = Some(80);
+        assert_eq!(p.model.level(&Slider::Brightness), 0.8);
+    }
+
+    #[test]
+    fn a_knob_taken_at_its_edge_does_not_jump() {
+        let mut p = example(Page::Controls);
+        p.model.sys.volume = Some((0.5, false));
+        p.render();
+        let track = p.hits.iter().find(|h| h.1 == Act::Slide(Slider::Brightness)).unwrap().0;
+        let (s, around) = (p.place.unit(), p.around());
+        let px = |x: f32| (((x + around) * s).round() as i32, ((track.mid().1 + around) * s) as i32);
+        let level = |p: &Panel| p.model.level(&Slider::Brightness);
+        let before = level(&p);
+        // (`along` the other way round)
+        let knob = (0..=1000).map(|i| track.x + track.w * i as f32 / 1000.0).find(|x| track.along(*x) >= before).unwrap();
+        let (x, y) = px(knob + 6.0);
+        p.slid = Instant::now() - FRAME;
+        p.take_slider(Slider::Brightness, track, x, y);
+        assert!((level(&p) - before).abs() < 0.001, "{} {before}", level(&p));
+        // it goes as far as the mouse
+        p.slid = Instant::now() - FRAME;
+        p.mouse_moved(x - 50, y);
+        let far = track.along(knob) - track.along(knob - 50.0 / s);
+        assert!((before - level(&p) - far).abs() < 0.005, "{} {before} {far}", level(&p));
+        // next to the knob the track is clicked: the knob comes to the mouse
+        p.sliding = None;
+        let (x, y) = px(track.mid().0);
+        p.slid = Instant::now() - FRAME;
+        p.take_slider(Slider::Brightness, track, x, y);
+        assert!((level(&p) - 0.5).abs() < 0.005, "{}", level(&p));
+    }
+
+    #[test]
     fn what_comes_under_a_resting_mouse_is_lit() {
         let mut p = example(Page::Controls);
         let (a, act) = p.hits.iter().find(|h| h.1 == Act::Bluetooth).unwrap().clone();
@@ -1534,6 +1595,75 @@ mod tests {
         ms("volume read", &mut |_, _| drop(sysinfo::poll()));
         ms("glass", &mut |p, _| { p.base = None; p.render(); });
         ms("to a page and back", &mut |p, i| { p.click(Act::Show([Page::Wifi, Page::Controls][i % 2])); p.render(); });
+        hide();
+    }
+
+    /// By hand: a slider dragged along at an even pace, off the screen: what each step costs, and how
+    /// far from the mouse the slider is when the screen shows its next picture. Changes no
+    /// brightness and leaves the volume as it is.
+    #[test]
+    #[ignore]
+    fn drag() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mon = RECT { left: -20000, top: -20000, right: -17120, bottom: -18200 };
+        let place = Place { mon, scale: 2.0, button: RECT { left: -17620, top: -20000, right: -17560, bottom: -19944 } };
+        toggle(Page::Controls, place, crate::config::Config::default().panel_tiles);
+        let hwnd = with(|p| p.hwnd).unwrap();
+        // (a click elsewhere does not close it)
+        unsafe { KillTimer(Some(hwnd), T_POLL) }.unwrap();
+        pump(1500);
+        let worker = with(|p| p.worker.take());
+        let ms = |what: &str, f: &mut dyn FnMut(&mut Panel, usize)| {
+            let mut all: Vec<f32> = (0..60).map(|i| { let t = Instant::now(); with(|p| f(p, i)); t.elapsed().as_secs_f32() * 1000.0 }).collect();
+            all.sort_by(f32::total_cmp);
+            println!("{what}: middle {:.2} ms, worst {:.2} ms", all[30], all[59]);
+        };
+        ms("draw the panel", &mut |p, i| { p.model.state.brightness = Some(i as u8); p.render(); });
+        ms("to the screen", &mut |p, _| p.canvas.present(p.hwnd, p.at.left, p.at.top));
+        sysinfo::poll();
+        if let Some((v, false)) = sysinfo::volume() {
+            ms("set the volume", &mut |_, _| sysinfo::set_volume(v));
+        }
+        for every in [8u64, 1] {
+            let (track, s, around) = with(|p| (p.hits.iter().find(|h| h.1 == Act::Slide(Slider::Brightness)).unwrap().0, p.place.unit(), p.around())).unwrap();
+            let at = move |v: f32| LPARAM((((track.mid().1 + around) * s) as isize) << 16 | ((track.x + track.w * v + around) * s) as isize);
+            unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(at(0.2))) };
+            let (to, start) = (hwnd.0 as isize, Instant::now());
+            let along = |t: Duration| 0.2 + 0.2 * t.as_secs_f32();
+            let mouse = std::thread::spawn(move || {
+                while start.elapsed() < Duration::from_millis(2000) {
+                    let _ = unsafe { PostMessageW(Some(HWND(to as *mut _)), WM_MOUSEMOVE, WPARAM(0), at(along(start.elapsed()))) };
+                    std::thread::sleep(Duration::from_millis(every));
+                }
+            });
+            let mut seen: Vec<(Duration, f32)> = vec![];
+            let mut msg = MSG::default();
+            while start.elapsed() < Duration::from_millis(2000) {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                        let v = with(|p| p.model.level(&Slider::Brightness)).unwrap();
+                        if seen.last().is_none_or(|l| l.1 != v) {
+                            seen.push((start.elapsed(), v));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            mouse.join().unwrap();
+            unsafe { SendMessageW(hwnd, WM_LBUTTONUP, None, Some(at(0.6))) };
+            // what a screen with 60 pictures a second shows
+            let px = track.w * s;
+            let shown: Vec<f32> = (12..115).map(|i| seen.iter().rev().find(|e| e.0 <= Duration::from_micros(16_667 * i)).unwrap().1 * px).collect();
+            let steps: Vec<f32> = shown.windows(2).map(|w| w[1] - w[0]).collect();
+            let still = steps.iter().filter(|d| **d < 0.5).count();
+            let even = 0.2 * px / 60.0;
+            let off = (steps.iter().map(|d| (d - even).powi(2)).sum::<f32>() / steps.len() as f32).sqrt();
+            println!("moved every {every} ms: {} pictures, {still} of {} times it stood still, steps {even:.1} px +- {off:.1}, largest {:.1}", seen.len(), steps.len(), steps.iter().copied().fold(0.0, f32::max));
+        }
+        with(|p| p.worker = worker.flatten());
         hide();
     }
 

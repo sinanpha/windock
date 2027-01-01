@@ -39,6 +39,8 @@ const BUTTON_H: f32 = 60.0;
 const CELL_H: f32 = 81.0;
 /// A tile with a title and a slider.
 const SLIDER_H: f32 = 84.0;
+/// The round part of a slider.
+const KNOB: f32 = 22.0;
 const FOOTER_H: f32 = 32.0;
 const MORE_H: f32 = 24.0;
 /// How large the panels are: one of their points is this many of the screen's.
@@ -257,6 +259,8 @@ pub struct Model {
     pub back: bool,
     pub state: State,
     pub sys: Status,
+    /// Where the brightness was dragged to: the screen itself knows whole percents only.
+    pub dragged: Option<f32>,
     pub tiles: Vec<String>,
     pub editing: bool,
     /// Also the buttons that are not among the chosen ones.
@@ -299,6 +303,7 @@ impl Default for Model {
             back: false,
             state: State::default(),
             sys: Status { battery: None, battery_secs: None, volume: None, net: sysinfo::Net::None },
+            dragged: None,
             tiles: vec![],
             editing: false,
             more: false,
@@ -330,6 +335,23 @@ impl Model {
     pub fn spare(&self) -> impl Iterator<Item = &'static (&'static str, char, &'static str)> + '_ {
         TILES.iter().filter(|t| !self.tiles.iter().any(|id| id == t.0))
     }
+
+    /// Where a slider is (0..=1).
+    pub fn level(&self, which: &Slider) -> f32 {
+        match which {
+            Slider::Brightness => {
+                let b = self.state.brightness.unwrap_or(0);
+                // (something else may have changed it since)
+                self.dragged.filter(|v| whole_percent(*v) == b).unwrap_or(b as f32 / 100.0)
+            }
+            Slider::Volume => self.sys.volume.map_or(0.0, |(v, muted)| if muted { 0.0 } else { v }),
+            Slider::App(exe) => self.state.sounds.iter().find(|a| a.exe == *exe).map_or(0.0, |a| a.level),
+        }
+    }
+}
+
+pub fn whole_percent(level: f32) -> u8 {
+    (level * 100.0).round() as u8
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -351,9 +373,18 @@ impl Area {
     pub fn mid(&self) -> (f32, f32) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
-    /// How far (0..=1) `x` is along it.
+    /// How far (0..=1) a slider is whose knob has its middle at `x`.
     pub fn along(&self, x: f32) -> f32 {
-        ((x - self.x) / self.w).clamp(0.0, 1.0)
+        ((x - self.x - KNOB / 2.0) / (self.w - KNOB)).clamp(0.0, 1.0)
+    }
+    /// The middle of the knob of a slider at `level`.
+    fn knob(&self, level: f32) -> f32 {
+        self.x + KNOB / 2.0 + (self.w - KNOB) * level.clamp(0.0, 1.0)
+    }
+    /// How far from the middle of the knob the mouse took it. 0 next to it.
+    pub fn grip(&self, level: f32, x: f32) -> f32 {
+        let off = x - self.knob(level);
+        if off.abs() <= KNOB / 2.0 { off } else { 0.0 }
     }
 }
 
@@ -499,14 +530,16 @@ impl<'a, 'b> Ui<'a, 'b> {
         self.circle(if on { right - 11.0 } else { right - 27.0 }, cy, 18.0, WHITE);
     }
 
-    /// The hit area is as wide as the track, so `Area::along` is the slider's value.
+    /// The hit area is as wide as the track, and the knob stays on it: see `Area::along`.
     fn slider(&mut self, x: f32, cy: f32, w: f32, value: f32, act: Slider) {
+        let hit = area(x, cy - 13.0, w, 26.0);
+        let knob = hit.knob(value);
         self.fill(area(x, cy - 3.0, w, 6.0), 3.0, [255, 255, 255, 62]);
-        let v = value.clamp(0.0, 1.0);
-        if v > 0.0 {
-            self.fill(area(x, cy - 3.0, (w * v).max(6.0), 6.0), 3.0, WHITE);
-        }
-        self.hits.push((area(x, cy - 13.0, w, 26.0), Act::Slide(act)));
+        self.fill(area(x, cy - 3.0, knob - x, 6.0), 3.0, WHITE);
+        // (a thin shadow parts it from the white half of the track)
+        self.circle(knob, cy + 0.5, KNOB + 1.5, [0, 0, 0, 56]);
+        self.circle(knob, cy, KNOB, WHITE);
+        self.hits.push((hit, Act::Slide(act)));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -611,7 +644,7 @@ fn controls(ui: &mut Ui, m: &Model) -> (f32, f32) {
         ui.text_end(CONTROLS_W - 20.0, y + 31.0, 12.0, SOFT, &format!("{b}%"));
         ui.glyph(27.0, y + 57.0, 15.0, '\u{EC8A}', WHITE);
         ui.glyph(CONTROLS_W - 28.0, y + 57.0, 18.0, '\u{E706}', WHITE);
-        ui.slider(45.0, y + 57.0, CONTROLS_W - 92.0, b as f32 / 100.0, Slider::Brightness);
+        ui.slider(45.0, y + 57.0, CONTROLS_W - 92.0, m.level(&Slider::Brightness), Slider::Brightness);
         y += SLIDER_H + GAP;
     }
     if let Some((level, muted)) = m.sys.volume {
@@ -1629,6 +1662,24 @@ pub mod tests {
         let (hits, ..) = measured(&model(Page::Controls));
         let a = hits.iter().find(|h| h.1 == Act::Slide(Slider::Volume)).unwrap().0;
         assert_eq!((a.along(a.x - 5.0), a.along(a.x + a.w / 2.0), a.along(a.x + a.w + 5.0)), (0.0, 0.5, 1.0));
+    }
+
+    #[test]
+    fn a_slider_has_a_round_knob_that_stays_on_its_track() {
+        for level in [0.0, 0.5, 1.0] {
+            let mut pm = Pixmap::new(200, 60).unwrap();
+            let mut view = pm.as_mut();
+            let mut ui = Ui::draw(&mut view, 1.0, (0.0, 0.0), None, false);
+            ui.slider(40.0, 30.0, 120.0, level, Slider::Volume);
+            let a = ui.hits[0].0;
+            // white well above the thin track only where the knob is
+            let lit: Vec<u32> = (0..200).filter(|x| pm.pixel(*x, 23).unwrap().red() > 200).collect();
+            let (first, last) = (*lit.first().expect("no knob"), *lit.last().unwrap());
+            assert!(first >= 40 && last < 160, "{level}: {first}..{last}");
+            // the mouse in its middle means this level
+            let mid = (first + last + 1) as f32 / 2.0;
+            assert!((a.along(mid) - level).abs() < 0.01, "{level}: {}", a.along(mid));
+        }
     }
 
     #[test]
