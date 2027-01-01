@@ -165,6 +165,8 @@ impl State {
             Do::AppVolume(exe, level) => self.sounds.iter_mut().filter(|s| s.exe == *exe).for_each(|s| s.level = *level),
             // (only Windows knows what comes of these)
             Do::Next | Do::Previous | Do::Join(_) | Do::Link(..) | Do::Look => {}
+            // (`sysinfo` knows it)
+            Do::Volume(_) => {}
         }
     }
 }
@@ -203,7 +205,15 @@ pub enum Do {
     /// Nothing but: see how things are now.
     Look,
     Output(String),
+    Volume(f32),
     AppVolume(String, f32),
+}
+
+impl Do {
+    /// A step of a dragged slider.
+    fn slides(&self) -> bool {
+        matches!(self, Do::Brightness(_) | Do::Volume(_) | Do::AppVolume(..))
+    }
 }
 
 /// Runs until dropped. `hwnd` gets `msg` when there is a new state to [`take`](Worker::state).
@@ -215,7 +225,7 @@ pub struct Worker {
 }
 
 /// A thread that does things while another one reads how they are (which takes a moment); that one is
-/// told to look when they are done. It ends once the sender is dropped and everything is done.
+/// told to look when they are done (not for sliders: that takes 100 ms, and what they do is known). It ends once the sender is dropped and everything is done.
 fn hands(reader: Sender<Do>, run: impl Fn(&Do) + Send + 'static) -> Sender<Do> {
     let (tx, rx) = channel::<Do>();
     std::thread::spawn(move || {
@@ -223,8 +233,11 @@ fn hands(reader: Sender<Do>, run: impl Fn(&Do) + Send + 'static) -> Sender<Do> {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         while let Ok(first) = rx.recv() {
-            latest(std::iter::once(first).chain(rx.try_iter())).iter().for_each(&run);
-            let _ = reader.send(Do::Look);
+            let all = latest(std::iter::once(first).chain(rx.try_iter()));
+            all.iter().for_each(&run);
+            if !all.iter().all(Do::slides) {
+                let _ = reader.send(Do::Look);
+            }
         }
         unsafe { CoUninitialize() };
     });
@@ -334,8 +347,7 @@ impl Worker {
 fn latest(queue: impl Iterator<Item = Do>) -> Vec<Do> {
     let mut out: Vec<Do> = vec![];
     for d in queue {
-        let slides = matches!(d, Do::Brightness(_) | Do::AppVolume(..));
-        if slides && out.last().is_some_and(|l| same_switch(l, &d)) {
+        if d.slides() && out.last().is_some_and(|l| same_switch(l, &d)) {
             out.pop();
         }
         out.push(d);
@@ -541,6 +553,10 @@ fn run(d: &Do) {
         Do::Auto(name, on) => wifi_join::set_auto(name, *on),
         Do::Forget(name) => wifi_join::forget(name),
         Do::Output(id) => set_output(id),
+        Do::Volume(level) => {
+            crate::sysinfo::set_volume(*level);
+            Some(())
+        }
         Do::AppVolume(exe, level) => set_app_volume(exe, *level),
     };
     if ok.is_none() {
@@ -802,6 +818,9 @@ static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 fn set_brightness(v: u8) -> Option<()> {
     #[cfg(test)]
     DONE.store(true, std::sync::atomic::Ordering::Release);
+    // (tests leave this PC as it is)
+    #[cfg(test)]
+    let v = if crate::sysinfo::really() { v } else { brightness().unwrap_or(v) };
     unsafe {
         let h = lcd()?;
         let v = v.min(100);
@@ -1161,6 +1180,22 @@ pub mod tests {
         assert_eq!((s.networks[0].known, s.networks[0].connected, s.networks[0].auto, s.networks[1].known), (false, false, None, true));
         // switching one does not undo what was just done to another
         assert!(!same_switch(&Do::Auto("a".into(), true), &Do::Auto("b".into(), true)));
+    }
+
+    /// To read everything takes 100 ms and a good part of a processor: not at each step of a slider,
+    /// of which everything is known.
+    #[test]
+    fn a_dragged_slider_has_nothing_read_again() {
+        let (reader, looks) = channel();
+        let (did, done) = channel();
+        let hands = hands(reader, move |d| drop(did.send(d.clone())));
+        for d in [Do::Brightness(10), Do::AppVolume("a".into(), 0.5)] {
+            hands.send(d).unwrap();
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert_eq!(looks.recv_timeout(Duration::from_millis(60)), Err(RecvTimeoutError::Timeout));
+        hands.send(Do::Dark(true)).unwrap();
+        assert_eq!(looks.recv_timeout(Duration::from_secs(5)), Ok(Do::Look));
     }
 
     #[test]

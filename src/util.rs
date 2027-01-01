@@ -28,6 +28,10 @@ pub const WM_APP_TITLE: u32 = WM_APP + 10; // menubar: active window title text 
 pub const WM_APP_ICONS: u32 = WM_APP + 11; // dock: app icons finished on the icon thread
 pub const WM_APP_APPBAR_RETRY: u32 = WM_APP + 12; // dock / menubar: Explorer was busy, reserve the space again later
 
+/// What to ask `SetTimer` for to get 64 frames a second. Windows looks at its timers every 15.6 ms
+/// only: one of 16 ms misses every second look and gives 40 uneven frames, one of 33 ms gives 21.
+pub const FRAME_MS: u32 = 10;
+
 pub static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static MENUBAR_HWND: AtomicIsize = AtomicIsize::new(0);
 pub static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -1558,6 +1562,23 @@ pub const APPBAR_SETTLE_MS: u32 = 150;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_animation_gets_sixty_frames_a_second() {
+        let frames = || unsafe {
+            let id = SetTimer(None, 0, FRAME_MS, None);
+            let (t, mut n, mut msg) = (Instant::now(), 0, MSG::default());
+            while t.elapsed() < Duration::from_millis(500) {
+                let _ = GetMessageW(&mut msg, None, WM_TIMER, WM_TIMER);
+                n += i32::from(msg.wParam.0 == id);
+            }
+            let _ = KillTimer(None, id);
+            n * 2
+        };
+        // (a busy PC may miss some)
+        let best = (0..4).map(|_| frames()).max().unwrap();
+        assert!(best >= 56, "{best} a second");
+    }
 
     #[test]
     fn a_tap_shorter_than_the_time_between_two_looks_is_seen_once() {

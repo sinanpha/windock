@@ -21,6 +21,7 @@ mod explorer_tabs;
 mod filedrop;
 mod gfx;
 mod glass;
+mod glide;
 mod host;
 mod i18n;
 mod icon_art;

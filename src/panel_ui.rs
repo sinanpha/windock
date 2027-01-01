@@ -497,6 +497,15 @@ impl<'a, 'b> Ui<'a, 'b> {
         w
     }
 
+    /// A number that changes while a slider is dragged, up to `right`: digit by digit, as every new
+    /// text costs some 2 ms (see `ready`).
+    fn number(&mut self, right: f32, baseline: f32, size: f32, c: Rgba, text: &str) {
+        let mut x = right;
+        for ch in text.chars().rev() {
+            x -= self.text_end(x, baseline, size, c, ch.encode_utf8(&mut [0; 4]));
+        }
+    }
+
     fn glyph(&mut self, cx: f32, cy: f32, size: f32, ch: char, c: Rgba) {
         let (x, y) = self.at(cx, cy);
         let size = (size * self.s).round();
@@ -641,7 +650,7 @@ fn controls(ui: &mut Ui, m: &Model) -> (f32, f32) {
         let a = area(0.0, y, CONTROLS_W, SLIDER_H);
         ui.tile(a, ROUND);
         ui.text(19.0, y + 31.0, 13.0, true, WHITE, tr("Màn hình"), 280.0);
-        ui.text_end(CONTROLS_W - 20.0, y + 31.0, 12.0, SOFT, &format!("{b}%"));
+        ui.number(CONTROLS_W - 20.0, y + 31.0, 12.0, SOFT, &format!("{b}%"));
         ui.glyph(27.0, y + 57.0, 15.0, '\u{EC8A}', WHITE);
         ui.glyph(CONTROLS_W - 28.0, y + 57.0, 18.0, '\u{E706}', WHITE);
         ui.slider(45.0, y + 57.0, CONTROLS_W - 92.0, m.level(&Slider::Brightness), Slider::Brightness);
@@ -650,7 +659,7 @@ fn controls(ui: &mut Ui, m: &Model) -> (f32, f32) {
     if let Some((level, muted)) = m.sys.volume {
         ui.tile(area(0.0, y, CONTROLS_W, SLIDER_H), ROUND);
         ui.text(19.0, y + 31.0, 13.0, true, WHITE, tr("Âm thanh"), 230.0);
-        ui.text_end(CONTROLS_W - 20.0, y + 31.0, 12.0, SOFT, &percent(level, muted));
+        ui.number(CONTROLS_W - 20.0, y + 31.0, 12.0, SOFT, &percent(level, muted));
         volume_row(ui, 19.0, y + 57.0, CONTROLS_W - 19.0 - 36.0, level, muted);
         let more = area(CONTROLS_W - 45.0, y + 42.0, 30.0, 30.0);
         ui.fill(more, 15.0, [255, 255, 255, 48]);
@@ -661,6 +670,12 @@ fn controls(ui: &mut Ui, m: &Model) -> (f32, f32) {
 
     footer(ui, m, y);
     (CONTROLS_W, y + FOOTER_H)
+}
+
+/// Everything the sliders of the controls may come to show at scale `s`, drawn ahead.
+pub fn ready(s: f32) {
+    crate::text::prepare(*face(false), 12.0 * TEXT * s, "0123456789%");
+    crate::text::prepare(FontFace::Icons, (15.0 * s).round(), "\u{E74F}\u{E992}");
 }
 
 /// What the volume is, as Windows says it.
@@ -1157,7 +1172,7 @@ fn picture(k: Kind) -> char {
 fn sound(ui: &mut Ui, m: &Model) -> (f32, f32) {
     let mut y = menu_title(ui, m, tr("Âm thanh"));
     if let Some((level, muted)) = m.sys.volume {
-        ui.text_end(MENU_W - 16.0, 34.0, 14.0, SOFT, &percent(level, muted));
+        ui.number(MENU_W - 16.0, 34.0, 14.0, SOFT, &percent(level, muted));
         volume_row(ui, 16.0, y + 20.0, MENU_W - 12.0, level, muted);
         y += ROW + 2.0;
     }
@@ -1174,7 +1189,7 @@ fn sound(ui: &mut Ui, m: &Model) -> (f32, f32) {
         y = menu_label(ui, y, tr("Ứng dụng"));
         for a in m.state.sounds.iter().take(6) {
             ui.text(16.0, y + 17.0, 12.5, false, WHITE, &a.name, MENU_W - 80.0);
-            ui.text_end(MENU_W - 16.0, y + 17.0, 11.5, FAINT, &format!("{:.0}%", a.level * 100.0));
+            ui.number(MENU_W - 16.0, y + 17.0, 11.5, FAINT, &format!("{:.0}%", a.level * 100.0));
             ui.slider(16.0, y + 33.0, MENU_W - 32.0, a.level, Slider::App(a.exe.clone()));
             y += 50.0;
         }

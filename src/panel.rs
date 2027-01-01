@@ -24,6 +24,7 @@ use crate::controls::{self, same_switch, Do, Worker};
 use crate::gfx::{self, Canvas};
 use crate::glass::{self, Backdrop};
 use crate::notices::Watcher;
+use crate::glide::Glide;
 use crate::panel_ui::{Act, Area, Entry, Model, Page, Slider, Tile, Ui, View, whole_percent, within_years, ART, ART_RADIUS, NOTICE_ICON, SIZE, WIDTH};
 use crate::wifi_join::{Joining, Key};
 use crate::{sysinfo, tooltip, util};
@@ -31,6 +32,7 @@ use crate::{sysinfo, tooltip, util};
 const T_POLL: usize = 1;
 const T_FADE: usize = 2;
 const T_SLIDE: usize = 3;
+const T_GLIDE: usize = 4;
 /// A dragged slider moves this often: twice a picture of the screen, or its steps are uneven. A mouse
 /// may tell a thousand times a second where it is.
 const FRAME: Duration = Duration::from_millis(7);
@@ -87,6 +89,7 @@ struct Panel {
     /// Only the sheet, while the page is higher than the panel.
     rim: Option<Pixmap>,
     base_of: (Vec<Tile>, i32, (i32, i32)),
+    rim_of: (Page, (i32, i32)),
     backdrop: Option<Backdrop>,
     ahead: Option<Ahead>,
     /// The right edge and the top of the page (screen).
@@ -95,6 +98,7 @@ struct Panel {
     at: RECT,
     page_h: f32,
     scroll: f32,
+    glide: Glide,
     hits: Vec<(Area, Act)>,
     hover: Option<Act>,
     /// Where the mouse is in the window.
@@ -312,12 +316,14 @@ impl Panel {
             base: None,
             rim: None,
             base_of: Default::default(),
+            rim_of: (Page::Controls, (0, 0)),
             backdrop: None,
             ahead: None,
             corner: (0, 0),
             at: RECT::default(),
             page_h: 0.0,
             scroll: 0.0,
+            glide: Glide::default(),
             hits: vec![],
             hover: None,
             mouse: None,
@@ -425,7 +431,7 @@ impl Panel {
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             SetTimer(Some(self.hwnd), T_POLL, 50, None);
-            SetTimer(Some(self.hwnd), T_FADE, 15, None);
+            SetTimer(Some(self.hwnd), T_FADE, util::FRAME_MS, None);
         }
         self.fade();
         util::post(&util::MENUBAR_HWND, util::WM_APP_REDRAW);
@@ -469,6 +475,7 @@ impl Panel {
         self.tracking = false;
         self.sliding = None;
         self.late = None;
+        self.glide = Glide::default();
         self.hits.clear();
         self.model.icons.clear();
         self.model.notices = None;
@@ -476,6 +483,7 @@ impl Panel {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_POLL);
             let _ = KillTimer(Some(self.hwnd), T_FADE);
+            let _ = KillTimer(Some(self.hwnd), T_GLIDE);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         true
@@ -551,13 +559,33 @@ impl Panel {
         }
         let m = &self.model;
         let more = (m.page == Page::Controls && !m.editing && m.spare().next().is_some()).then_some(m.more);
-        match wheel(notches, self.scroll, self.page_h - m.room, more) {
-            Wheel::Scroll(to) => self.scroll = to,
+        match wheel(notches, self.glide.aim(self.scroll), self.page_h - m.room, more) {
+            Wheel::Scroll(to) => {
+                if self.glide.turn(self.scroll, to, notches.abs() < 1.0, Instant::now()) {
+                    unsafe { SetTimer(Some(self.hwnd), T_GLIDE, util::FRAME_MS, None) };
+                    self.glide_on();
+                }
+                return;
+            }
             Wheel::More(on) => self.model.more = on,
             Wheel::Nothing => return,
         }
         self.hover = None;
         self.render();
+    }
+
+    /// One frame of scrolling.
+    fn glide_on(&mut self) {
+        match self.glide.step(self.scroll, 1.0 / self.place.unit(), Instant::now()) {
+            Some(y) => {
+                self.scroll = y;
+                self.hover = None;
+                self.render();
+            }
+            None => unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_GLIDE);
+            },
+        }
     }
 
     fn hide(&mut self) {
@@ -574,6 +602,14 @@ impl Panel {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), T_FADE);
             }
+            self.ready();
+        }
+    }
+
+    /// What the first drag of a slider needs in a hurry.
+    fn ready(&self) {
+        if self.model.page == Page::Controls {
+            crate::panel_ui::ready(self.place.unit());
         }
     }
 
@@ -608,8 +644,12 @@ impl Panel {
 
         let of = (ui.tiles, self.scroll.to_bits() as i32, (pw, ph));
         if self.base.is_none() || self.base_of != of {
-            self.base = self.glass(&of.0, from, (x, y), (pw, ph));
-            self.rim = (h > shown_h).then(|| self.glass(&[], from, (x, y), (pw, ph))).flatten();
+            // (the sheet stays where it is while the page scrolls)
+            let kept = self.base.is_some() && self.rim_of == (self.model.page, (pw, ph));
+            let rim = self.rim.take().filter(|_| kept && h > shown_h);
+            self.rim = rim.or_else(|| (h > shown_h).then(|| self.glass(&[], from, (x, y), (pw, ph), None)).flatten());
+            self.rim_of = (self.model.page, (pw, ph));
+            self.base = self.glass(&of.0, from, (x, y), (pw, ph), self.rim.as_ref());
             self.base_of = of;
         }
         let (Some(base), Some(mut pm)) = (&self.base, self.canvas.begin(pw, ph)) else { return };
@@ -639,8 +679,8 @@ impl Panel {
         MARGIN + self.model.page.pad()
     }
 
-    /// The sheet and these tiles on it.
-    fn glass(&self, tiles: &[Tile], from: (f32, f32), origin: (i32, i32), (pw, ph): (i32, i32)) -> Option<Pixmap> {
+    /// The sheet and these tiles on it. `sheet`: the same without tiles, if there is one.
+    fn glass(&self, tiles: &[Tile], from: (f32, f32), origin: (i32, i32), (pw, ph): (i32, i32), sheet: Option<&Pixmap>) -> Option<Pixmap> {
         let s = self.place.unit();
         let edge = (MARGIN * s).round();
         let (w, h) = (pw as f32 - edge * 2.0, ph as f32 - edge * 2.0);
@@ -649,8 +689,15 @@ impl Panel {
             let (up, origin) = (down as f32, (origin.0, origin.1 + down));
             // Not to be seen, but the gaps between the tiles do not let clicks through to the window
             // behind.
-            gfx::fill_rect(pm, edge, edge - up, w, h, [0, 0, 0, 1]);
-            if page.pad() > 0.0 {
+            if let Some(sheet) = sheet {
+                let row = pw as usize * 4;
+                let from = &sheet.data()[down as usize * row..];
+                let n = from.len().min(pm.data_mut().len());
+                pm.data_mut()[..n].copy_from_slice(&from[..n]);
+            } else {
+                gfx::fill_rect(pm, edge, edge - up, w, h, [0, 0, 0, 1]);
+            }
+            if page.pad() > 0.0 && sheet.is_none() {
                 draw_sheet(backdrop, pm, (edge, edge - up, w, h), page.radius() * s, origin, s);
             }
             for t in tiles {
@@ -710,7 +757,11 @@ impl Panel {
         self.slid = Instant::now();
         match which {
             Slider::Volume => {
-                sysinfo::set_volume(v);
+                // (to set it takes up to 4 ms: as long as to draw the panel)
+                if let Some(w) = &self.worker {
+                    w.send(Do::Volume(v));
+                }
+                sysinfo::note_volume(v);
                 self.model.sys.volume = Some((v, v <= 0.0));
             }
             Slider::Brightness => {
@@ -1230,6 +1281,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|p| match wp.0 {
                 T_FADE => p.fade(),
                 T_SLIDE => p.catch_up(),
+                T_GLIDE => p.glide_on(),
                 _ => p.tick(),
             });
             LRESULT(0)
@@ -1424,6 +1476,21 @@ mod tests {
         assert_eq!(level(&p), 0.4);
     }
 
+    /// Every new text costs some 2 ms, the first ones many more: a slider that says another number at
+    /// each step stuttered, most of all when it was first dragged.
+    #[test]
+    fn a_dragged_slider_has_no_new_text_drawn() {
+        let mut p = example(Page::Controls);
+        p.ready();
+        let before = crate::text::drawn();
+        for i in 0..=100 {
+            p.model.state.brightness = Some(i);
+            p.model.sys.volume = Some((i as f32 / 100.0, i == 0));
+            p.render();
+        }
+        assert_eq!(crate::text::drawn() - before, 0);
+    }
+
     #[test]
     fn the_brightness_slider_moves_between_two_percent_too() {
         let mut p = example(Page::Controls);
@@ -1469,6 +1536,50 @@ mod tests {
         p.slid = Instant::now() - FRAME;
         p.take_slider(Slider::Brightness, track, x, y);
         assert!((level(&p) - 0.5).abs() < 0.005, "{}", level(&p));
+    }
+
+    fn many(n: usize) -> Panel {
+        let mut p = example(Page::Notices);
+        let when = p.model.now;
+        let list = (0..n).map(|i| crate::notices::Notice { id: i as u32, app: format!("App {i}"), app_id: format!("App {i}"), title: "Title".into(), body: "Some text".into(), when });
+        p.model.notices = Some(Some(list.collect()));
+        p.model.all_apps = true;
+        p.render();
+        assert!(p.page_h > p.model.room + 400.0);
+        p
+    }
+
+    #[test]
+    fn the_wheel_glides_through_a_long_page() {
+        let mut p = many(40);
+        // (over the notifications, not the calendar)
+        let list = p.hits.iter().find(|h| matches!(h.1, Act::Notice(_))).unwrap().0.mid();
+        let s = p.place.unit();
+        let at = (((list.0 + p.around()) * s) as i32, ((list.1 + p.around()) * s) as i32);
+        p.turn_wheel(-1.0, at);
+        assert!(p.scroll > 0.0 && p.scroll < NOTCH / 2.0, "{}", p.scroll);
+        p.turn_wheel(-1.0, at);
+        let t = Instant::now();
+        while p.glide.aim(p.scroll) != p.scroll {
+            std::thread::sleep(Duration::from_millis(10));
+            p.glide_on();
+            assert!(t.elapsed() < Duration::from_secs(3), "{}", p.scroll);
+        }
+        assert_eq!(p.scroll, NOTCH * 2.0);
+    }
+
+    #[test]
+    fn a_scrolled_page_looks_as_if_drawn_anew() {
+        let mut p = many(40);
+        p.scroll = 100.0;
+        p.render();
+        let scrolled = p.base.clone().unwrap();
+        p.base = None;
+        p.rim = None;
+        p.render();
+        let anew = p.glass(&p.base_of.0, (p.around(), p.around() - p.scroll), (p.at.left, p.at.top), p.base_of.2, None).unwrap();
+        assert!(p.rim.is_some());
+        assert_eq!(scrolled.data().iter().zip(anew.data()).filter(|(a, b)| a != b).count(), 0);
     }
 
     #[test]
@@ -1541,6 +1652,14 @@ mod tests {
             }
             ms.sort_by(f32::total_cmp);
             println!("{n} of {apps} apps: page {} high, redraw {:.1} ms, worst {:.1} ms", p.page_h, ms[10], ms[19]);
+            let mut ms: Vec<f32> = (0..20).map(|i| {
+                let t = Instant::now();
+                p.scroll = (p.page_h - p.model.room).max(0.0) * i as f32 / 20.0;
+                p.render();
+                t.elapsed().as_secs_f32() * 1000.0
+            }).collect();
+            ms.sort_by(f32::total_cmp);
+            println!("    scrolled: {:.1} ms, worst {:.1} ms", ms[10], ms[19]);
         }
     }
 
@@ -1665,6 +1784,113 @@ mod tests {
         }
         with(|p| p.worker = worker.flatten());
         hide();
+    }
+
+    /// By hand: the real panel for 9 s, for a real mouse to drag its sliders. Says where they are on
+    /// the screen, and puts brightness and volume back.
+    #[test]
+    #[ignore]
+    fn on_screen() {
+        use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        controls::warm();
+        std::thread::sleep(Duration::from_millis(300));
+        let (mon, scale) = util::monitor_at(POINT { x: 10, y: 10 });
+        let button = RECT { left: mon.right - 500, top: 0, right: mon.right - 440, bottom: mon.top + (28.0 * scale) as i32 };
+        toggle(Page::Controls, Place { mon, scale, button }, crate::config::Config::default().panel_tiles);
+        let before = with(|p| {
+            for (name, which) in [("light", Slider::Brightness), ("sound", Slider::Volume)] {
+                let (a, s) = (p.hits.iter().find(|h| h.1 == Act::Slide(which.clone())).unwrap().0, p.place.unit());
+                let x = |v: f32| p.at.left + ((a.x + 11.0 + (a.w - 22.0) * v + p.around()) * s) as i32;
+                let level = if which == Slider::Volume { p.model.sys.volume.map_or(0.5, |v| v.0) } else { p.model.level(&which) };
+                println!("{name} {} {} {} {}", x(0.0), x(1.0), p.at.top + ((a.mid().1 + p.around()) * s) as i32, x(level));
+            }
+            (p.model.sys.volume, p.model.state.brightness)
+        })
+        .unwrap();
+        let (start, mut msg) = (Instant::now(), MSG::default());
+        unsafe { SetTimer(None, 0, 200, None) };
+        while start.elapsed() < Duration::from_secs(9) && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            let t = Instant::now();
+            unsafe { DispatchMessageW(&msg) };
+            if t.elapsed() > Duration::from_millis(12) {
+                println!("# at {:.0} ms: message {:#x} {} took {:.1} ms", start.elapsed().as_secs_f32() * 1000.0, msg.message, msg.wParam.0, t.elapsed().as_secs_f32() * 1000.0);
+            }
+        }
+        if let Some(v) = before.0 {
+            sysinfo::set_volume(v.0);
+        }
+        with(|p| before.1.iter().for_each(|b| p.ask(Do::Brightness(*b))));
+        hide();
+        pump(300);
+    }
+
+    /// By hand: a slider taken right after the panel opened, off the screen: which messages held it
+    /// up, and how late it followed the mouse. Brightness and volume are set to what they are.
+    #[test]
+    #[ignore]
+    fn first_drag() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        controls::warm();
+        std::thread::sleep(Duration::from_millis(400));
+        let mon = RECT { left: -20000, top: -20000, right: -17120, bottom: -18200 };
+        let place = Place { mon, scale: 2.0, button: RECT { left: -17620, top: -20000, right: -17560, bottom: -19944 } };
+        for (round, which) in [Slider::Volume, Slider::Brightness, Slider::Volume, Slider::Brightness].into_iter().enumerate() {
+            let t = Instant::now();
+            toggle(Page::Controls, place, crate::config::Config::default().panel_tiles);
+            println!("{round}: {which:?}, open after {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+            let hwnd = with(|p| p.hwnd).unwrap();
+            pump(150);
+            let before = with(|p| (p.model.sys.volume, p.model.state.brightness)).unwrap();
+            let (track, s, around) = with(|p| (p.hits.iter().find(|h| h.1 == Act::Slide(which.clone())).unwrap().0, p.place.unit(), p.around())).unwrap();
+            let at = move |v: f32| LPARAM((((track.mid().1 + around) * s) as isize) << 16 | ((track.x + track.w * v + around) * s) as isize);
+            let first = if which == Slider::Volume { before.0.map_or(0.5, |v| v.0) } else { before.1.map_or(0.5, |b| b as f32 / 100.0) };
+            let way = if first > 0.5 { -0.15 } else { 0.15 };
+            let along = move |t: Duration| first + way * t.as_secs_f32();
+            let (to, start) = (hwnd.0 as isize, Instant::now());
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(0), at(first)) };
+            let mouse = std::thread::spawn(move || {
+                while start.elapsed() < Duration::from_millis(1500) {
+                    let _ = unsafe { PostMessageW(Some(HWND(to as *mut _)), WM_MOUSEMOVE, WPARAM(0), at(along(start.elapsed()))) };
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            });
+            let (mut msg, mut late, mut grip) = (MSG::default(), vec![], None);
+            while start.elapsed() < Duration::from_millis(1500) {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let t = Instant::now();
+                        DispatchMessageW(&msg);
+                        let ms = t.elapsed().as_secs_f32() * 1000.0;
+                        if ms > 7.0 {
+                            println!("    at {:.0} ms: message {:#x} {} took {ms:.1} ms", (t - start).as_secs_f32() * 1000.0, msg.message, msg.wParam.0);
+                        }
+                        let v = with(|p| if which == Slider::Volume { p.model.sys.volume.map_or(0.0, |v| v.0) } else { p.model.level(&which) }).unwrap();
+                        // (how far along the mouse was when it was where the slider is now)
+                        let behind = along(start.elapsed()) - v;
+                        let grip = *grip.get_or_insert(behind);
+                        late.push((behind - grip) / way * 1000.0);
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            mouse.join().unwrap();
+            unsafe { SendMessageW(hwnd, WM_LBUTTONUP, None, Some(at(along(start.elapsed())))) };
+            pump(300);
+            with(|p| match which {
+                Slider::Volume => before.0.iter().for_each(|v| sysinfo::set_volume(v.0)),
+                _ => before.1.iter().for_each(|b| p.ask(Do::Brightness(*b))),
+            });
+            late.sort_by(f32::total_cmp);
+            println!("    behind the mouse: middle {:.0} ms, 95% {:.0} ms, worst {:.0} ms", late[late.len() / 2], late[late.len() * 95 / 100], late[late.len() - 1]);
+            hide();
+            pump(300);
+        }
     }
 
     /// By hand: a screen too low for the page, off the screen; the wheel scrolls it.

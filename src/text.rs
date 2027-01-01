@@ -145,6 +145,17 @@ struct Engine {
     glyphs: HashMap<(u32, char), Rc<CachedGlyph>>,
 }
 
+/// How many texts and glyphs this thread had Windows draw.
+#[cfg(test)]
+pub fn drawn() -> usize {
+    DRAWN.with(|n| n.get())
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
 }
@@ -291,6 +302,8 @@ impl Engine {
     }
 
     fn rasterize_tight(&mut self, layout: &IDWriteTextLayout, w_est: f32, h_est: f32, pad: i32) -> Option<(i32, i32, i32, i32, Vec<u8>)> {
+        #[cfg(test)]
+        DRAWN.with(|n| n.set(n.get() + 1));
         let bw = (w_est.ceil() as i32 + pad * 2).clamp(1, 4096);
         let bh = (h_est.ceil() as i32 + pad * 2).clamp(1, 512);
         if self.scratch.is_none() {
@@ -454,6 +467,19 @@ fn blend_alpha_mask<T: DrawTarget + ?Sized>(
             data[idx + 3] = (255.0 * a + data[idx + 3] as f32 * inv + 0.5).min(255.0) as u8;
         }
     }
+}
+
+/// Have these letters and icons drawn ahead, each on its own.
+pub fn prepare(face: FontFace, size: f32, chars: &str) {
+    with_engine(|e| {
+        for c in chars.chars() {
+            if face == FontFace::Icons {
+                e.get_or_raster_glyph(size, c);
+            } else {
+                e.get_or_raster_run(face, size, c.encode_utf8(&mut [0; 4]));
+            }
+        }
+    });
 }
 
 pub fn draw_text<T: DrawTarget + ?Sized>(

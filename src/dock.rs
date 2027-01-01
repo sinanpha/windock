@@ -44,6 +44,8 @@ const T_APPBAR_RENEW: usize = 9;
 const T_IDENTITY: usize = 10;
 const REFRESH_DEBOUNCE_MS: u32 = 50;
 const ATTN_SECS: f32 = 1.5;
+/// 32 frames a second (see `util::FRAME_MS`): this may go on for long.
+const PROGRESS_MS: u32 = 25;
 
 struct Entry {
     key: String,
@@ -132,7 +134,7 @@ struct Dock {
     hovered: Option<usize>,
     pressed: Option<usize>,
     bounce: Vec<(String, Instant)>,
-    /// Current `T_ANIM` timer interval in ms (0 = stopped, 16 = hover/drag 60 FPS, 33 = bounce 30 FPS).
+    /// Current `T_ANIM` timer interval in ms (0 = stopped).
     anim_ms: u32,
     last_tick: Option<Instant>,
     last_render: Option<Instant>,
@@ -251,11 +253,13 @@ impl Drop for CurrentGuard {
     }
 }
 
-/// The Dock with these apps (name, icon, how it runs: 0 not, 1 running, 2 in front; badge), with
-/// the mouse `mouse` icons from its first app and magnified by `hover` (0 to 1). Also where the
-/// preview and the menu of the app there end: the middle of their lower edge.
+/// Name, icon, whether it runs (1) and is in front (2), badge.
 #[cfg(test)]
-pub(crate) fn picture(cfg: &Config, m: &util::Monitor, apps: &[(&str, Option<Rc<IconSet>>, u8, Option<tiny_skia::Pixmap>)], mouse: f32, hover: f32, label: bool) -> (tiny_skia::Pixmap, (f32, f32), (f32, f32)) {
+type SampleApp<'a> = (&'a str, Option<Rc<IconSet>>, u8, Option<tiny_skia::Pixmap>);
+
+/// A dock without a window.
+#[cfg(test)]
+fn sample(cfg: &Config, m: &util::Monitor, apps: &[SampleApp]) -> Dock {
     let mut d = Dock::new(HWND::default(), m, cfg, false);
     for (i, (name, icon, runs, badge)) in apps.iter().enumerate() {
         let h = HWND((0x7000_0000 + i) as *mut _);
@@ -282,6 +286,15 @@ pub(crate) fn picture(cfg: &Config, m: &util::Monitor, apps: &[(&str, Option<Rc<
     d.desktop_icon = crate::apps::icon_for("shell:Desktop", 96, 256);
     d.update_metrics();
     d.compute_layout();
+    d
+}
+
+/// The Dock with these apps (name, icon, how it runs: 0 not, 1 running, 2 in front; badge), with
+/// the mouse `mouse` icons from its first app and magnified by `hover` (0 to 1). Also where the
+/// preview and the menu of the app there end: the middle of their lower edge.
+#[cfg(test)]
+pub(crate) fn picture(cfg: &Config, m: &util::Monitor, apps: &[SampleApp], mouse: f32, hover: f32, label: bool) -> (tiny_skia::Pixmap, (f32, f32), (f32, f32)) {
+    let mut d = sample(cfg, m, apps);
     let first = d.layout[0].0 + d.base / 2.0;
     d.mouse_x = first + mouse * (d.base + d.gap);
     d.hover = hover;
@@ -724,7 +737,7 @@ impl Dock {
             self.progress_anim = any_indeterminate;
             unsafe {
                 if any_indeterminate {
-                    SetTimer(Some(self.hwnd), T_PROGRESS, 80, None);
+                    SetTimer(Some(self.hwnd), T_PROGRESS, PROGRESS_MS, None);
                 } else {
                     let _ = KillTimer(Some(self.hwnd), T_PROGRESS);
                 }
@@ -1010,9 +1023,7 @@ impl Dock {
     }
 
     fn ensure_anim(&mut self) {
-        if self.anim_ms == 0 || self.anim_ms > 16 {
-            self.set_anim_rate(16);
-        }
+        self.set_anim_rate(util::FRAME_MS);
     }
 
     /// One animation frame. Returns desired next timer interval in ms (0 = stop timer).
@@ -1083,16 +1094,10 @@ impl Dock {
         if changed {
             self.render();
         }
-        // Once hover settles at target (0 or 1), stop the timer (0 Hz idle CPU);
-        // run smooth 60 FPS (16ms) for hover/drag, and lighter 30 FPS (33ms) for launch bounce.
+        // Once hover settles at target (0 or 1) and nothing bounces, stop the timer (0 Hz idle CPU).
         let hover_animating = (target - self.hover).abs() > 0.0;
-        let next_ms = if hover_animating || self.drag.is_some() || self.file_drag.is_some() {
-            16
-        } else if !self.bounce.is_empty() || !self.attn_bounce.is_empty() {
-            33
-        } else {
-            0
-        };
+        let bouncing = !self.bounce.is_empty() || !self.attn_bounce.is_empty();
+        let next_ms = if hover_animating || bouncing || self.drag.is_some() || self.file_drag.is_some() { util::FRAME_MS } else { 0 };
         if next_ms == 0 {
             self.last_tick = None;
         }
@@ -1701,9 +1706,7 @@ fn bounce(key: String) {
     with(|d| {
         d.bounce.retain(|(k, _)| k != &key);
         d.bounce.push((key, Instant::now()));
-        if d.anim_ms == 0 {
-            d.set_anim_rate(33);
-        }
+        d.ensure_anim();
     });
 }
 
@@ -2186,6 +2189,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     // messages of this window act on its dock; app-wide ones arrive at the hub (primary dock)
     let _g = CurrentGuard::enter(hwnd);
     match msg {
+        // (with Settings in front, WS_EX_NOACTIVATE alone would not keep the bar from taking the focus)
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             with(|d| {
                 if !d.tracking {
@@ -2202,9 +2207,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if should_render_mousemove(d.anim_ms, since_render) {
                     let next_ms = d.tick();
                     d.set_anim_rate(next_ms);
-                } else if d.anim_ms == 0 || d.anim_ms > 16 {
-                    // Coalesce high-polling mouse moves onto the next 16ms frame (<=60 FPS).
-                    d.set_anim_rate(16);
+                } else {
+                    // Coalesce high-polling mouse moves onto the next frame.
+                    d.ensure_anim();
                 }
             });
             LRESULT(0)
@@ -3016,6 +3021,27 @@ fn dock_appbar_thickness(panel_h: f32, bottom_margin: f32, scale: f32) -> i32 {
 mod tests {
     use super::*;
 
+    /// By hand: what one picture of the dock costs while the mouse runs along its icons.
+    #[test]
+    #[ignore]
+    fn speed() {
+        let screen = util::Monitor { rect: RECT { left: 0, top: 0, right: 2880, bottom: 1800 }, scale: 2.0, ..util::monitors().remove(0) };
+        let icon = crate::apps::icon_for("shell:Desktop", 96, 256);
+        let apps: Vec<SampleApp> = (0..14).map(|i| ("An app", icon.clone(), (i % 2) as u8, None)).collect();
+        let mut d = sample(&Config::default(), &screen, &apps);
+        (d.hover, d.hovering) = (1.0, true);
+        let mut ms: Vec<f32> = (0..120).map(|i| {
+            let t = Instant::now();
+            d.mouse_x = d.panel.0 + d.panel.2 * i as f32 / 120.0;
+            d.render();
+            t.elapsed().as_secs_f32() * 1000.0
+        }).collect();
+        // (the first one reads the fonts)
+        println!("the first {:.1} ms", ms.remove(0));
+        ms.sort_by(f32::total_cmp);
+        println!("dock {} x {}: middle {:.2} ms, worst {:.2} ms", d.win_w, d.win_h, ms[60], ms[118]);
+    }
+
     #[test]
     fn only_the_bars_of_monitors_that_came_or_went_change() {
         let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -3082,6 +3108,14 @@ mod tests {
         assert_eq!(front_index(&[h(1)], h(9), h(1), false), Some(0), "a dialog of its window");
         assert_eq!(front_index(&[h(1)], h(3), h(3), false), None);
         assert_eq!(front_index(&[h(1)], h(1), h(1), true), None, "Start was in front, not the app");
+    }
+
+    /// Windows lets a click activate a WS_EX_NOACTIVATE window when its own program is in front:
+    /// a click on WinDock's icon then found the Dock in front, not the window it was to minimize.
+    #[test]
+    fn a_click_on_the_bar_leaves_the_focus_where_it_is() {
+        let answer = unsafe { wndproc(HWND::default(), WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)) };
+        assert_eq!(answer.0, MA_NOACTIVATE as isize);
     }
 
     #[test]

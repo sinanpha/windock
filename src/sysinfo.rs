@@ -476,15 +476,33 @@ pub fn volume() -> Option<(f32, bool)> {
     pushed_volume()
 }
 
+/// WINDOCK_REALLY=1: what is measured by hand may change brightness and volume for a moment.
+#[cfg(test)]
+pub fn really() -> bool {
+    std::env::var_os("WINDOCK_REALLY").is_some()
+}
+
+/// The level a slider is dragged to, until Windows says so.
+pub fn note_volume(level: f32) {
+    store_volume(level, level <= 0.0);
+}
+
+/// On any thread: with a connection of its own, the one in `VOL` is the bars'.
 pub fn set_volume(level: f32) {
-    if let Some(ep) = endpoint(false).0 {
-        unsafe {
-            let _ = ep.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
-            let _ = ep.SetMute(level <= 0.0, std::ptr::null());
-        }
-        if let Some((level, muted)) = read_volume(&ep) {
-            store_volume(level, muted);
-        }
+    unsafe {
+        let ep = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia))
+            .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None));
+        let Ok(ep) = ep else { return };
+        // (tests leave this PC as it is)
+        #[cfg(test)]
+        let level = match read_volume(&ep) {
+            Some(_) if really() => level,
+            Some((v, false)) => v,
+            _ => return,
+        };
+        let _ = ep.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+        let _ = ep.SetMute(level <= 0.0, std::ptr::null());
     }
 }
 

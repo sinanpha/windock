@@ -11,6 +11,7 @@ use crate::i18n::{tr, trf};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use tiny_skia::{Pixmap, PixmapMut};
 use windows::core::{w, PCWSTR};
@@ -30,6 +31,7 @@ use crate::apps;
 use crate::config::{self, Config};
 use crate::elevation::{self, Autostart};
 use crate::gfx::{self, Rgba};
+use crate::glide::Glide;
 use crate::host;
 use crate::search::{self, EditKey};
 use crate::settings_frame;
@@ -73,6 +75,7 @@ fn header_commands(tab: Tab, _active: bool) -> Vec<(char, &'static str, Act)> {
 const T_NAV_TIP: usize = 2;
 /// Search box caret blink (only while the search box has focus).
 const T_CARET: usize = 3;
+const T_GLIDE: usize = 4;
 const WM_SETTINGS_AUTOSTART: u32 = WM_APP + 40;
 
 static AUTOSTART_QUERY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -315,6 +318,7 @@ struct Settings {
     w: i32,
     h: i32,
     scroll: f32,
+    glide: Glide,
     content_h: f32,
     rows: Vec<Row>,
     sidebar_hots: Vec<Hot>,
@@ -577,6 +581,7 @@ fn open_at(initial_tab: Option<Tab>) {
             w: actual_w,
             h: actual_h,
             scroll: 0.0,
+            glide: Glide::default(),
             content_h: 0.0,
             rows: vec![],
             sidebar_hots: vec![],
@@ -1293,9 +1298,36 @@ impl Settings {
         lay
     }
 
+    fn most_scroll(&self) -> f32 {
+        (self.content_h - self.body_h()).max(0.0)
+    }
+
     fn clamp_scroll(&mut self) {
-        let max = (self.content_h - self.body_h()).max(0.0);
-        self.scroll = self.scroll.clamp(0.0, max);
+        self.scroll = self.scroll.clamp(0.0, self.most_scroll());
+    }
+
+    /// Scroll by `d` pixels from where the page is going. `gentle`: see `Glide::turn`.
+    fn scroll_by(&mut self, d: f32, gentle: bool) {
+        let aim = self.glide.aim(self.scroll);
+        let to = (aim + d).clamp(0.0, self.most_scroll());
+        if to != aim && self.glide.turn(self.scroll, to, gentle, Instant::now()) {
+            unsafe { SetTimer(Some(self.hwnd), T_GLIDE, util::FRAME_MS, None) };
+            self.glide_on();
+        }
+    }
+
+    /// One frame of it.
+    fn glide_on(&mut self) {
+        match self.glide.step(self.scroll, 1.0, Instant::now()) {
+            Some(y) => {
+                self.scroll = y;
+                self.hover = None;
+                self.render();
+            }
+            None => unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_GLIDE);
+            },
+        }
     }
 
     // ------------------------------------------------------------ painting
@@ -2945,6 +2977,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == T_GLIDE => {
+            with(|s| s.glide_on());
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == T_NAV_TIP => {
             let _ = KillTimer(Some(hwnd), T_NAV_TIP);
             let tip = with(|s| match s.hover {
@@ -2981,15 +3017,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
-            with(|s| {
-                let old = s.scroll;
-                s.scroll -= delta / 120.0 * 60.0 * s.scale;
-                s.clamp_scroll();
-                if (s.scroll - old).abs() > 0.01 {
-                    s.hover = None;
-                    s.render();
-                }
-            });
+            with(|s| s.scroll_by(-delta / 120.0 * 60.0 * s.scale, delta.abs() < 120.0));
             LRESULT(0)
         }
         WM_KEYDOWN => {
@@ -3083,15 +3111,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ => None,
             };
             if let Some(d) = scroll_delta {
-                with(|s| {
-                    let old = s.scroll;
-                    s.scroll += d * s.scale;
-                    s.clamp_scroll();
-                    if (s.scroll - old).abs() > 0.01 {
-                        s.hover = None;
-                        s.render();
-                    }
-                });
+                with(|s| s.scroll_by(d * s.scale, false));
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -3280,6 +3300,7 @@ mod tests {
             w: (1000.0 * scale) as i32,
             h: (700.0 * scale) as i32,
             scroll: 0.0,
+            glide: Glide::default(),
             content_h: 0.0,
             rows: vec![],
             sidebar_hots: vec![],
@@ -3326,6 +3347,25 @@ mod tests {
         s.pins = (0..n).map(|i| (format!("C:\\x{i}.exe"), format!("App {i}"), None, None)).collect();
         s.build();
         s
+    }
+
+    /// By hand: what one picture of each page costs while it scrolls.
+    #[test]
+    #[ignore]
+    fn speed() {
+        for tab in Tab::ALL {
+            let mut s = test_settings_with_pins(tab, 2.0, 30);
+            s.render();
+            let most = s.content_h - s.body_h();
+            let mut ms: Vec<f32> = (0..60).map(|i| {
+                let t = Instant::now();
+                s.scroll = most.max(0.0) * i as f32 / 60.0;
+                s.render();
+                t.elapsed().as_secs_f32() * 1000.0
+            }).collect();
+            ms.sort_by(f32::total_cmp);
+            println!("{tab:?}: {most:.0} px to scroll, middle {:.2} ms, worst {:.2} ms", ms[30], ms[59]);
+        }
     }
 
     #[test]

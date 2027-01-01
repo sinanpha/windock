@@ -1085,6 +1085,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let _prof = crate::prof::Scope::new("menubar", msg, if msg == WM_TIMER { wp.0 } else { 0 });
     let _g = CurrentGuard::enter(hwnd);
     match msg {
+        // (with Settings in front, WS_EX_NOACTIVATE alone would not keep the bar from taking the focus)
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lp);
             with(|b| {
@@ -1728,6 +1730,14 @@ pub fn destroy() {
 mod tests {
     use super::*;
     use crate::status_icons::{CONTROLS_W, WIFI_W};
+
+    /// Windows lets a click activate a WS_EX_NOACTIVATE window when its own program is in front:
+    /// the window then lost the focus to the bar.
+    #[test]
+    fn a_click_on_the_bar_leaves_the_focus_where_it_is() {
+        let answer = unsafe { wndproc(HWND::default(), WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)) };
+        assert_eq!(answer.0, MA_NOACTIVATE as isize);
+    }
 
     #[test]
     fn dblclk_on_tray_dispatches_and_clears_pressed() {
