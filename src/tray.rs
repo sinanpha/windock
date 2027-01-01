@@ -37,6 +37,7 @@ const T_PRUNE: usize = 1;
 const T_FIRST: usize = 2;
 const T_REBROADCAST: usize = 3;
 const T_WATCH: usize = 4;
+const T_LEAVE: usize = 5;
 /// Cap stored tray icon bitmaps to 40x40 (crisp for 16px logical tray icons up to 250% DPI),
 /// avoiding oversized 128/256px tray bitmaps in RAM and expensive per-frame bicubic scaling.
 const MAX_TRAY_ICON_PX: u32 = 40;
@@ -94,6 +95,9 @@ pub struct TrayIcon {
     /// The HICON `icon` was read from (see `icon_needs_reading`).
     pub hicon: u32,
     pub exe: String,
+    /// Deleted just after the apps were asked for their icons: most add it again right away (see
+    /// `NIM_DELETE` in `handle`), so it keeps its place until `T_LEAVE`.
+    leaving: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -556,13 +560,31 @@ fn pixmap_pixels_equal(a: Option<&Pixmap>, b: Option<&Pixmap>) -> bool {
     }
 }
 
-fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
+/// Remove the icons that were deleted and not added again. Returns whether there were any.
+fn drop_leaving() -> bool {
+    ICONS.with(|c| {
+        let Ok(mut v) = c.try_borrow_mut() else { return false };
+        let before = v.len();
+        v.retain(|t| !t.leaving);
+        before != v.len()
+    })
+}
+
+/// Whether the apps were asked for their icons just now, so that one deleted is likely to come back.
+fn asked_just_now() -> bool {
+    unsafe { GetTickCount64() }.saturating_sub(ASKED_AT.load(Ordering::Relaxed)) < 3000
+}
+
+/// Apply one icon call to the list; `asked`: the apps were asked for their icons just now. Returns
+/// whether what is shown changed.
+fn handle(msg: u32, nid: &NotifyIconData32, asked: bool) -> bool {
     ICONS.with(|cell| {
         let Ok(mut v) = cell.try_borrow_mut() else { return false };
         match msg {
             NIM_ADD | NIM_MODIFY => {
                 let mut visual_changed = false;
                 let idx = match find_index(&v, nid) {
+                    Some(i) if v[i].leaving && msg == NIM_MODIFY => return false,
                     Some(i) => i,
                     None if msg == NIM_ADD => {
                         let mut pid = 0u32;
@@ -581,6 +603,7 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
                             icon: None,
                             hicon: 0,
                             exe,
+                            leaving: false,
                         });
                         visual_changed = true;
                         v.len() - 1
@@ -588,6 +611,9 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
                     None => return false,
                 };
                 let t = &mut v[idx];
+                if std::mem::take(&mut t.leaving) {
+                    t.version = 0; // (a new icon: the app sets it next)
+                }
                 if nid.flags & NIF_GUID != 0 && nid.guid != GUID::zeroed() {
                     t.guid = Some(nid.guid);
                 }
@@ -650,6 +676,13 @@ fn handle(msg: u32, nid: &NotifyIconData32) -> bool {
             }
             NIM_DELETE => {
                 if let Some(i) = find_index(&v, nid) {
+                    // Chromium apps (Chrome, Slack, Claude…) answer the question for their icons
+                    // with a delete and an add: taking the icon away meanwhile made the others
+                    // jump, and the Settings page scroll back as its list got shorter.
+                    if asked {
+                        v[i].leaving = true;
+                        return false;
+                    }
                     let removed = v.remove(i);
                     !is_hidden_exe(&removed.exe) && !removed.hidden
                 } else {
@@ -836,9 +869,14 @@ fn apply_icon_call(data: &ShellTrayData) -> bool {
         return false;
     }
     let unknown_modify = data.message == NIM_MODIFY
-        && ICONS.with(|c| c.try_borrow().map(|v| find_index(&v, &data.nid).is_none()).unwrap_or(false));
-    if handle(data.message, &data.nid) {
+        && ICONS.with(|c| c.try_borrow().map(|v| find_index(&v, &data.nid).is_none_or(|i| v[i].leaving)).unwrap_or(false));
+    let asked = asked_just_now();
+    if handle(data.message, &data.nid, asked) {
         crate::menubar::request_tray_refresh();
+    }
+    let core = HWND(CORE.load(Ordering::Relaxed) as *mut _);
+    if asked && data.message == NIM_DELETE && !core.is_invalid() {
+        unsafe { SetTimer(Some(core), T_LEAVE, 500, None) };
     }
     unknown_modify
 }
@@ -870,6 +908,13 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut c = calls();
             let unknown = c.unknown.iter().position(|&u| u == wp.0);
             LRESULT(unknown.map(|i| c.unknown.swap_remove(i)).is_some() as isize)
+        }
+        WM_TIMER if wp.0 == T_LEAVE => {
+            let _ = KillTimer(Some(hwnd), T_LEAVE);
+            if drop_leaving() {
+                crate::menubar::request_tray_refresh();
+            }
+            LRESULT(0)
         }
         WM_TIMER if wp.0 == T_PRUNE => {
             // drop icons of dead windows (`window_gone` was not told of)
@@ -1461,7 +1506,7 @@ mod tests {
         for h in [ended, other] {
             let mut nid: NotifyIconData32 = unsafe { std::mem::zeroed() };
             (nid.hwnd, nid.uid) = (h.0 as usize as u32, 1);
-            handle(NIM_ADD, &nid);
+            handle(NIM_ADD, &nid, false);
         }
         let shown = || ICONS.with(|c| c.borrow().iter().map(|t| t.hwnd).collect::<Vec<_>>());
         destroyed(ended); // still there: not its end
@@ -1525,6 +1570,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_icon_taken_away_and_given_again_when_asked_for_keeps_its_place() {
+        let call = |msg, uid, asked| handle(msg, &icon_call(msg, uid, HICON::default()).nid, asked);
+        let shown = || ICONS.with(|c| c.borrow().iter().map(|t| t.uid).collect::<Vec<_>>());
+        for uid in [1, 2, 3] {
+            call(NIM_ADD, uid, false);
+        }
+        // Chromium apps answer the question for their icons with a delete and an add
+        assert!(!call(NIM_DELETE, 1, true), "nothing to redraw");
+        assert_eq!(shown(), [1, 2, 3]);
+        assert!(apply_icon_call(&icon_call(NIM_MODIFY, 1, HICON::default())), "changing it fails until it is added");
+        assert!(!call(NIM_ADD, 1, true), "nothing to redraw");
+        assert!(!apply_icon_call(&icon_call(NIM_MODIFY, 1, HICON::default())));
+        // one that is not given again goes
+        call(NIM_DELETE, 2, true);
+        assert!(drop_leaving());
+        assert_eq!(shown(), [1, 3]);
+        assert!(!drop_leaving());
+        // and at any other time it goes at once
+        assert!(call(NIM_DELETE, 3, false));
+        assert_eq!(shown(), [1]);
+        clear_icons();
+    }
+
+    #[test]
     fn clear_icons_drops_cached_entries() {
         ICONS.with(|c| {
             c.borrow_mut().push(TrayIcon {
@@ -1538,6 +1607,7 @@ mod tests {
                 icon: None,
                 hicon: 0,
                 exe: "stale.exe".into(),
+                leaving: false,
             });
         });
         clear_icons();
