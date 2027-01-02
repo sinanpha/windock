@@ -26,6 +26,7 @@ pub enum Job {
     SetPos { hwnd: isize, edge: u32, mon: (i32, i32, i32, i32), thickness: i32 },
     Remove(isize),
     Autohide,
+    RestoreTaskbar(isize),
     Presence,
 }
 
@@ -39,7 +40,7 @@ enum Msg {
 fn bar(job: &Job) -> Option<isize> {
     match *job {
         Job::Register(h) | Job::Remove(h) | Job::SetPos { hwnd: h, .. } => Some(h),
-        Job::Autohide | Job::Presence => None,
+        Job::Autohide | Job::RestoreTaskbar(_) | Job::Presence => None,
     }
 }
 
@@ -51,7 +52,7 @@ fn coalesce(jobs: Vec<Job>) -> Vec<Job> {
         let later = &jobs[i + 1..];
         match *job {
             Job::Autohide | Job::Presence => !later.contains(job),
-            Job::Remove(_) => true,
+            Job::Remove(_) | Job::RestoreTaskbar(_) => true,
             Job::Register(h) => later.iter().find(|j| bar(j) == Some(h)) != Some(&Job::Register(h)),
             Job::SetPos { hwnd: h, .. } => !later
                 .iter()
@@ -110,6 +111,7 @@ fn perform(job: Job) {
         }
         Job::Remove(h) => remove_now(HWND(h as *mut _)),
         Job::Autohide => crate::taskbar::autohide_now(),
+        Job::RestoreTaskbar(state) => crate::taskbar::restore_state_now(state),
         Job::Presence => check_presence(),
     }
 }
@@ -121,22 +123,31 @@ fn job_kind(job: &Job) -> usize {
         Job::Remove(_) => 2,
         Job::Autohide => 3,
         Job::Presence => 4,
+        Job::RestoreTaskbar(_) => 5,
     }
 }
 
-/// Wait until everything queued so far has run (at most 3 s). Calls other threads send to
-/// this one are let through meanwhile: Explorer notifying our bars, our tray thread.
+/// Wait until everything queued so far has run (at most 3 s, and hardly again while Explorer hangs:
+/// each bar that goes waits here).
 pub fn flush() {
+    static LATE: AtomicBool = AtomicBool::new(false);
+    let max = if LATE.load(Ordering::Relaxed) { 100 } else { 3000 };
+    LATE.store(!finish(Duration::from_millis(max)), Ordering::Relaxed);
+}
+
+/// Wait at most `max` until everything queued so far has run. True if it has. Calls other threads
+/// send to this one are let through meanwhile: Explorer notifying our bars, our tray thread.
+pub fn finish(max: Duration) -> bool {
     if unsafe { GetCurrentThreadId() } == WORKER_TID.load(Ordering::Relaxed) {
-        return;
+        return true;
     }
     let (tx, rx) = sync_channel(1);
     send(Msg::Flush(tx));
-    let end = Instant::now() + Duration::from_millis(3000);
+    let end = Instant::now() + max;
     loop {
         match rx.recv_timeout(Duration::from_millis(5)) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return,
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) if Instant::now() >= end => return false,
             Err(RecvTimeoutError::Timeout) => unsafe {
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
@@ -288,6 +299,13 @@ pub fn reclaim_if_lost(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
 /// Turn the taskbar's auto-hide on (again), see `taskbar::autohide_now`.
 pub fn autohide() {
     send(Msg::Job(Job::Autohide));
+}
+
+/// Give the taskbar the user's own setting back, see `taskbar::restore_state_now`, and wait for it as
+/// `remove` does. (An auto-hide still queued comes before it.)
+pub fn restore_taskbar(state: isize) {
+    send(Msg::Job(Job::RestoreTaskbar(state)));
+    flush();
 }
 
 // ---------------------------------------------------------------- user presence

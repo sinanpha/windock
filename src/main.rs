@@ -171,6 +171,13 @@ fn quit_running(host: Option<HWND>, patience: std::time::Duration, clean_up: imp
     clean_up();
 }
 
+/// Everything of Glasspier is gone, but an Explorer that hangs has not taken everything back yet (the
+/// bars' space, the taskbar's own setting): give it a little longer. Not once another copy starts.
+fn wait_for_explorer() {
+    let start = std::time::Instant::now();
+    while !shellq::finish(std::time::Duration::from_millis(100)) && start.elapsed().as_secs() < 10 && find_running_host().is_none() {}
+}
+
 unsafe extern "system" fn console_handler(_ctrl: u32) -> BOOL {
     // Runs on another thread: restore the taskbar right away, then let the loop exit.
     taskbar::restore();
@@ -182,6 +189,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--restore-taskbar") {
         taskbar::force_restore();
+        wait_for_explorer();
         return;
     }
     if let Some((aumid, files)) = filedrop::parse_activate_args(&args) {
@@ -292,6 +300,8 @@ fn main() {
                     log::write(&format!("could not start again: {e}"));
                 }
             }
+        } else {
+            wait_for_explorer();
         }
         // Everything is released: end here instead of unloading the DLLs, where a shell DLL
         // (windowsudk.shellcommon) now and then crashes releasing a thread-pool timer, which

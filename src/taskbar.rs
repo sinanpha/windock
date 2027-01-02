@@ -227,24 +227,33 @@ pub fn restore() {
     if !ACTIVE.swap(false, Ordering::Relaxed) {
         return;
     }
-    // an auto-hide still queued must not land after the user's setting is back
-    crate::shellq::flush();
     let original = ORIGINAL.load(Ordering::Relaxed);
     show_all(original.max(0));
 }
 
 fn show_all(state: isize) {
-    let bars = taskbars();
-    for &h in &bars {
-        unsafe {
-            let _ = ShowWindow(h, SW_SHOWNA);
-        }
+    for h in taskbars() {
+        // a hung Explorer shows them once it answers: quitting and the uninstaller do not wait for it
+        let _ = unsafe { if crate::util::answers(h) { ShowWindow(h, SW_SHOWNA) } else { ShowWindowAsync(h, SW_SHOWNA) } };
+    }
+    crate::shellq::restore_taskbar(state);
+}
+
+/// The last part of `show_all`, on the shell thread (`shellq`): give the taskbar the user's setting
+/// back, once Explorer answers. Not if it is being hidden again meanwhile.
+pub fn restore_state_now(state: isize) {
+    let hidden_again = || ACTIVE.load(Ordering::Relaxed);
+    while !hidden_again() && taskbars().first().is_some_and(|&h| !crate::util::answers(h)) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if hidden_again() {
+        return;
     }
     set_state(state);
     // Keep the saved original while Explorer is not there (restarting / crashed): the restore
     // did not reach it, and deleting the file would make the next run record auto-hide as the
     // user's own setting.
-    if !bars.is_empty() {
+    if !taskbars().is_empty() && !hidden_again() {
         let _ = std::fs::remove_file(state_file());
     }
 }
@@ -306,6 +315,154 @@ mod tests {
         assert!(restored(), "ended by the Task Manager, say");
         drop(file);
         assert!(!restored(), "never started");
+    }
+
+    /// Explorer, for a test that is `alone`: a process with two hidden taskbars that answers nobody for the
+    /// first `hangs` ms.
+    struct Explorer(std::process::Child);
+
+    impl Explorer {
+        fn new(hangs: u32) -> Self {
+            let e = Explorer(run_test("explorer_stands_here", "GLASSPIER_TEST_HANGS", &hangs.to_string()));
+            wait_for("the taskbars", || taskbars().len() == 2);
+            e
+        }
+        fn shows_the_taskbars(&self) -> bool {
+            taskbars().iter().all(|&h| unsafe { IsWindowVisible(h) }.as_bool())
+        }
+        /// The state it was last told (`set_state`).
+        fn state(&self) -> Option<isize> {
+            let told = taskbars().iter().map(|&h| unsafe { GetPropW(h, w!("State")) }.0 as isize).max()?;
+            (told > 0).then_some(told - 1)
+        }
+    }
+
+    impl Drop for Explorer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn run_test(name: &str, var: &str, value: &str) -> std::process::Child {
+        let name = format!("taskbar::tests::{name}");
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name, "--nocapture"]).env(var, value).spawn().unwrap()
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "waited in vain for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    unsafe extern "system" fn explorer_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg != WM_COPYDATA {
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        // what SHAppBarMessage sends: an APPBARDATA (its lParam at 32), then the message
+        let data = (*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT)).lpData as *const u8;
+        let (state, msg) = ((data.add(32) as *const i64).read_unaligned(), (data.add(40) as *const u32).read_unaligned());
+        match msg {
+            ABM_SETSTATE => LRESULT(SetPropW(h, w!("State"), Some(HANDLE((state + 1) as *mut _))).is_ok() as isize),
+            ABM_GETSTATE => LRESULT((GetPropW(h, w!("State")).0 as isize - 1).max(0)),
+            _ => LRESULT(1),
+        }
+    }
+
+    /// Not a test by itself, see `Explorer`.
+    #[test]
+    fn explorer_stands_here() {
+        let Some(hangs) = std::env::var("GLASSPIER_TEST_HANGS").ok().and_then(|s| s.parse().ok()) else { return };
+        assert!(taskbars().is_empty(), "the user's desktop");
+        unsafe {
+            for class in [w!("Shell_SecondaryTrayWnd"), w!("Shell_TrayWnd")] {
+                crate::util::register_class(class, Some(explorer_proc));
+                CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, 0, 0, 50, 50, None, None, Some(crate::util::hinstance()), None).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(hangs));
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// As after `hide`, for a user whose own setting is 2.
+    fn hidden() -> crate::config::tests::SettingsFile {
+        let file = crate::config::tests::SettingsFile::new("");
+        std::fs::write(state_file(), "2").unwrap();
+        ORIGINAL.store(2, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::Relaxed);
+        file
+    }
+
+    #[test]
+    fn the_taskbar_is_back_when_quitting_is_done() {
+        if !crate::util::tests::alone("taskbar::tests::the_taskbar_is_back_when_quitting_is_done") {
+            return;
+        }
+        let (explorer, _file) = (Explorer::new(0), hidden());
+        restore();
+        assert!(explorer.shows_the_taskbars());
+        assert_eq!((explorer.state(), state_file().exists()), (Some(2), false));
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_an_explorer_that_hangs() {
+        if !crate::util::tests::alone("taskbar::tests::quitting_does_not_wait_for_an_explorer_that_hangs") {
+            return;
+        }
+        let (explorer, _file) = (Explorer::new(8000), hidden());
+        let start = Instant::now();
+        for bar in 1..=4 {
+            crate::shellq::remove(HWND(bar as *mut _)); // (two monitors' bars go first)
+        }
+        restore();
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(!explorer.shows_the_taskbars() && state_file().exists(), "it still hangs");
+        wait_for("the taskbars to show", || explorer.shows_the_taskbars());
+        wait_for("the user's setting", || explorer.state() == Some(2) && !state_file().exists());
+    }
+
+    #[test]
+    fn a_taskbar_hidden_again_while_explorer_hangs_stays_so() {
+        if !crate::util::tests::alone("taskbar::tests::a_taskbar_hidden_again_while_explorer_hangs_stays_so") {
+            return;
+        }
+        let (explorer, _file) = (Explorer::new(5000), hidden());
+        restore();
+        hide();
+        crate::shellq::flush();
+        assert_eq!((explorer.state(), std::fs::read_to_string(state_file()).unwrap().as_str()), (Some(3), "2"));
+        wait_for("the taskbars to go", || taskbars().iter().all(|&h| !unsafe { IsWindowVisible(h) }.as_bool()));
+    }
+
+    /// Not a test by itself: `--quit` after a crash.
+    #[test]
+    fn the_uninstaller_quits_here() {
+        if std::env::var_os("GLASSPIER_TEST_QUITS").is_some() {
+            restore_after_crash();
+        }
+    }
+
+    #[test]
+    fn the_uninstaller_does_not_wait_for_an_explorer_that_hangs() {
+        if !crate::util::tests::alone("taskbar::tests::the_uninstaller_does_not_wait_for_an_explorer_that_hangs") {
+            return;
+        }
+        let (explorer, _file) = (Explorer::new(8000), hidden());
+        ACTIVE.store(false, Ordering::Relaxed); // (it ran in another process)
+        let start = Instant::now();
+        assert!(run_test("the_uninstaller_quits_here", "GLASSPIER_TEST_QUITS", "1").wait().unwrap().success());
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        wait_for("the taskbars to show", || explorer.shows_the_taskbars());
+        assert_eq!(std::fs::read_to_string(state_file()).unwrap(), "2", "kept for the next try");
+        restore_after_crash();
+        assert_eq!((explorer.state(), state_file().exists()), (Some(2), false));
     }
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {

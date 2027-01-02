@@ -111,6 +111,9 @@ fn roaming(name: &str) -> PathBuf {
 pub fn dir() -> PathBuf {
     if cfg!(test) {
         // (one for each test, never the user's)
+        if let Some(dir) = std::env::var_os("GLASSPIER_TEST_DIR") {
+            return dir.into(); // (see `util::tests::alone`)
+        }
         return std::env::temp_dir().join(format!("glasspier-test-{}-{:?}", std::process::id(), std::thread::current().id()));
     }
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();

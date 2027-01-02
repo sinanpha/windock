@@ -1573,19 +1573,26 @@ pub const APPBAR_SETTLE_MS: u32 = 150;
 pub(crate) mod tests {
     use super::*;
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateDesktopW(name: PCWSTR, device: *const u16, mode: *const u8, flags: u32, access: u32, security: *const u8) -> isize;
+        fn SetThreadDesktop(desktop: isize) -> i32;
+    }
+
+    /// A desktop that is never shown and has no windows, and its name.
+    fn empty_desktop() -> (isize, Vec<u16>) {
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let name = wide(&format!("GlasspierTest{}-{}", std::process::id(), unsafe { GetCurrentThreadId() }));
+        let desktop = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null()) };
+        assert!(desktop != 0);
+        (desktop, name)
+    }
+
     /// Run `f` on a desktop of its own that is never shown and has no windows: nothing it does to all
     /// windows, the taskbar or a running Glasspier reaches the user's.
     pub(crate) fn on_an_empty_desktop<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
-        #[link(name = "user32")]
-        extern "system" {
-            fn CreateDesktopW(name: PCWSTR, device: *const u16, mode: *const u8, flags: u32, access: u32, security: *const u8) -> isize;
-            fn SetThreadDesktop(desktop: isize) -> i32;
-        }
-        const GENERIC_ALL: u32 = 0x1000_0000;
         let run = move || unsafe {
-            let name = wide(&format!("GlasspierTest{}-{}", std::process::id(), GetCurrentThreadId()));
-            let desktop = CreateDesktopW(PCWSTR(name.as_ptr()), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null());
-            assert!(desktop != 0 && SetThreadDesktop(desktop) != 0);
+            assert!(SetThreadDesktop(empty_desktop().0) != 0);
             assert!(crate::apps::list_windows().is_empty() && crate::tray::explorer_tray().is_none(), "the user's desktop");
             f()
         };
@@ -1609,6 +1616,37 @@ pub(crate) mod tests {
         assert_eq!(refused, (false, "old".into()));
         assert_eq!(written, (true, "new".into(), false));
         assert!(!nowhere);
+    }
+
+    /// Whether this is the process of its own that the test `name` needs. If not, runs the test there: all
+    /// its threads are then on a desktop that is never shown, where `on_an_empty_desktop` is for one
+    /// thread only, and the settings are in one folder for all of them (and for what it starts).
+    pub(crate) fn alone(name: &str) -> bool {
+        use windows::Win32::System::Threading::*;
+        if std::env::var("GLASSPIER_TEST_ALONE").is_ok_and(|n| n == name) {
+            assert!(crate::apps::list_windows().is_empty() && crate::tray::explorer_tray().is_none(), "the user's desktop");
+            return true;
+        }
+        let (_desktop, mut desktop) = empty_desktop();
+        let mut line = wide(&format!("\"{}\" --exact {name} --nocapture", std::env::current_exe().unwrap().display()));
+        let dir = std::env::temp_dir().join(format!("glasspier-test-{}-{}", std::process::id(), unsafe { GetCurrentThreadId() }));
+        let ours = [("GLASSPIER_TEST_ALONE".into(), name.into()), ("GLASSPIER_TEST_DIR".into(), dir.into_os_string())];
+        let env: String = std::env::vars_os().chain(ours).map(|(k, v)| format!("{}={}\0", k.to_string_lossy(), v.to_string_lossy())).collect();
+        let env = wide(&env); // (ends with a second 0)
+        let mut code = 1u32;
+        unsafe {
+            let start = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
+            let mut p = PROCESS_INFORMATION::default();
+            CreateProcessW(None, Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_UNICODE_ENVIRONMENT, Some(env.as_ptr() as *const _), None, &start, &mut p).unwrap();
+            if WaitForSingleObject(p.hProcess, 120_000) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(p.hProcess, 1);
+            }
+            let _ = GetExitCodeProcess(p.hProcess, &mut code);
+            let _ = CloseHandle(p.hThread);
+            let _ = CloseHandle(p.hProcess);
+        }
+        assert_eq!(code, 0, "{name} failed in its own process, which says why");
+        false
     }
 
     #[test]
