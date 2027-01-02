@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
@@ -158,8 +158,36 @@ pub fn finish(max: Duration) -> bool {
 
 // ---------------------------------------------------------------- app bars
 
+/// How long apps get to move their maximized windows out of the bars' way. (More than the 3 s after
+/// which a bar tries again when Explorer was too busy, see `explorer_busy`.)
+const MAKE_ROOM: Duration = Duration::from_secs(5);
+
+/// When the space for the bars was last asked for or given.
+static SPACE_CHANGED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The space left to the windows is about to change, or just has.
+pub fn space_changes() {
+    *SPACE_CHANGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// Whether maximized windows may still have the size from before the bars had their space.
+pub fn making_room() -> bool {
+    still_making_room(*SPACE_CHANGED.lock().unwrap_or_else(|e| e.into_inner()), Instant::now())
+}
+
+/// As if the bars had their space for long.
+#[cfg(test)]
+pub fn room_made() {
+    *SPACE_CHANGED.lock().unwrap() = None;
+}
+
+fn still_making_room(changed: Option<Instant>, now: Instant) -> bool {
+    changed.is_some_and(|t| now.saturating_duration_since(t) < MAKE_ROOM)
+}
+
 /// Register the bar as an app bar.
 pub fn register(hwnd: HWND) {
+    space_changes();
     send(Msg::Job(Job::Register(hwnd.0 as isize)));
 }
 
@@ -238,6 +266,9 @@ fn set_pos_now(hwnd: HWND, edge: u32, mon: RECT, thickness: i32) {
     }
     util::shappbar(ABM_SETPOS, &mut abd);
     APPBAR_POS.with(|m| m.borrow_mut().insert(hwnd.0 as isize, rc));
+    // a Dock hidden by a maximized window that had no reason to leave it room comes back now
+    space_changes();
+    crate::dock::request_foreground();
 }
 
 fn remove_now(hwnd: HWND) {
@@ -368,6 +399,14 @@ mod tests {
         assert!(reclaim_due(None, t0));
         assert!(!reclaim_due(Some(t0), t0 + Duration::from_secs(5)));
         assert!(reclaim_due(Some(t0), t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn maximized_windows_get_some_seconds_to_make_room() {
+        let t0 = Instant::now();
+        assert!(!still_making_room(None, t0), "no space is reserved");
+        assert!(still_making_room(Some(t0), t0 + Duration::from_secs(4)), "Explorer was busy: asked again after 3 s");
+        assert!(!still_making_room(Some(t0), t0 + MAKE_ROOM));
     }
 
     #[test]

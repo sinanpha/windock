@@ -1517,6 +1517,11 @@ unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
             covers = rect_covers(&client, mon);
         }
     }
+    // A maximized window takes the whole screen until the bars have their space and its app has made
+    // room for them. (Full screen has no title bar.)
+    if covers && crate::shellq::making_room() && IsZoomed(h).as_bool() && GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+        covers = false;
+    }
     // small always-on-top overlays (widgets, mini players) don't decide anything
     if !covers && ex & WS_EX_TOPMOST.0 != 0 {
         return None;

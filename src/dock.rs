@@ -2896,6 +2896,9 @@ pub fn sync_monitors(cfg: &Config, mons: &[util::Monitor]) {
     for m in mons.iter().filter(|m| changes.add.contains(&m.device)) {
         create_one(cfg, m, hwnd_of(&DOCK_HWND).is_invalid(), own_windows_only);
     }
+    if cfg.reserve_space {
+        crate::shellq::space_changes(); // (the docks that stay ask for theirs only once laid out)
+    }
     // the primary monitor's dock comes first: it is the hub
     DOCKS.with(|d| d.borrow_mut().sort_by_key(|x| want.iter().position(|w| *w == x.device)));
     elect_hub();
@@ -3102,6 +3105,91 @@ mod tests {
             assert_eq!(hears(left), (true, true), "the dock that is left");
             destroy();
         });
+    }
+
+    /// An app that draws its own title bar, so its content is as big as its window. Maximized it takes
+    /// the whole screen, as it does while nothing else has its place there.
+    unsafe extern "system" fn app_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_GETMINMAXINFO => {
+                let (mon, _) = util::primary_monitor();
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                info.ptMaxPosition = POINT::default();
+                info.ptMaxSize = POINT { x: mon.right, y: mon.bottom };
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(h, msg, wp, lp)
+    }
+
+    #[test]
+    fn a_maximized_window_that_has_yet_to_make_room_for_the_dock_does_not_hide_it() {
+        if !util::tests::alone("dock::tests::a_maximized_window_that_has_yet_to_make_room_for_the_dock_does_not_hide_it") {
+            return;
+        }
+        let wait = || unsafe {
+            let (start, mut msg) = (Instant::now(), MSG::default());
+            while start.elapsed().as_millis() < 300 {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let window = |class, style, r: RECT| unsafe {
+            util::register_class(class, Some(app_proc));
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), style, r.left, r.top, w, h, None, None, Some(util::hinstance()), None).unwrap();
+            let _ = ShowWindow(h, if style.contains(WS_MAXIMIZE) { SW_MAXIMIZE } else { SW_SHOW });
+            h
+        };
+        let mon = util::monitors()[0].rect;
+        // paused: no bars, the whole screen is the apps' (the taskbar hides itself from now on)
+        let app = window(w!("App"), WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE, mon);
+        let settings = window(w!("WinDock.Settings"), WS_OVERLAPPEDWINDOW, RECT { left: 100, top: 100, right: 500, bottom: 400 });
+        let mut covers = RECT::default();
+        unsafe { GetWindowRect(app, &mut covers).unwrap() };
+        assert!(unsafe { IsZoomed(app).as_bool() } && covers == mon, "{covers:?} on {mon:?}");
+
+        let cfg = Config { reserve_space: true, all_monitors: false, trash_button: false, desktop_button: false, ..Default::default() };
+        create(&cfg);
+        let _ = unsafe { KillTimer(Some(hwnd_of(&DOCK_HWND)), T_TASKBAR) }; // (looks at the real free space)
+        let shown = || unsafe { IsWindowVisible(hwnd_of(&DOCK_HWND)).as_bool() };
+        wait();
+        assert!(shown(), "on again, from Settings");
+        unsafe { DestroyWindow(settings).unwrap() };
+        request_foreground();
+        wait();
+        assert!(shown(), "on again, from the taskbar's icon");
+
+        // full screen in the same moment: a window without a title bar
+        let video = window(w!("App"), WS_POPUP, mon);
+        request_foreground();
+        wait();
+        assert!(!shown(), "a video");
+        unsafe { DestroyWindow(video).unwrap() };
+        request_foreground();
+        wait();
+        assert!(shown(), "the video is over");
+
+        // the space is lost later on: the whole screen counts as full screen until it is asked for again
+        let lost = || {
+            crate::shellq::room_made();
+            request_foreground();
+            wait();
+            assert!(!shown(), "no space for the Dock");
+        };
+        lost();
+        util::post(&DOCK_HWND, crate::taskbar_created_msg());
+        wait();
+        assert!(shown(), "Explorer started again");
+        lost();
+        sync_monitors(&cfg, &bar_monitors(&cfg));
+        wait();
+        assert!(shown(), "the monitors changed");
+        destroy();
     }
 
     /// By hand: what one picture of the dock costs while the mouse runs along its icons.
