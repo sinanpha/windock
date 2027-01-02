@@ -2903,7 +2903,8 @@ pub fn sync_monitors(cfg: &Config, mons: &[util::Monitor]) {
     perform_refresh_all(); // windows moved to the monitors that are left
 }
 
-/// Make the first dock the hub, the window that gets the app-wide messages and timer.
+/// Make the first dock the hub, the window that gets the app-wide messages and timer. What was asked
+/// for while there was none is lost (`forget_pending`): its callers refresh all docks themselves.
 fn elect_hub() {
     let Some(hub) = DOCKS.with(|d| d.borrow().first().map(|x| x.hwnd)) else { return };
     let docks: Vec<HWND> = DOCKS.with(|d| d.borrow().iter().map(|x| x.hwnd).collect());
@@ -2914,6 +2915,8 @@ fn elect_hub() {
             let _ = KillTimer(Some(h), T_IDENTITY);
         }
         DOCK_HWND.store(hub.0 as isize, Ordering::SeqCst);
+        forget_pending();
+        request_foreground();
         // shell hook: HSHELL_FLASH when an app flashes its taskbar button (new message…)
         let _ = RegisterShellHookWindow(hub);
         crate::elevation::allow_messages(hub, &[shellhook_msg()]);
@@ -3059,6 +3062,47 @@ mod tests {
         assert_eq!(pins("pinned = [", false), (all.clone(), all), "with a mistake the user corrected");
     }
 
+    /// Message-only windows as docks on these monitors.
+    fn add_docks(devices: &[&str], cfg: &Config) -> Vec<HWND> {
+        let windows: Vec<HWND> = devices
+            .iter()
+            .map(|_| unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap() })
+            .collect();
+        DOCKS.with(|d| d.borrow_mut().extend(windows.iter().zip(devices).map(|(h, m)| Dock::new(*h, &monitor(m), cfg, false))));
+        windows
+    }
+
+    // One test, as what was asked for is kept in statics.
+    #[test]
+    fn a_new_hub_hears_of_changes_whatever_was_asked_for_before() {
+        on_an_empty_desktop(|| {
+            let cfg = Config { reserve_space: false, trash_button: false, desktop_button: false, ..Default::default() };
+            let hears = |hub: HWND| {
+                let posted = |msg| unsafe { PeekMessageW(&mut MSG::default(), Some(hub), msg, msg, PM_REMOVE).as_bool() };
+                while posted(WM_APP_REFRESH) || posted(WM_APP_REDRAW) {}
+                request_refresh();
+                request_redraw();
+                (posted(WM_APP_REFRESH), posted(WM_APP_REDRAW))
+            };
+            // Glasspier started while every display was off: windows come and go before there is a dock
+            request_refresh();
+            request_redraw();
+            let first = add_docks(&["D1"], &cfg);
+            elect_hub();
+            assert_eq!(hears(first[0]), (true, true), "the first dock");
+
+            // the hub's monitor and another one go; something changes before there is a new hub
+            add_docks(&["D2", "D3"], &cfg);
+            destroy_one(first[0], false);
+            request_refresh();
+            request_redraw();
+            sync_monitors(&cfg, &[monitor("D3")]);
+            let left = hwnd_of(&DOCK_HWND);
+            assert_eq!(monitor_devices(), ["D3"]);
+            assert_eq!(hears(left), (true, true), "the dock that is left");
+            destroy();
+        });
+    }
 
     /// By hand: what one picture of the dock costs while the mouse runs along its icons.
     #[test]
