@@ -819,8 +819,8 @@ pub fn focus_window(h: HWND) {
 }
 
 /// Write `text` to `path` atomically via a sibling temp file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
-/// so interrupted writes cannot truncate `config.toml` or `window_state.toml`.
-pub fn atomic_write(path: &std::path::Path, text: &str) {
+/// so interrupted writes cannot truncate `config.toml` or `window_state.toml`. True if it was written.
+pub fn atomic_write(path: &std::path::Path, text: &str) -> bool {
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     if std::fs::write(&tmp, text).is_ok() {
@@ -831,11 +831,11 @@ pub fn atomic_write(path: &std::path::Path, text: &str) {
                 .is_ok()
         };
         if ok {
-            return;
+            return true;
         }
         let _ = std::fs::remove_file(&tmp);
     }
-    let _ = std::fs::write(path, text);
+    std::fs::write(path, text).is_ok()
 }
 
 static LAUNCH_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
@@ -1562,8 +1562,28 @@ pub fn shappbar(msg: u32, abd: &mut windows::Win32::UI::Shell::APPBARDATA) -> us
 pub const APPBAR_SETTLE_MS: u32 = 150;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Run `f` on a desktop of its own that is never shown and has no windows: nothing it does to all
+    /// windows, the taskbar or a running Glasspier reaches the user's.
+    pub(crate) fn on_an_empty_desktop<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateDesktopW(name: PCWSTR, device: *const u16, mode: *const u8, flags: u32, access: u32, security: *const u8) -> isize;
+            fn SetThreadDesktop(desktop: isize) -> i32;
+        }
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        let run = move || unsafe {
+            let name = wide(&format!("GlasspierTest{}-{}", std::process::id(), GetCurrentThreadId()));
+            let desktop = CreateDesktopW(PCWSTR(name.as_ptr()), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null());
+            assert!(desktop != 0 && SetThreadDesktop(desktop) != 0);
+            assert!(crate::apps::list_windows().is_empty() && crate::tray::explorer_tray().is_none(), "the user's desktop");
+            f()
+        };
+        std::thread::spawn(run).join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
     #[test]
     fn glasspiers_own_windows_do_not_decide_about_full_screen() {
         // Settings over a video does not bring the bars back

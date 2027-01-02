@@ -135,8 +135,8 @@ enum Then {
     Launch(String),
     /// Close the panel and press these keys.
     Keys(Vec<VIRTUAL_KEY>),
-    /// Remember the round buttons.
-    Save(Vec<String>),
+    /// Remember the round buttons: before and after a click.
+    Save(Vec<String>, Vec<String>),
     /// Take the keyboard.
     Type,
 }
@@ -935,13 +935,14 @@ impl Panel {
             Act::Tile("studio") => return settings("camera"),
             Act::Tile(_) => return settings("easeofaccess"),
             Act::Keep(id) => {
+                let before = self.model.tiles.clone();
                 let tiles = &mut self.model.tiles;
                 match tiles.iter().position(|t| t == id) {
                     Some(i) => drop(tiles.remove(i)),
                     None => tiles.push(id.into()),
                 }
                 self.render();
-                return Then::Save(self.model.tiles.clone());
+                return Then::Save(before, self.model.tiles.clone());
             }
             Act::Edit => self.model.editing = !self.model.editing,
             Act::More => self.model.more = !self.model.more,
@@ -1185,8 +1186,8 @@ fn finish(then: Then) {
                 p.render();
             });
         }
-        Then::Save(tiles) => {
-            crate::config::update(|c| c.panel_tiles = tiles);
+        Then::Save(before, after) => {
+            crate::config::update(|c| c.panel_tiles = crate::config::merged(&before, &after, &c.panel_tiles));
             util::post(&util::MENUBAR_HWND, util::WM_APP_RELOAD);
         }
     }

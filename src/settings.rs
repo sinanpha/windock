@@ -310,6 +310,8 @@ struct Settings {
     hwnd: HWND,
     mica: bool,
     cfg: Config,
+    /// `cfg` as last read from the file or written to it.
+    saved: Config,
     tab: Tab,
     autostart: Autostart,
     start_menu_shortcut: bool,
@@ -443,7 +445,7 @@ fn home_columns(cx: f32, cw: f32, scale: f32) -> HomeColumns {
 pub fn refresh_lists() {
     with(|s| {
         if s.slider.is_none() {
-            s.cfg = config::load();
+            s.take(config::load());
             s.start_menu_shortcut = app_icon::start_menu_shortcut_exists();
             s.load_lists();
             s.build();
@@ -569,10 +571,12 @@ fn open_at(initial_tab: Option<Tab>) {
         } else {
             (cw, ch)
         };
+        let cfg = config::load();
         let mut s = Settings {
             hwnd,
             mica,
-            cfg: config::load(),
+            saved: cfg.clone(),
+            cfg,
             tab: initial_tab.unwrap_or(Tab::Overview),
             autostart: elevation::autostart_fast(),
             start_menu_shortcut: app_icon::start_menu_shortcut_exists(),
@@ -755,6 +759,12 @@ impl Lay {
 }
 
 impl Settings {
+    /// Go by these settings, just read from the file or written to it.
+    fn take(&mut self, cfg: Config) {
+        self.saved = cfg.clone();
+        self.cfg = cfg;
+    }
+
     fn load_lists(&mut self) {
         self.tray = crate::tray::programs();
         self.monitors = util::monitors();
@@ -2270,14 +2280,11 @@ impl Settings {
     /// `preview_only`: mid-slider drag update — updates visuals live without triggering
     /// desktop `ABM_SETPOS` reflow or full shell icon re-extraction until mouse release.
     fn apply_inner(&mut self, preview_only: bool) {
-        let disk = config::load();
-        let mut cfg = self.cfg.clone();
-        cfg.pinned = disk.pinned.clone();
-        // Changed by dragging icons on the Menu Bar, never here: keep the saved order.
-        cfg.tray_order = disk.tray_order.clone();
-        let old = disk;
-        config::save(&cfg);
-        self.cfg = cfg;
+        // Only what was changed here: pins and the order of tray icons also change elsewhere, and this
+        // copy may stand in for a file that could not be read.
+        let old = self.saved.clone();
+        let cfg = config::update(|c| c.take_changes(&old, &self.cfg));
+        self.take(cfg);
         if !should_run_live_side_effects(host::is_active()) {
             return;
         }
@@ -2488,15 +2495,16 @@ fn run(act: Act, hwnd: HWND, x: f32) {
                 // The row index is from the list on screen; the Dock may have changed the pins
                 // since (drag, unpin), so find the app by its path in the current file.
                 let shown = s.pins_sig.0.get(i).cloned();
-                s.cfg = config::load();
-                let i = shown.and_then(|p| s.cfg.pinned.iter().position(|x| *x == p)).unwrap_or(usize::MAX);
-                let j = i as i64 + d as i64;
-                if i < s.cfg.pinned.len() && j >= 0 && (j as usize) < s.cfg.pinned.len() {
-                    s.cfg.pinned.swap(i, j as usize);
-                    config::save(&s.cfg);
-                    if should_run_live_side_effects(host::is_active()) {
-                        util::post(&DOCK_HWND, WM_APP_RELOAD);
+                let cfg = config::update(|c| {
+                    let i = shown.and_then(|p| c.pinned.iter().position(|x| *x == p)).unwrap_or(usize::MAX);
+                    let j = i as i64 + d as i64;
+                    if i < c.pinned.len() && j >= 0 && (j as usize) < c.pinned.len() {
+                        c.pinned.swap(i, j as usize);
                     }
+                });
+                s.take(cfg);
+                if should_run_live_side_effects(host::is_active()) {
+                    util::post(&DOCK_HWND, WM_APP_RELOAD);
                 }
                 s.load_lists();
                 s.build();
@@ -2511,15 +2519,14 @@ fn run(act: Act, hwnd: HWND, x: f32) {
         Act::PinRemove(i) => {
             with(|s| {
                 let shown = s.pins_sig.0.get(i).cloned();
-                s.cfg = config::load();
-                let i = shown.and_then(|p| s.cfg.pinned.iter().position(|x| *x == p)).unwrap_or(usize::MAX);
-                if i < s.cfg.pinned.len() {
-                    let p = s.cfg.pinned.remove(i);
-                    crate::browsers::delete_own_shortcut(&p);
-                    config::save(&s.cfg);
-                    if should_run_live_side_effects(host::is_active()) {
-                        util::post(&DOCK_HWND, WM_APP_RELOAD);
+                let cfg = config::update(|c| {
+                    if let Some(i) = shown.and_then(|p| c.pinned.iter().position(|x| *x == p)) {
+                        crate::browsers::delete_own_shortcut(&c.pinned.remove(i));
                     }
+                });
+                s.take(cfg);
+                if should_run_live_side_effects(host::is_active()) {
+                    util::post(&DOCK_HWND, WM_APP_RELOAD);
                 }
                 s.hover = None;
                 s.load_lists();
@@ -3284,6 +3291,7 @@ fn save_window_bounds(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::{SettingsFile, THREE_PINS};
 
     /// A `Settings` without a window: default config, empty lists, rows built for `tab`.
     pub(super) fn test_settings(tab: Tab, scale: f32) -> Settings {
@@ -3292,6 +3300,7 @@ mod tests {
             hwnd: HWND::default(),
             mica: true,
             cfg: Config::default(),
+            saved: Config::default(),
             tab,
             autostart: Autostart::Off,
             start_menu_shortcut: false,
@@ -3339,6 +3348,20 @@ mod tests {
         assert!(cards.iter().all(|r| r.h == 64.0 || r.h == 48.0));
         assert_eq!(cards[1].y - (cards[0].y + cards[0].h), 2.0);
         assert!(s.rows[0].y >= 56.0); // below the command bar
+    }
+
+    #[test]
+    fn a_switch_flipped_after_the_settings_file_was_held_changes_only_that() {
+        let file = SettingsFile::new(THREE_PINS);
+        let mut s = test_settings(Tab::Dock, 1.0);
+        let lock = file.lock(); // (by an antivirus, say)
+        s.take(config::load());
+        drop(lock);
+        s.cfg.show_running = false;
+        s.apply();
+        let c = config::load();
+        assert_eq!((c.show_running, c.icon_size, c.language.as_str(), c.pinned.len()), (false, 64.0, "vi", 3));
+        assert_eq!(s.cfg.icon_size, 64.0, "and Settings shows what the file says");
     }
 
     /// `test_settings` plus `n` fake pinned apps.

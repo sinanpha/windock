@@ -30,6 +30,9 @@ const T_DISPLAY: usize = 1;
 const DISPLAY_SETTLE_MS: u32 = 1000;
 /// Every display is off (standby, lid closed): keep the bars and look again this much later.
 const DISPLAY_OFF_MS: u32 = 5000;
+/// `config.toml` could not be read or written: try again.
+const T_SETTINGS: usize = 2;
+const SETTINGS_AGAIN_MS: u32 = 10_000;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KEEP_TASKBAR: AtomicBool = AtomicBool::new(false);
@@ -157,6 +160,14 @@ pub fn request_monitor_sync() {
     }
 }
 
+/// Read or write the settings again soon (see `config::try_again`).
+pub fn try_settings_again() {
+    let hwnd = util::hwnd_of(&HOST_HWND);
+    if !hwnd.is_invalid() {
+        unsafe { SetTimer(Some(hwnd), T_SETTINGS, SETTINGS_AGAIN_MS, None) };
+    }
+}
+
 fn sync_monitors(hwnd: HWND) {
     if !is_active() {
         return; // the bars are made for the monitors of the moment when Glasspier is on again
@@ -209,6 +220,9 @@ pub fn init(keep_tb: bool, start_standby: bool) {
                 hwnd,
                 &[WM_CLOSE, WM_APP_SETTINGS, WM_APP_HOST_TRAY, crate::taskbar_created_msg()],
             );
+            if config::started_without() {
+                try_settings_again(); // (they were read before this window was there)
+            }
         }
     }
     if start_standby {
@@ -237,6 +251,7 @@ pub fn set_active(enable: bool) {
 /// Undo all Glasspier system changes and destroy the host window on final process exit.
 pub fn shutdown() {
     settings::close();
+    config::flush();
     remove_standby_tray();
     stop_bars();
     let hwnd = HWND(HOST_HWND.swap(0, Ordering::SeqCst) as *mut _);
@@ -294,6 +309,16 @@ unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_TIMER if wp.0 == T_DISPLAY => {
             let _ = KillTimer(Some(hwnd), T_DISPLAY);
             sync_monitors(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_SETTINGS => {
+            if !config::try_again() {
+                let _ = KillTimer(Some(hwnd), T_SETTINGS);
+                if config::started_without() {
+                    crate::log::write("the settings can be read now");
+                    crate::restart(); // everything was set up with the defaults
+                }
+            }
             LRESULT(0)
         }
         WM_CLOSE => {

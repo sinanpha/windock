@@ -183,10 +183,10 @@ pub fn place_on_bar(keys: &[TrayKey], key: TrayKey, gap: usize) {
             exes.len() - 1
         }
     };
-    let mut cfg = crate::config::load();
-    cfg.tray_order = reordered(&exes, from, gap, &cfg.tray_order);
-    cfg.tray_overflow.retain(|o| !o.eq_ignore_ascii_case(&exe));
-    crate::config::save(&cfg);
+    let cfg = crate::config::update(|c| {
+        c.tray_order = reordered(&exes, from, gap, &c.tray_order);
+        c.tray_overflow.retain(|o| !o.eq_ignore_ascii_case(&exe));
+    });
     ORDER.with(|o| *o.borrow_mut() = cfg.tray_order.iter().map(|s| s.to_lowercase()).collect());
     set_filters(&cfg.tray_hidden, &cfg.tray_overflow);
     crate::settings::refresh_lists();
@@ -208,9 +208,7 @@ pub fn reorder(keys: &[TrayKey], from: usize, gap: usize) {
     if exes.get(from).is_none_or(|e| e.is_empty()) {
         return;
     }
-    let mut cfg = crate::config::load();
-    cfg.tray_order = reordered(&exes, from, gap, &cfg.tray_order);
-    crate::config::save(&cfg);
+    let cfg = crate::config::update(|c| c.tray_order = reordered(&exes, from, gap, &c.tray_order));
     set_order(&cfg.tray_order);
     crate::settings::refresh_lists();
 }
@@ -1293,14 +1291,14 @@ pub fn toggle_overflow_for_key(key: TrayKey) {
     if exe.is_empty() {
         return;
     }
-    let mut cfg = crate::config::load();
-    cfg.tray_hidden.retain(|h| !h.eq_ignore_ascii_case(&exe));
-    if let Some(i) = cfg.tray_overflow.iter().position(|o| o.eq_ignore_ascii_case(&exe)) {
-        cfg.tray_overflow.remove(i);
-    } else {
-        cfg.tray_overflow.push(exe);
-    }
-    crate::config::save(&cfg);
+    let cfg = crate::config::update(|c| {
+        c.tray_hidden.retain(|h| !h.eq_ignore_ascii_case(&exe));
+        if let Some(i) = c.tray_overflow.iter().position(|o| o.eq_ignore_ascii_case(&exe)) {
+            c.tray_overflow.remove(i);
+        } else {
+            c.tray_overflow.push(exe);
+        }
+    });
     set_filters(&cfg.tray_hidden, &cfg.tray_overflow);
     crate::settings::refresh_lists();
 }

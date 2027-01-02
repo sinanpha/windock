@@ -109,6 +109,10 @@ fn roaming(name: &str) -> PathBuf {
 /// The folder of the settings. WinDock's while they could not be copied to ours (see
 /// `take_over_from_windock`): the user then still has them, and the next start tries again.
 pub fn dir() -> PathBuf {
+    if cfg!(test) {
+        // (one for each test, never the user's)
+        return std::env::temp_dir().join(format!("glasspier-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+    }
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let (old, new) = (roaming("WinDock"), roaming("Glasspier"));
@@ -131,47 +135,116 @@ pub fn path() -> PathBuf {
     dir().join("config.toml")
 }
 
-/// Set while `config.toml` exists but could not be read or parsed: saving is then refused, so
-/// a typo or a file locked by antivirus / OneDrive never gets overwritten with the defaults
-/// (that used to wipe the user's pinned apps).
-static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What this run knows besides the file.
+struct Known {
+    /// The settings as last read or written. They stay in use while the file cannot be read.
+    last: Option<Config>,
+    /// What the user changed since and could not be written yet: the settings before and after it.
+    unsaved: Option<(Config, Config)>,
+    /// `config.toml` exists but could not be read or parsed: saving is then refused, so a typo or a
+    /// file locked by antivirus / OneDrive never gets overwritten with the defaults (that used to
+    /// wipe the user's pinned apps).
+    broken: bool,
+    /// Glasspier started without the file, with the defaults.
+    blind: bool,
+}
+
+impl Known {
+    const NOTHING: Known = Known { last: None, unsaved: None, broken: false, blind: false };
+
+    /// The file cannot be read now: what to go on with.
+    fn without_file(&mut self) -> Config {
+        self.broken = true;
+        self.blind |= self.last.is_none();
+        crate::host::try_settings_again();
+        match (&self.unsaved, &self.last) {
+            (Some((_, after)), _) => after.clone(),
+            (None, Some(c)) => c.clone(),
+            (None, None) => Config::default(),
+        }
+    }
+}
+
+fn known() -> std::sync::MutexGuard<'static, Known> {
+    use std::sync::Mutex;
+    #[cfg(not(test))]
+    let known = {
+        static KNOWN: Mutex<Known> = Mutex::new(Known::NOTHING);
+        &KNOWN
+    };
+    #[cfg(test)] // (each has its own file)
+    let known = {
+        thread_local!(static KNOWN: &'static Mutex<Known> = Box::leak(Box::new(Mutex::new(Known::NOTHING))));
+        KNOWN.with(|k| *k)
+    };
+    known.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn load() -> Config {
-    use std::sync::atomic::Ordering;
     let p = path();
-    match read_with_retry(&p) {
+    let mut k = known();
+    let mut c = match read_with_retry(&p) {
         Ok(bytes) => match parse(&bytes) {
-            Ok(c) => {
-                BROKEN.store(false, Ordering::SeqCst);
-                c
-            }
+            Ok(c) => c,
             Err(e) => {
-                BROKEN.store(true, Ordering::SeqCst);
-                let _ = std::fs::copy(&p, dir().join("config.toml.bad"));
+                if !k.broken {
+                    let _ = std::fs::copy(&p, dir().join("config.toml.bad"));
+                }
                 warn_once(&trf(
-                    "File cấu hình có lỗi nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}",
+                    "File cấu hình có lỗi nên Glasspier tạm thời không dùng nó và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}",
                     &[&p.display(), &e],
                 ));
-                Config::default()
+                return k.without_file();
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // First run: start from the apps pinned to the Windows taskbar.
-            BROKEN.store(false, Ordering::SeqCst);
             let mut c = Config::default();
             c.pinned = default_pins();
-            save(&c);
+            write(&c);
             c
         }
         Err(e) => {
-            BROKEN.store(true, Ordering::SeqCst);
-            warn_once(&trf(
-                "Không đọc được file cấu hình nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}",
-                &[&p.display(), &e],
-            ));
-            Config::default()
+            // (held for a moment while Glasspier runs: nothing is lost, and it is tried again)
+            if k.last.is_none() {
+                warn_once(&trf(
+                    "Không đọc được file cấu hình nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}",
+                    &[&p.display(), &e],
+                ));
+            }
+            return k.without_file();
         }
+    };
+    k.broken = false;
+    if let Some((before, after)) = k.unsaved.take() {
+        let read = c.clone();
+        c.take_changes(&before, &after);
+        if !write(&c) {
+            k.unsaved = Some((read, c.clone()));
+        }
+    }
+    k.last = Some(c.clone());
+    c
+}
+
+/// Read the file again after it could not be read or written. True: there is more to wait for.
+pub fn try_again() -> bool {
+    load();
+    let k = known();
+    k.broken || k.unsaved.is_some()
+}
+
+/// Whether Glasspier started with the defaults because the file could not be read.
+pub fn started_without() -> bool {
+    known().blind
+}
+
+/// A last try for what could not be written, before Glasspier ends.
+pub fn flush() {
+    if known().unsaved.is_some() {
+        load();
     }
 }
 
@@ -197,7 +270,7 @@ fn parse(bytes: &[u8]) -> Result<Config, toml::de::Error> {
 
 /// Tell the user once per run, without blocking the caller (config loads on the UI thread).
 fn warn_once(msg: &str) {
-    if WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if cfg!(test) || WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
@@ -207,22 +280,79 @@ fn warn_once(msg: &str) {
     });
 }
 
-pub fn save(c: &Config) {
-    if BROKEN.load(std::sync::atomic::Ordering::SeqCst) {
-        return; // never replace a file we could not read (see BROKEN)
-    }
+fn write(c: &Config) -> bool {
     let _ = std::fs::create_dir_all(dir());
-    if let Ok(s) = toml::to_string_pretty(c) {
-        crate::util::atomic_write(&path(), &s);
-    }
+    toml::to_string_pretty(c).is_ok_and(|s| crate::util::atomic_write(&path(), &s))
 }
 
 /// Load from disk, change one thing, save: each writer touches only its own field, so writers
-/// holding older copies (Dock, Settings, tray) no longer revert each other's changes.
-pub fn update(f: impl FnOnce(&mut Config)) {
-    let mut c = load();
-    f(&mut c);
-    save(&c);
+/// holding older copies (Dock, Settings, tray) no longer revert each other's changes. Returns the
+/// settings after it. What cannot be written now is, once the file can be read again.
+pub fn update(f: impl FnOnce(&mut Config)) -> Config {
+    let before = load();
+    let mut after = before.clone();
+    f(&mut after);
+    let mut k = known();
+    if !k.broken && write(&after) {
+        k.unsaved = None;
+        k.last = Some(after.clone());
+    } else {
+        let before = k.unsaved.take().map_or(before, |u| u.0);
+        k.unsaved = Some((before, after.clone()));
+        crate::host::try_settings_again();
+    }
+    after
+}
+
+impl Config {
+    /// Take over what changed from `before` to `after`, and nothing else: those may be copies from
+    /// before the file changed, or the defaults of a file that could not be read.
+    pub fn take_changes(&mut self, before: &Config, after: &Config) {
+        let table = |c: &Config| toml::Table::try_from(c).unwrap_or_default();
+        let (mut own, before, after) = (table(self), table(before), table(after));
+        let list = |v: Option<&toml::Value>| -> Option<Vec<String>> { v?.clone().try_into().ok() };
+        for (name, new) in after {
+            let old = before.get(&name);
+            if old == Some(&new) {
+                continue;
+            }
+            let new = match (list(old), list(Some(&new)), list(own.get(&name))) {
+                (Some(old), Some(new), Some(now)) => toml::Value::from(merged(&old, &new, &now)),
+                _ => new,
+            };
+            own.insert(name, new);
+        }
+        if let Ok(c) = own.try_into() {
+            *self = c;
+        }
+    }
+}
+
+/// The list `now` with what was added, taken away or moved from `before` to `after`.
+pub fn merged(before: &[String], after: &[String], now: &[String]) -> Vec<String> {
+    let at = |l: &[String], s: &str| l.iter().position(|x| x.eq_ignore_ascii_case(s));
+    let has = |l: &[String], s: &str| at(l, s).is_some();
+    let mut out: Vec<String> = now.iter().filter(|s| has(after, s) || !has(before, s)).cloned().collect();
+    // moved: those in `after` trade places among themselves
+    let was: Vec<usize> = after.iter().filter_map(|s| at(before, s)).collect();
+    if !was.is_sorted() || after.iter().any(|s| has(now, s) && !has(before, s)) {
+        let places: Vec<usize> = (0..out.len()).filter(|&i| has(after, &out[i])).collect();
+        let mut order: Vec<String> = places.iter().map(|&i| out[i].clone()).collect();
+        order.sort_by_key(|s| at(after, s));
+        for (i, s) in places.into_iter().zip(order) {
+            out[i] = s;
+        }
+    }
+    // added: next to the one it follows, else before the one it precedes
+    for (i, s) in after.iter().enumerate().filter(|(_, s)| !has(before, s)) {
+        if has(&out, s) {
+            continue;
+        }
+        let behind = after[..i].iter().rev().find_map(|x| at(&out, x)).map(|p| p + 1);
+        let place = behind.or_else(|| after[i + 1..].iter().find_map(|x| at(&out, x))).unwrap_or(out.len());
+        out.insert(place, s.clone());
+    }
+    out
 }
 
 /// Import the apps currently pinned to the Windows taskbar.
@@ -247,8 +377,101 @@ fn default_pins() -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) const THREE_PINS: &str = "icon_size = 64.0\nlanguage = \"vi\"\npinned = ['C:\\a.exe', 'C:\\b.exe', 'C:\\c.exe']\n";
+
+    /// The settings file of this test (see `dir`), gone at its end.
+    pub(crate) struct SettingsFile;
+
+    impl SettingsFile {
+        pub(crate) fn new(text: &str) -> Self {
+            std::fs::create_dir_all(dir()).unwrap();
+            let f = SettingsFile;
+            f.write(text);
+            f
+        }
+        pub(crate) fn write(&self, text: &str) {
+            std::fs::write(path(), text).unwrap();
+        }
+        /// Nobody else can open it until this is dropped.
+        pub(crate) fn lock(&self) -> std::fs::File {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(path()).unwrap()
+        }
+    }
+
+    impl Drop for SettingsFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(dir());
+        }
+    }
+
+    #[test]
+    fn what_is_changed_while_the_file_is_held_is_saved_later() {
+        let file = SettingsFile::new(THREE_PINS);
+        load();
+        let lock = file.lock();
+        assert_eq!((load().icon_size, load().pinned.len()), (64.0, 3), "a reload goes on with what was read before");
+        update(|c| c.menubar_height = 30.0);
+        update(|c| c.pinned.swap(0, 2));
+        assert_eq!(load().menubar_height, 30.0, "and with what was changed since");
+        assert!(try_again(), "still held");
+        drop(lock);
+        file.write(&THREE_PINS.replace("vi", "ko")); // (by the user, say)
+        assert!(!try_again());
+        let c = parse(&std::fs::read(path()).unwrap()).unwrap();
+        assert_eq!((c.menubar_height, c.icon_size, c.language.as_str()), (30.0, 64.0, "ko"));
+        assert_eq!(c.pinned, [r"C:\c.exe", r"C:\b.exe", r"C:\a.exe"]);
+        assert!(!started_without());
+    }
+
+    #[test]
+    fn what_is_changed_while_the_file_can_only_be_read_is_saved_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _file = SettingsFile::new(THREE_PINS);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(path()).unwrap();
+        update(|c| c.icon_size = 32.0);
+        assert!(try_again());
+        assert_eq!(load().icon_size, 32.0);
+        drop(lock);
+        assert!(!try_again());
+        let c = parse(&std::fs::read(path()).unwrap()).unwrap();
+        assert_eq!((c.icon_size, c.language.as_str(), c.pinned.len()), (32.0, "vi", 3));
+    }
+
+    #[test]
+    fn a_start_without_the_file_is_known_and_overwrites_nothing() {
+        let file = SettingsFile::new("icon_size = ");
+        assert_eq!(load().icon_size, Config::default().icon_size);
+        update(|c| c.trash_button = false);
+        assert!(try_again() && started_without());
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), "icon_size = ");
+        file.write(THREE_PINS);
+        flush();
+        let c = parse(&std::fs::read(path()).unwrap()).unwrap();
+        assert_eq!((c.trash_button, c.icon_size, c.pinned.len()), (false, 64.0, 3));
+    }
+
+    #[test]
+    fn changes_of_a_list_are_made_to_the_list_as_it_is_now() {
+        let l = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let m = |before, after, now| merged(&l(before), &l(after), &l(now)).join(" ");
+        // nobody else changed it
+        for after in ["a b c", "c a b", "a c", "n a b c", "a n b c", "c n", ""] {
+            assert_eq!(m("a b c", after, "a b c"), after);
+        }
+        // from the empty list of a file that could not be read
+        assert_eq!(m("", "n", "a b c"), "a b c n");
+        assert_eq!(m("", "B", "a b c"), "a b c");
+        // another order was chosen, of some that are there
+        assert_eq!(m("", "c a", "x a b c"), "x c b a");
+        // changed elsewhere meanwhile: both changes stay
+        assert_eq!(m("a b c", "a n b c", "c b a"), "c b a n");
+        assert_eq!(m("a b c", "a c", "b d a c"), "d a c");
+        assert_eq!(m("a b c", "b a c", "a c"), "a c", "one taken away elsewhere does not come back");
+    }
 
     #[test]
     fn the_macos_panels_are_on_unless_they_were_switched_off() {

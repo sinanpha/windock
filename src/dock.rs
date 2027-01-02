@@ -109,6 +109,8 @@ struct Dock {
     own_windows_only: bool,
     canvas: Canvas,
     cfg: Config,
+    /// `cfg.pinned` as last read from the file or written to it.
+    saved_pins: Vec<String>,
     pins: Vec<Pin>,
     entries: Vec<Entry>,
     mon: RECT,
@@ -316,6 +318,7 @@ impl Dock {
             own_windows_only,
             canvas: Canvas::default(),
             cfg: cfg.clone(),
+            saved_pins: cfg.pinned.clone(),
             pins,
             entries: vec![],
             mon: m.rect,
@@ -1299,6 +1302,7 @@ impl Dock {
         if cfg.pinned != self.cfg.pinned {
             self.pins = cfg.pinned.iter().map(|p| apps::resolve_pin(p)).collect();
         }
+        self.saved_pins = cfg.pinned.clone();
         let resize = cfg.icon_size != self.cfg.icon_size
             || cfg.magnification != self.cfg.magnification
             || (cfg.icon_scale - self.cfg.icon_scale).abs() > 0.001;
@@ -1322,10 +1326,15 @@ impl Dock {
 
     /// Persist `cfg.pinned` and rebuild the dock after pins were added, removed or moved.
     fn pins_changed(&mut self) {
-        // Write only the pins: this dock's copy of the other settings may be older than the
-        // file (a tray change, Settings), and saving it whole would revert those.
-        let pinned = self.cfg.pinned.clone();
-        config::update(|c| c.pinned = pinned);
+        // Write only what changed of the pins: this dock's copy of the settings may be older than the
+        // file (a tray change, Settings) or stand in for one that could not be read, and saving it
+        // whole would revert those.
+        let pinned = config::update(|c| c.pinned = config::merged(&self.saved_pins, &self.cfg.pinned, &c.pinned)).pinned;
+        if pinned != self.cfg.pinned {
+            self.pins = pinned.iter().map(|p| apps::resolve_pin(p)).collect();
+            self.cfg.pinned = pinned.clone();
+        }
+        self.saved_pins = pinned;
         // the other docks (other monitors) pick the new pins up from config.toml
         if DOCKS.with(|d| d.try_borrow().map(|g| g.len() > 1).unwrap_or(true)) {
             util::post(&DOCK_HWND, WM_APP_RELOAD);
@@ -3020,6 +3029,36 @@ fn dock_appbar_thickness(panel_h: f32, bottom_margin: f32, scale: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::{SettingsFile, THREE_PINS};
+    use crate::util::tests::on_an_empty_desktop;
+
+    fn monitor(device: &str) -> util::Monitor {
+        util::Monitor { handle: Default::default(), rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0, primary: true, device: device.into() }
+    }
+
+    #[test]
+    fn a_pin_made_after_the_settings_file_was_unreadable_leaves_the_others() {
+        // (the file when Glasspier starts, and whether another program holds it then)
+        let pins = |at_start: &'static str, held: bool| {
+            on_an_empty_desktop(move || {
+                let file = SettingsFile::new(at_start);
+                let lock = held.then(|| file.lock());
+                let mut d = Dock::new(HWND::default(), &monitor("D1"), &config::load(), false);
+                (d.cfg.trash_button, d.cfg.desktop_button) = (false, false);
+                drop(lock);
+                file.write(THREE_PINS);
+                add_pin(&mut d, r"C:\new.exe".into());
+                d.pins_changed();
+                let shown: Vec<String> = d.entries.iter().filter_map(|e| e.pin.clone()).collect();
+                (config::load().pinned, shown)
+            })
+        };
+        let all = [r"C:\a.exe", r"C:\b.exe", r"C:\c.exe", r"C:\new.exe"].map(String::from).to_vec();
+        assert_eq!(pins(THREE_PINS, false), (all.clone(), all.clone()));
+        assert_eq!(pins(THREE_PINS, true), (all.clone(), all.clone()), "held by another program at the start");
+        assert_eq!(pins("pinned = [", false), (all.clone(), all), "with a mistake the user corrected");
+    }
+
 
     /// By hand: what one picture of the dock costs while the mouse runs along its icons.
     #[test]
