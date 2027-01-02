@@ -276,9 +276,37 @@ pub fn force_restore() {
     show_all(original);
 }
 
+/// `glasspier --quit`, once nothing of Glasspier runs: undo what one that was ended or crashed left.
+/// `hide` notes the user's setting in a file and `restore` takes it away: without it nothing is
+/// touched.
+pub fn restore_after_crash() {
+    after_crash(force_restore)
+}
+
+fn after_crash(restore: impl FnOnce()) {
+    if state_file().exists() {
+        restore();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_a_crash_left_hidden_is_brought_back() {
+        let restored = || {
+            let mut n = 0;
+            after_crash(|| n += 1);
+            n == 1
+        };
+        let file = crate::config::tests::SettingsFile::new("");
+        assert!(!restored(), "a clean end, or the user keeps the taskbar: their setting is not touched");
+        std::fs::write(state_file(), "1").unwrap();
+        assert!(restored(), "ended by the Task Manager, say");
+        drop(file);
+        assert!(!restored(), "never started");
+    }
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }

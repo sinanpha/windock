@@ -153,6 +153,24 @@ fn find_running_host() -> Option<HWND> {
     }
 }
 
+/// `--quit`: ask the copy that runs to exit cleanly (it restores the taskbar) and wait briefly for
+/// its exit. `clean_up` once none runs, also when none did: it may have been ended or crashed.
+fn quit_running(host: Option<HWND>, patience: std::time::Duration, clean_up: impl FnOnce()) {
+    if let Some(h) = host {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let deadline = std::time::Instant::now() + patience;
+            while IsWindow(Some(h)).as_bool() {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        }
+    }
+    clean_up();
+}
+
 unsafe extern "system" fn console_handler(_ctrl: u32) -> BOOL {
     // Runs on another thread: restore the taskbar right away, then let the loop exit.
     taskbar::restore();
@@ -177,16 +195,7 @@ fn main() {
         std::process::exit(if elevation::take_over_task() { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--quit") {
-        // ask a running instance to exit cleanly (restores the taskbar) and wait briefly for exit
-        if let Some(h) = find_running_host() {
-            unsafe {
-                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                while IsWindow(Some(h)).as_bool() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                }
-            }
-        }
+        quit_running(find_running_host(), std::time::Duration::from_secs(3), taskbar::restore_after_crash);
         return;
     }
     let keep_taskbar = args.iter().any(|a| a == "--keep-taskbar");
@@ -288,5 +297,38 @@ fn main() {
         // (windowsudk.shellcommon) now and then crashes releasing a thread-pool timer, which
         // left a crash report and dump behind a clean quit.
         let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A message-only window on a thread of its own, which handles its messages or not.
+    fn host(answers: bool) -> HWND {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+            tx.send(h.0 as isize).unwrap();
+            let mut msg = MSG::default();
+            while answers && IsWindow(Some(h)).as_bool() && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        HWND(rx.recv().unwrap() as *mut _)
+    }
+
+    #[test]
+    fn quitting_cleans_up_once_no_copy_runs() {
+        let cleans_up = |host, ms| {
+            let mut done = false;
+            quit_running(host, Duration::from_millis(ms), || done = true);
+            done
+        };
+        assert!(cleans_up(None, 0), "it was ended or crashed before");
+        assert!(cleans_up(Some(host(true)), 5000), "it quits");
+        assert!(!cleans_up(Some(host(false)), 100), "it still runs: it would hide the taskbar again");
     }
 }
