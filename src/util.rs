@@ -1476,6 +1476,11 @@ fn rect_covers(r: &RECT, mon: &RECT) -> bool {
     r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
 }
 
+/// Whether windows of this class say nothing about full screen: the desktop, the taskbars and ours.
+fn not_an_app_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "IslandWindow") || class.starts_with("WinDock.")
+}
+
 /// For windows in z-order: None = ignore this window (invisible, ours, a small overlay…),
 /// Some(covers) = the first real window on the monitor, and whether it covers it all.
 unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
@@ -1518,10 +1523,7 @@ unsafe fn fullscreen_candidate(h: HWND, mon: &RECT) -> Option<bool> {
     if cloaked != 0 {
         return None;
     }
-    let cls = class_name(h);
-    if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "IslandWindow")
-        || cls.starts_with("Glasspier.")
-    {
+    if not_an_app_class(&class_name(h)) {
         return None;
     }
     Some(covers)
@@ -1562,6 +1564,14 @@ pub const APPBAR_SETTLE_MS: u32 = 150;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glasspiers_own_windows_do_not_decide_about_full_screen() {
+        // Settings over a video does not bring the bars back
+        for class in ["WinDock.Settings", "WinDock.Dock", "WinDock.MenuBar", "Progman", "Shell_TrayWnd"] {
+            assert!(not_an_app_class(class), "{class}");
+        }
+        assert!(!not_an_app_class("Chrome_WidgetWin_1"));
+    }
 
     #[test]
     fn an_animation_gets_sixty_frames_a_second() {

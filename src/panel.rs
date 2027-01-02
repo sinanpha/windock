@@ -1408,7 +1408,7 @@ mod tests {
             if let Some(d) = &dump {
                 for f in std::fs::read_dir(d).unwrap().flatten() {
                     let name = f.file_name().to_string_lossy().into_owned();
-                    if name.starts_with("Glasspier_Panel@") {
+                    if name.starts_with("WinDock_Panel@") {
                         std::fs::rename(f.path(), format!("{d}/live-{i}.png")).unwrap();
                     }
                 }
