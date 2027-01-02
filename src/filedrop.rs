@@ -340,7 +340,7 @@ fn open_with_handler(aumid: &str, files: &[String], items: &IShellItemArray) -> 
                 return false;
             }
             let Some(h) = h[0].take() else { return false };
-            let name = h.GetName().ok().and_then(|p| p.to_string().ok()).unwrap_or_default();
+            let name = h.GetName().ok().map(|p| util::take_pwstr(p)).unwrap_or_default();
             if handler_is_package(&name, aumid) {
                 let Ok(data) = items.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return false };
                 return h.Invoke(&data).is_ok();
@@ -506,6 +506,35 @@ mod tests {
     fn store_app_is_activated() {
         let cmd = open_command(&Launch::path(r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), &files());
         assert_eq!(cmd, Some(OpenCmd::Activate("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".into())));
+    }
+
+    /// By hand (takes some seconds): looking for a handler gives back the memory of the names it reads.
+    #[test]
+    #[ignore]
+    fn looking_for_a_handler_keeps_no_memory() {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+        let private = || unsafe {
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            let size = std::mem::size_of_val(&m) as u32;
+            GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size).unwrap();
+            m.PrivateUsage as i64
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let file = std::env::temp_dir().join(format!("glasspier-handlers-{}.txt", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let files = [file.to_string_lossy().into_owned()];
+        let items = shell_items(&files).unwrap();
+        // (no handler is of this app: all are looked at, none is started)
+        let look = |times: i64| (0..times).for_each(|_| assert!(!open_with_handler("No.Such.App_0000000000000!App", &files, &items)));
+        look(50);
+        let (before, times) = (private(), 200);
+        look(times);
+        let kept = (private() - before) / times;
+        std::fs::remove_file(&file).unwrap();
+        println!("{kept} bytes a look");
+        assert!(kept < 300, "{kept} bytes a look");
     }
 
     #[test]
