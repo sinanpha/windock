@@ -7,7 +7,7 @@
 ; start-with-Windows entries; settings in %APPDATA%\Glasspier are kept unless the user asks.
 
 #define AppName "Glasspier"
-#define AppVersion "0.2.0"
+#define AppVersion "0.2.1"
 #define AppPublisher "Glasspier contributors"
 #define AppURL "https://github.com/sinanpha/glasspier"
 #define AppExe "glasspier.exe"

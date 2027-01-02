@@ -97,11 +97,11 @@ And it stays light:
 
 ## Download and install
 
-1. Download **`Glasspier-Setup-0.2.0.exe`** from the [latest release](https://github.com/sinanpha/glasspier/releases/latest).
+1. Download **`Glasspier-Setup-0.2.1.exe`** from the [latest release](https://github.com/sinanpha/glasspier/releases/latest).
 2. Run it. It installs for your account only, with no administrator rights, into `%LOCALAPPDATA%\Programs\Glasspier`.
 3. Glasspier starts, hides the Windows taskbar and puts your pinned taskbar apps on the Dock.
 
-Prefer no installer? Download **`Glasspier-0.2.0-portable-x64.zip`**, unzip it anywhere and run `glasspier.exe`.
+Prefer no installer? Download **`Glasspier-0.2.1-portable-x64.zip`**, unzip it anywhere and run `glasspier.exe`.
 
 **Requirements:** Windows 11 (64-bit). Windows 10 is not supported.
 

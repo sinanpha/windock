@@ -1,6 +1,6 @@
 [package]
 name = "glasspier"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "macOS-style Dock + Menu Bar for Windows 11, written in Rust"
 license = "MIT"

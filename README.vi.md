@@ -34,9 +34,9 @@ Dock + Menu Bar kiểu macOS cho Windows 11, miễn phí, mã nguồn mở, vi�
 
 ## Cài đặt
 
-1. Tải **`Glasspier-Setup-0.2.0.exe`** ở [bản phát hành mới nhất](https://github.com/sinanpha/glasspier/releases/latest).
+1. Tải **`Glasspier-Setup-0.2.1.exe`** ở [bản phát hành mới nhất](https://github.com/sinanpha/glasspier/releases/latest).
 2. Chạy file cài. Glasspier cài cho tài khoản của bạn, không cần quyền quản trị, vào `%LOCALAPPDATA%\Programs\Glasspier`.
-3. Không muốn cài: tải **`Glasspier-0.2.0-portable-x64.zip`**, giải nén rồi chạy `glasspier.exe`.
+3. Không muốn cài: tải **`Glasspier-0.2.1-portable-x64.zip`**, giải nén rồi chạy `glasspier.exe`.
 
 **Đang dùng WinDock?** Glasspier là tên mới của WinDock (từ bản 0.2.0). Chạy file cài Glasspier là xong: nó thay WinDock và giữ nguyên cài đặt, app đã ghim, cách khởi động cùng Windows.
 
