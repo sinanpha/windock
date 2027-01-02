@@ -95,6 +95,8 @@ pub struct TrayIcon {
     /// The HICON `icon` was read from (see `icon_needs_reading`).
     pub hicon: u32,
     pub exe: String,
+    /// The program's own name (its file description), for when the icon has no tooltip.
+    pub name: String,
     /// Deleted just after the apps were asked for their icons: most add it again right away (see
     /// `NIM_DELETE` in `handle`), so it keeps its place until `T_LEAVE`.
     leaving: bool,
@@ -591,7 +593,7 @@ fn handle(msg: u32, nid: &NotifyIconData32, asked: bool) -> bool {
                         unsafe {
                             GetWindowThreadProcessId(HWND(nid.hwnd as usize as *mut _), Some(&mut pid));
                         }
-                        let exe = util_exe_name(pid);
+                        let (exe, name) = program_of(pid);
                         v.push(TrayIcon {
                             hwnd: nid.hwnd,
                             uid: nid.uid,
@@ -603,6 +605,7 @@ fn handle(msg: u32, nid: &NotifyIconData32, asked: bool) -> bool {
                             icon: None,
                             hicon: 0,
                             exe,
+                            name,
                             leaving: false,
                         });
                         visual_changed = true;
@@ -623,9 +626,9 @@ fn handle(msg: u32, nid: &NotifyIconData32, asked: bool) -> bool {
                         unsafe {
                             GetWindowThreadProcessId(HWND(nid.hwnd as usize as *mut _), Some(&mut pid));
                         }
-                        let exe = util_exe_name(pid);
+                        let (exe, name) = program_of(pid);
                         if !exe.is_empty() {
-                            t.exe = exe;
+                            (t.exe, t.name) = (exe, name);
                         }
                     }
                     t.hwnd = nid.hwnd;
@@ -701,11 +704,27 @@ fn handle(msg: u32, nid: &NotifyIconData32, asked: bool) -> bool {
 }
 
 fn util_exe_name(pid: u32) -> String {
-    let p = crate::apps::exe_for_pid(pid);
-    std::path::Path::new(&p)
+    exe_name_of(&crate::apps::exe_for_pid(pid))
+}
+
+fn exe_name_of(path: &str) -> String {
+    std::path::Path::new(path)
         .file_name()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default()
+}
+
+/// (exe file name, lowercase; the program's own name) for the process behind an icon.
+fn program_of(pid: u32) -> (String, String) {
+    let path = crate::apps::exe_for_pid(pid);
+    let stem = || std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = if path.is_empty() { String::new() } else { crate::apps::file_description(&path).unwrap_or_else(stem) };
+    (exe_name_of(&path), name)
+}
+
+/// What an icon is called: its tooltip, or its program's name when it has none.
+fn label<'a>(tip: &'a str, name: &'a str) -> &'a str {
+    if tip.trim().is_empty() { name } else { tip }
 }
 
 fn debug_log(dir: &str, d: &ShellTrayData) {
@@ -1306,9 +1325,12 @@ pub fn programs() -> Vec<(String, String, Option<Rc<Pixmap>>)> {
         let Ok(v) = c.try_borrow() else { return vec![] };
         let mut out: Vec<(String, String, Option<Rc<Pixmap>>)> = vec![];
         for t in v.iter().filter(|t| !t.exe.is_empty() && t.icon.is_some()) {
-            if !out.iter().any(|(e, _, _)| *e == t.exe) {
-                let tip = t.tip.lines().next().unwrap_or("").to_string();
-                out.push((t.exe.clone(), tip, t.icon.clone()));
+            let tip = t.tip.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            match out.iter_mut().find(|(e, _, _)| *e == t.exe) {
+                // another icon of the same program may say more than the first one did
+                Some(o) if !tip.is_empty() && o.1 == t.name => o.1 = tip.to_string(),
+                Some(_) => {}
+                None => out.push((t.exe.clone(), label(tip, &t.name).to_string(), t.icon.clone())),
             }
         }
         out
@@ -1383,12 +1405,17 @@ pub fn overflow_count() -> usize {
     })
 }
 
-/// Latest tooltip text for a tray icon (queried lazily on hover so `NIF_TIP` ticks never force bar repaints).
+/// Latest tooltip text for a tray icon, or its program's name when it has none (queried lazily on
+/// hover so `NIF_TIP` ticks never force bar repaints).
 pub fn tip_for(key: TrayKey) -> String {
     ICONS.with(|c| {
         c.try_borrow()
             .ok()
-            .and_then(|v| v.iter().find(|t| TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid } == key).map(|t| t.tip.clone()))
+            .and_then(|v| {
+                v.iter()
+                    .find(|t| TrayKey { hwnd: t.hwnd, uid: t.uid, guid: t.guid } == key)
+                    .map(|t| label(&t.tip, &t.name).to_string())
+            })
             .unwrap_or_default()
     })
 }
@@ -1594,6 +1621,29 @@ mod tests {
     }
 
     #[test]
+    fn an_icon_without_a_tooltip_is_named_by_its_program() {
+        // (Windows Security's icon, for one, often comes with no tooltip at first)
+        let ours = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+        };
+        let icon = unsafe { CopyIcon(LoadIconW(None, IDI_WARNING).unwrap()).unwrap() };
+        let mut call = icon_call(NIM_ADD, 41, icon);
+        call.nid.hwnd = ours.0 as usize as u32;
+        handle(NIM_ADD, &call.nid, false);
+        unsafe {
+            let _ = DestroyIcon(icon);
+            let _ = DestroyWindow(ours);
+        }
+        let exe = util_exe_name(std::process::id());
+        let listed = programs().into_iter().find(|(e, _, _)| *e == exe).map(|(_, name, _)| name);
+        let key = TrayKey { hwnd: call.nid.hwnd, uid: 41, guid: None };
+        let hover = tip_for(key);
+        clear_icons();
+        assert_eq!(listed.as_deref(), Some("Glasspier"), "the program's own name, not {exe}");
+        assert_eq!(hover, "Glasspier");
+    }
+
+    #[test]
     fn clear_icons_drops_cached_entries() {
         ICONS.with(|c| {
             c.borrow_mut().push(TrayIcon {
@@ -1607,6 +1657,7 @@ mod tests {
                 icon: None,
                 hicon: 0,
                 exe: "stale.exe".into(),
+                name: "Stale".into(),
                 leaving: false,
             });
         });
