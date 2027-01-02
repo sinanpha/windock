@@ -272,13 +272,23 @@ pub fn autostart_fast() -> Autostart {
 }
 
 pub fn autostart() -> Autostart {
-    if task_exists(TASK) || task_exists(OLD_TASK) {
+    autostart_by(task_exists, run_key_set)
+}
+
+/// (WinDock's task, left when the rights to take it over were refused, does not start Glasspier)
+fn autostart_by(task: impl Fn(&str) -> bool, entry: impl Fn() -> bool) -> Autostart {
+    if task(TASK) {
         Autostart::Admin
-    } else if run_key_set() {
+    } else if entry() {
         Autostart::Normal
     } else {
         Autostart::Off
     }
+}
+
+/// Whether choosing `mode` changes nothing: no task of WinDock's to take away either.
+fn starts_so(mode: Autostart, task: impl Fn(&str) -> bool, entry: impl Fn() -> bool) -> bool {
+    autostart_by(&task, entry) == mode && (mode == Autostart::Admin || !task(OLD_TASK))
 }
 
 fn set_run_key(on: bool) {
@@ -397,8 +407,7 @@ pub fn take_over_from_windock() {
 
 /// Change how Glasspier starts with Windows. Returns false if the change failed or was refused.
 pub fn set_autostart(mode: Autostart) -> bool {
-    let current = autostart();
-    if current == mode && (mode != Autostart::Admin || task_exists(TASK)) {
+    if starts_so(mode, task_exists, run_key_set) {
         return true;
     }
     match mode {
@@ -528,6 +537,28 @@ mod tests {
         let v = shell_execute_show_variant();
         let vt = unsafe { (*v.Anonymous.Anonymous).vt };
         assert_eq!(vt, VT_EMPTY);
+    }
+
+    #[test]
+    fn only_glasspiers_own_task_starts_it_as_administrator() {
+        use Autostart::*;
+        // WinDock's stayed: the rights to take it over were refused
+        for (tasks, entry, starts) in [
+            (&[OLD_TASK][..], true, Normal),
+            (&[OLD_TASK], false, Off),
+            (&[TASK, OLD_TASK], false, Admin),
+            (&[TASK], false, Admin),
+            (&[], true, Normal),
+            (&[], false, Off),
+        ] {
+            let task = |name: &str| tasks.contains(&name);
+            assert_eq!(autostart_by(task, || entry), starts, "{tasks:?} {entry}");
+            for mode in [Off, Normal, Admin] {
+                // (choosing what Settings shows still takes WinDock's away, unless ours is in its place)
+                let nothing_to_do = mode == starts && (mode == Admin || !tasks.contains(&OLD_TASK));
+                assert_eq!(starts_so(mode, task, || entry), nothing_to_do, "{mode:?} with {tasks:?} {entry}");
+            }
+        }
     }
 
     #[test]
