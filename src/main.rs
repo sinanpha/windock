@@ -189,10 +189,10 @@ fn main() {
         let ok = filedrop::run_activate(&aumid, &files);
         std::process::exit(if ok { 0 } else { 1 });
     }
-    if args.iter().any(|a| a == "--move-startup") {
-        // the installer, when it finds WinDock's task: it would start a program that is gone
-        let _ = config::take_over_from_windock();
-        std::process::exit(if elevation::take_over_task() { 0 } else { 1 });
+    if let Some(i) = args.iter().position(|a| a == "--start-up") {
+        // the installer, once the files are there
+        elevation::start_up_as_installed(&args[i + 1..]);
+        return;
     }
     if args.iter().any(|a| a == "--quit") {
         quit_running(find_running_host(), std::time::Duration::from_secs(3), taskbar::restore_after_crash);

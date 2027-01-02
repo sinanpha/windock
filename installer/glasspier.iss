@@ -39,6 +39,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
+; Whether it starts with Windows may have been changed since in the program or the Task Manager.
+UsePreviousTasks=no
 VersionInfoVersion={#AppVersion}
 VersionInfoDescription={#AppName} Setup - macOS-style Dock and Menu Bar for Windows 11
 
@@ -55,7 +57,9 @@ en.RemoveSettings=Also delete your Glasspier settings (pinned apps, tray layout)
 ko.RemoveSettings=Glasspier 설정(고정된 앱, 트레이 배치)도 삭제할까요?
 
 [Tasks]
-Name: "autostart"; Description: "{cm:AutoStart}"
+; (one of the two is shown: ticked as it is now, at the first installation ticked)
+Name: "autostart"; Description: "{cm:AutoStart}"; Check: StartsNow
+Name: "autostart"; Description: "{cm:AutoStart}"; Flags: unchecked; Check: not StartsNow
 
 [Dirs]
 ; (noted anew by every update, when the folder is there already)
@@ -73,9 +77,6 @@ Type: files; Name: "{userprograms}\WinDock.lnk"
 ; same path and name as Glasspier's own "Start menu shortcut" setting, so the two agree
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 
-[Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Glasspier"; ValueData: """{app}\{#AppExe}"""; Tasks: autostart; Flags: uninsdeletevalue
-
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:Launch}"; Flags: nowait postinstall skipifsilent
 
@@ -86,10 +87,15 @@ Filename: "{app}\{#AppExe}"; Parameters: "--quit"; Flags: runhidden waituntilter
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  ApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
 
-{ True when the administrator start-up task Name runs the program Exe of this copy (not another
-  one, such as a developer build). Reads the task's program with PowerShell, since schtasks prints
-  UTF-16 XML. }
+var
+  { How this copy starts with Windows before Setup changes anything, for the folder Looked. }
+  Looked: String;
+  Installed, Started, HasTask, HasOldTask: Boolean;
+
+{ True when the administrator start-up task Name runs the program Exe (not another copy, such as a
+  developer build). Reads the task's program with PowerShell, since schtasks prints UTF-16 XML. }
 function TaskRuns(Name, Exe: String): Boolean;
 var
   Code: Integer;
@@ -102,8 +108,41 @@ begin
   if Exec('powershell.exe',
       '-NoProfile -NonInteractive -Command "try { (Get-ScheduledTask -TaskName ' + Name + ' -ErrorAction Stop).Actions[0].Execute | Set-Content -Encoding UTF8 -LiteralPath ''' + Tmp + ''' } catch { exit 1 }"',
       '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and LoadStringsFromFile(Tmp, Lines) and (GetArrayLength(Lines) > 0) then
-    Result := CompareText(RemoveQuotes(Trim(Lines[0])), ExpandConstant('{app}\') + Exe) = 0;
+    Result := CompareText(RemoveQuotes(Trim(Lines[0])), Exe) = 0;
   DeleteFile(Tmp);
+end;
+
+{ True when the start-up entry Name runs the program Exe and the Task Manager has not switched it
+  off (then its first byte is odd). }
+function EntryRuns(Name, Exe: String): Boolean;
+var
+  Value: String;
+  Approved: AnsiString;
+begin
+  Result := RegQueryStringValue(HKCU, RunKey, Name, Value) and (Pos(Lowercase(Exe), Lowercase(Value)) > 0);
+  if Result and RegQueryBinaryValue(HKCU, ApprovedKey, Name, Approved) and (Length(Approved) > 0) then
+    Result := Ord(Approved[1]) mod 2 = 0;
+end;
+
+{ Once for each folder: the tasks page asks several times, and PowerShell takes a moment. }
+procedure LookAtStartUp();
+var
+  Dir: String;
+begin
+  Dir := AddBackslash(WizardDirValue());
+  if Looked = Dir then
+    Exit;
+  Looked := Dir;
+  Installed := FileExists(Dir + '{#AppExe}') or FileExists(Dir + 'windock.exe');
+  HasTask := TaskRuns('Glasspier', Dir + '{#AppExe}');
+  HasOldTask := TaskRuns('WinDock', Dir + 'windock.exe');
+  Started := HasTask or HasOldTask or EntryRuns('Glasspier', Dir + '{#AppExe}') or EntryRuns('WinDock', Dir + 'windock.exe');
+end;
+
+function StartsNow(): Boolean;
+begin
+  LookAtStartUp();
+  Result := Started or not Installed;
 end;
 
 { Quit what is running before files are replaced (it restores the Windows taskbar). }
@@ -113,6 +152,7 @@ var
   Exe: String;
 begin
   Result := '';
+  LookAtStartUp();
   Exe := ExpandConstant('{app}\{#AppExe}');
   if not FileExists(Exe) then
     Exe := ExpandConstant('{app}\windock.exe');
@@ -123,18 +163,26 @@ begin
   end;
 end;
 
+{ Start with Windows as chosen: Glasspier does it (elevation.rs, arrange). An update where nothing
+  was changed keeps what there is. }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
-  Exe: String;
+  Wish: String;
 begin
-  { WinDock's administrator start-up task would start a program that is gone. To make ours needs
-    administrator rights: without them it starts with normal rights, rather than not at all. }
-  if (CurStep = ssPostInstall) and TaskRuns('WinDock', 'windock.exe') then
+  if CurStep = ssPostInstall then
   begin
-    Exe := ExpandConstant('{app}\{#AppExe}');
-    if not (Exec(Exe, '--move-startup', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0)) then
-      RegWriteStringValue(HKCU, RunKey, 'Glasspier', '"' + Exe + '"');
+    if Installed and (WizardIsTaskSelected('autostart') = Started) then
+      Wish := 'keep'
+    else if WizardIsTaskSelected('autostart') then
+      Wish := 'on'
+    else
+      Wish := 'off';
+    if HasTask then
+      Wish := Wish + ' task';
+    if HasOldTask then
+      Wish := Wish + ' old-task';
+    Exec(ExpandConstant('{app}\{#AppExe}'), '--start-up ' + Wish, '', SW_HIDE, ewWaitUntilTerminated, Code);
   end;
 end;
 
@@ -143,9 +191,9 @@ var
   Code: Integer;
   Value: String;
 begin
-  { "Start with Windows" set from the program's own settings, when it starts this copy }
-  if RegQueryStringValue(HKCU, RunKey, Name, Value) and
-     (Pos(Lowercase(ExpandConstant('{app}\') + Exe), Lowercase(Value)) > 0) then
+  Exe := ExpandConstant('{app}\') + Exe;
+  { the entry that starts this copy with Windows }
+  if RegQueryStringValue(HKCU, RunKey, Name, Value) and (Pos(Lowercase(Exe), Lowercase(Value)) > 0) then
     RegDeleteValue(HKCU, RunKey, Name);
   { the administrator start-up task needs administrator rights to delete: ask only for ours }
   if TaskRuns(Name, Exe) then

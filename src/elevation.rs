@@ -420,6 +420,76 @@ pub fn set_autostart(mode: Autostart) -> bool {
     }
 }
 
+/// What the installer was asked about the start with Windows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wish {
+    /// Nothing was changed there: as it is.
+    Keep,
+    On,
+    Off,
+}
+
+/// Start with Windows as the installer was asked to. `task`, `old_task`: an administrator task starts
+/// this copy, or WinDock in its place. `take_over` makes ours of WinDock's (true if it is there
+/// then), `delete` the tasks away, `entry` sets or removes the normal entry.
+fn arrange(wish: Wish, task: bool, old_task: bool, take_over: impl FnOnce() -> bool, delete: impl FnOnce(), entry: impl FnOnce(bool)) {
+    // (making a task asks for administrator rights, which may be refused)
+    let admin = task || (wish != Wish::Off && old_task && take_over());
+    match wish {
+        Wish::Off => {
+            entry(false);
+            if task || old_task {
+                delete();
+            }
+        }
+        _ if admin => entry(false), // both would start it twice
+        Wish::On => entry(true),
+        Wish::Keep if old_task => entry(true), // with normal rights rather than not at all
+        Wish::Keep => {}
+    }
+}
+
+/// Make `exe` start with Windows through the registry key `run`, or no longer: then only if it is
+/// this copy that the entry starts. What the Task Manager noted about it (`approved`) goes, or an
+/// entry it has switched off would stay so.
+fn set_entry(run: PCWSTR, approved: PCWSTR, exe: &str, on: bool) {
+    unsafe {
+        if on {
+            let v = wide(&format!("\"{exe}\""));
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, run, VALUE, REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
+        } else {
+            let (mut v, mut n) = ([0u16; 1024], 2048u32);
+            let found = RegGetValueW(HKEY_CURRENT_USER, run, VALUE, RRF_RT_REG_SZ, None, Some(v.as_mut_ptr() as *mut _), Some(&mut n));
+            if found.is_err() || !crate::util::from_wide(&v).to_lowercase().contains(&exe.to_lowercase()) {
+                return;
+            }
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, run, VALUE);
+        }
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, approved, VALUE);
+    }
+}
+
+/// `glasspier --start-up keep|on|off [task] [old-task]`, from the installer: what was chosen there,
+/// and the administrator tasks it found that start this copy or WinDock in its place.
+pub fn start_up_as_installed(args: &[String]) {
+    let has = |what: &str| args.iter().any(|a| a == what);
+    let wish = if has("on") { Wish::On } else if has("off") { Wish::Off } else { Wish::Keep };
+    let (task, old_task) = (has("task"), has("old-task"));
+    crate::moved::run_value(RUN_KEY, APPROVED_KEY, &exe_path());
+    let take_over = || {
+        let _ = crate::config::take_over_from_windock();
+        take_over_task()
+    };
+    let delete = || {
+        for (name, found) in [(TASK, task), (OLD_TASK, old_task)] {
+            if found {
+                delete_task(name);
+            }
+        }
+    };
+    arrange(wish, task, old_task, take_over, delete, |on| set_entry(RUN_KEY, APPROVED_KEY, &exe_path(), on));
+}
+
 // ---------------------------------------------------------------- helpers
 
 trait CommandExt {
@@ -441,6 +511,7 @@ impl CommandExt for std::process::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn relaunch_args_forward_standby_settings_and_keep_taskbar() {
@@ -457,6 +528,53 @@ mod tests {
         let v = shell_execute_show_variant();
         let vt = unsafe { (*v.Anonymous.Anonymous).vt };
         assert_eq!(vt, VT_EMPTY);
+    }
+
+    #[test]
+    fn the_installer_leaves_one_way_to_start_and_the_one_that_was_chosen() {
+        use Wish::*;
+        // (wish, our task, WinDock's task, administrator rights given) -> (task taken over, tasks deleted, entry)
+        let run = |wish, task, old, granted| {
+            let (t, d, e) = (Cell::new(false), Cell::new(false), Cell::new(None));
+            arrange(wish, task, old, || { t.set(true); granted }, || d.set(true), |on| e.set(Some(on)));
+            (t.get(), d.get(), e.get())
+        };
+        assert_eq!(run(Keep, false, false, false), (false, false, None), "off stays off, on stays on, also if the Task Manager has it off");
+        assert_eq!(run(On, false, false, false), (false, false, Some(true)));
+        assert_eq!(run(Off, false, false, false), (false, false, Some(false)));
+        // started as administrator: no entry beside the task, and nothing asked for
+        assert_eq!(run(Keep, true, false, false), (false, false, Some(false)));
+        assert_eq!(run(On, true, false, false), (false, false, Some(false)));
+        assert_eq!(run(Off, true, false, false), (false, true, Some(false)));
+        // WinDock was started as administrator
+        assert_eq!(run(Keep, false, true, true), (true, false, Some(false)));
+        assert_eq!(run(Keep, false, true, false), (true, false, Some(true)), "refused: with normal rights rather than not at all");
+        assert_eq!(run(Keep, true, true, false), (false, false, Some(false)), "taken over already");
+        assert_eq!(run(Off, false, true, true), (false, true, Some(false)));
+    }
+
+    #[test]
+    fn only_the_entry_of_this_copy_is_taken_away() {
+        let root = format!("Software\\GlasspierTest{}Entry", std::process::id());
+        let (run, approved) = (HSTRING::from(format!("{root}\\Run")), HSTRING::from(format!("{root}\\Approved")));
+        let (run, approved) = (PCWSTR(run.as_ptr()), PCWSTR(approved.as_ptr()));
+        let set = |on| set_entry(run, approved, r"C:\Apps\glasspier.exe", on);
+        let there = |key| unsafe { RegGetValueW(HKEY_CURRENT_USER, key, VALUE, RRF_RT_ANY, None, None, None).is_ok() };
+        let write = |key, v: &[u8]| unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, VALUE, REG_BINARY.0, Some(v.as_ptr() as *const _), v.len() as u32).ok().unwrap() };
+        set(true);
+        let mut seen = vec![there(run)];
+        write(approved, &[3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]); // (switched off in the Task Manager)
+        set(true);
+        seen.push(!there(approved));
+        set_entry(run, approved, r"D:\other\glasspier.exe", false);
+        seen.push(there(run));
+        set_entry(run, approved, r"c:\apps\GLASSPIER.exe", false);
+        seen.push(!there(run));
+        set(false); // (there is none)
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&root));
+        }
+        assert_eq!(seen, [true; 4], "set, switched on again, another copy's left alone, taken away");
     }
 
     /// Manual check (opens Notepad through Explorer): cargo test -- --ignored launches_through_explorer
