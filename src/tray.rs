@@ -198,6 +198,11 @@ pub fn set_order(order: &[String]) {
     crate::menubar::request_tray_refresh();
 }
 
+#[cfg(test)]
+pub(crate) fn order() -> Vec<String> {
+    ORDER.with(|o| o.borrow().clone())
+}
+
 /// Move the icon at `from` of the shown icons `keys` (left to right) into the gap before `gap`,
 /// and save the new order.
 pub fn reorder(keys: &[TrayKey], from: usize, gap: usize) {

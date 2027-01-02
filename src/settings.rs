@@ -2291,6 +2291,7 @@ impl Settings {
         if !preview_only {
             if old.tray_host != self.cfg.tray_host {
                 if self.cfg.tray_host {
+                    crate::tray::set_order(&self.cfg.tray_order);
                     crate::tray::start(&self.cfg.tray_hidden, &self.cfg.tray_overflow);
                 } else {
                     crate::tray::stop();
@@ -3362,6 +3363,25 @@ mod tests {
         let c = config::load();
         assert_eq!((c.show_running, c.icon_size, c.language.as_str(), c.pinned.len()), (false, 64.0, "vi", 3));
         assert_eq!(s.cfg.icon_size, 64.0, "and Settings shows what the file says");
+    }
+
+    #[test]
+    fn tray_icons_switched_on_here_come_in_the_users_order() {
+        // (the tray's window and its call for the icons are for the whole desktop)
+        if !util::tests::alone("settings::tests::tray_icons_switched_on_here_come_in_the_users_order") {
+            return;
+        }
+        let _file = SettingsFile::new(&format!("tray_host = false\ntray_order = ['b.exe', 'a.exe']\n{THREE_PINS}"));
+        host::pretend_active();
+        let mut s = test_settings(Tab::MenuBar, 1.0);
+        s.take(config::load());
+        assert!(crate::tray::order().is_empty(), "Glasspier started without the tray");
+        s.cfg.tray_host = true;
+        s.apply();
+        let (runs, order) = (crate::tray::is_running(), crate::tray::order());
+        crate::tray::stop();
+        assert!(runs);
+        assert_eq!(order, ["b.exe", "a.exe"]);
     }
 
     /// `test_settings` plus `n` fake pinned apps.
