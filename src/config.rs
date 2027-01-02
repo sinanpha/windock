@@ -1,6 +1,6 @@
 //! User configuration stored in %APPDATA%\Glasspier\config.toml
 
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -265,7 +265,13 @@ fn read_with_retry(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// Parse the file's bytes, tolerating a UTF-8 BOM (Notepad) and stray non-UTF-8 bytes.
 fn parse(bytes: &[u8]) -> Result<Config, toml::de::Error> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    toml::from_str::<Config>(&String::from_utf8_lossy(bytes))
+    let text = String::from_utf8_lossy(bytes);
+    // `write` has always put the pins last: without them the file is empty or its end is missing
+    // (power lost, disk full), which is valid TOML too and would pass for the defaults.
+    if !toml::from_str::<toml::Table>(&text)?.contains_key("pinned") {
+        return Err(serde::de::Error::custom(tr("File trống hoặc bị mất phần cuối (không có mục pinned). Xóa file để bắt đầu lại từ đầu.")));
+    }
+    toml::from_str::<Config>(&text)
 }
 
 /// Tell the user once per run, without blocking the caller (config loads on the UI thread).
@@ -452,6 +458,48 @@ pub(crate) mod tests {
         flush();
         let c = parse(&std::fs::read(path()).unwrap()).unwrap();
         assert_eq!((c.trash_button, c.icon_size, c.pinned.len()), (false, 64.0, 3));
+    }
+
+    #[test]
+    fn an_empty_or_cut_off_file_loses_no_settings() {
+        let whole = toml::to_string_pretty(&parse(THREE_PINS.as_bytes()).unwrap()).unwrap();
+        let before_pins = &whole[..whole.find("pinned = ").unwrap()];
+        for cut in ["", "\u{feff}", "\r\n", "\0\0\0\0", "hide_taskbar = true\nicon_size = 6", before_pins, &whole[..whole.len() - 4]] {
+            let file = SettingsFile::new(THREE_PINS);
+            load();
+            file.write(cut);
+            let c = load();
+            assert_eq!((c.icon_size, c.language.as_str(), c.pinned.len()), (64.0, "vi", 3), "{cut:?}: what was read before stays");
+            update(|c| c.trash_button = false);
+            assert_eq!(std::fs::read_to_string(path()).unwrap(), cut, "{cut:?}: not replaced by the defaults");
+            file.write(THREE_PINS); // (brought back by the user, say)
+            assert!(!try_again());
+            assert_eq!((load().trash_button, load().pinned.len()), (false, 3), "{cut:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_with_an_empty_file_is_known_and_overwrites_nothing() {
+        let _file = SettingsFile::new("");
+        load();
+        update(|c| c.trash_button = false);
+        assert!(try_again() && started_without());
+        assert_eq!(std::fs::read(path()).unwrap(), b"");
+    }
+
+    #[test]
+    fn the_first_run_makes_a_file_that_is_whole() {
+        let file = SettingsFile::new("");
+        std::fs::remove_file(path()).unwrap();
+        load();
+        assert!(!try_again() && !started_without());
+        update(|c| c.pinned.clear());
+        let text = std::fs::read_to_string(path()).unwrap();
+        // (`parse` takes a file without it for one that was cut off)
+        assert!(text.ends_with("\npinned = []\n"), "the pins come last: {text}");
+        update(|c| c.icon_size = 32.0);
+        assert_eq!((load().icon_size, try_again()), (32.0, false));
+        drop(file);
     }
 
     #[test]

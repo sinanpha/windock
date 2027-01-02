@@ -820,10 +820,18 @@ pub fn focus_window(h: HWND) {
 
 /// Write `text` to `path` atomically via a sibling temp file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
 /// so interrupted writes cannot truncate `config.toml` or `window_state.toml`. True if it was written.
+/// When the temp file cannot be (disk full…), `path` is left alone: writing to it would empty it first.
 pub fn atomic_write(path: &std::path::Path, text: &str) -> bool {
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if std::fs::write(&tmp, text).is_ok() {
+    // (on the disk before it takes the file's place, or a power cut could leave an empty file there)
+    let write = |p: &std::path::Path| {
+        let mut f = std::fs::File::create(p)?;
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        f.sync_all()
+    };
+    let ready = write(&tmp).is_ok();
+    if ready {
         let src = wide(&tmp.to_string_lossy());
         let dst = wide(&path.to_string_lossy());
         let ok = unsafe {
@@ -833,9 +841,9 @@ pub fn atomic_write(path: &std::path::Path, text: &str) -> bool {
         if ok {
             return true;
         }
-        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::write(path, text).is_ok()
+    let _ = std::fs::remove_file(&tmp);
+    ready && write(path).is_ok()
 }
 
 static LAUNCH_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
@@ -1582,6 +1590,25 @@ pub(crate) mod tests {
             f()
         };
         std::thread::spawn(run).join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    #[test]
+    fn a_file_whose_new_copy_cannot_be_written_stays_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("glasspier-test-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, gone) = (dir.join("config.toml"), dir.join("none").join("config.toml"));
+        std::fs::write(&file, "old").unwrap();
+        // (stands in for a full disk: a folder has the copy's name)
+        let copy = file.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&copy).unwrap();
+        let refused = (atomic_write(&file, "new"), std::fs::read_to_string(&file).unwrap());
+        std::fs::remove_dir(&copy).unwrap();
+        let written = (atomic_write(&file, "new"), std::fs::read_to_string(&file).unwrap(), copy.exists());
+        let nowhere = atomic_write(&gone, "new");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(refused, (false, "old".into()));
+        assert_eq!(written, (true, "new".into(), false));
+        assert!(!nowhere);
     }
 
     #[test]

@@ -136,6 +136,7 @@ pub fn fill(template: &str, args: &[&str]) -> String {
 /// Every string Glasspier shows: Tiếng Việt (the key), English, 中文 (简体), 한국어.
 pub const TABLE: &[[&str; 4]] = &[
     ["File cấu hình có lỗi nên Glasspier tạm thời không dùng nó và sẽ không ghi đè file cho tới khi bạn sửa nó.\n\n{}\n\nLỗi: {}", "The settings file has an error, so Glasspier does without it for now and will not overwrite the file until you fix it.\n\n{}\n\nError: {}", "配置文件有错误，Glasspier 暂时不使用该文件，在你修复之前不会覆盖它。\n\n{}\n\n错误：{}", "설정 파일에 오류가 있어 Glasspier가 당분간 이 파일을 사용하지 않으며, 파일을 고칠 때까지 덮어쓰지 않습니다.\n\n{}\n\n오류: {}"],
+    ["File trống hoặc bị mất phần cuối (không có mục pinned). Xóa file để bắt đầu lại từ đầu.", "The file is empty or its end is missing (there is no pinned entry). Delete the file to start afresh.", "文件为空或末尾缺失（没有 pinned 项）。删除该文件即可重新开始。", "파일이 비어 있거나 끝부분이 없습니다(pinned 항목 없음). 처음부터 다시 시작하려면 파일을 삭제하세요."],
     ["Không đọc được file cấu hình nên Glasspier tạm dùng cài đặt mặc định và sẽ không ghi đè file.\n\n{}\n\nLỗi: {}", "The settings file could not be read, so Glasspier is using the default settings for now and will not overwrite the file.\n\n{}\n\nError: {}", "无法读取配置文件，Glasspier 暂时使用默认设置，不会覆盖该文件。\n\n{}\n\n错误：{}", "설정 파일을 읽을 수 없어 Glasspier가 당분간 기본 설정을 사용하며, 파일을 덮어쓰지 않습니다.\n\n{}\n\n오류: {}"],
     ["Bỏ khỏi Dock", "Remove from Dock", "从程序坞移除", "Dock에서 제거"],
     ["Thùng rác", "Trash", "回收站", "휴지통"],
